@@ -2303,6 +2303,8 @@ namespace AuroraAnalyzer
         public double ConcentrationRatio;
         public double GiniCoefficient;
         public double NormalizedEntropy;
+        public bool FrequencyCapped;
+        public bool NumericPercentilesSampled;
         public string SkewRisk;
         public bool IsCategorical;
         public List<ValueShareItem> TopValues;
@@ -3581,10 +3583,11 @@ namespace AuroraAnalyzer
 
             if (bestDtCol != null && bestDtCol.MinDate.HasValue && bestDtCol.MaxDate.HasValue)
             {
-                ta.PrimaryDateRange = string.Format(CultureInfo.InvariantCulture, "{0}〜{1} ({2:0}日)",
+                string spanLabel = FormatObservedSpan(bestDtCol.DateSpanDays);
+                ta.PrimaryDateRange = string.Format(CultureInfo.InvariantCulture, "{0}〜{1} ({2})",
                     bestDtCol.MinDate.Value.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture),
                     bestDtCol.MaxDate.Value.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture),
-                    Math.Round(bestDtCol.DateSpanDays));
+                    spanLabel);
             }
             else
             {
@@ -3631,6 +3634,21 @@ namespace AuroraAnalyzer
             }
         }
 
+        // 実測の最古〜最新。1日未満を1日に切り上げない。
+        private static string FormatObservedSpan(double days)
+        {
+            if (double.IsNaN(days) || double.IsInfinity(days) || days < 0) days = 0;
+            if (days < (1.0 / 24.0))
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0}分", days * 1440.0);
+            }
+            if (days < 1.0)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0}時間", days * 24.0);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:0.0}日", days);
+        }
+
         private static string ShortTypeName(string inferredType)
         {
             if (string.IsNullOrEmpty(inferredType)) return "その他";
@@ -3666,6 +3684,7 @@ namespace AuroraAnalyzer
             ca.NullRate = acc.TotalRows > 0 ? ((double)acc.NullCount / acc.TotalRows) : 0.0;
             ca.DistinctCount = acc.Freq.Count;
             ca.DistinctCapped = acc.DistinctCapped;
+            ca.FrequencyCapped = acc.DistinctCapped;
             ca.CardinalityRate = acc.NonNullCount > 0 ? ((double)acc.Freq.Count / acc.NonNullCount) : 0.0;
             ca.WhitespaceOnlyCount = acc.WhitespaceOnlyCount;
             ca.MultilineCount = acc.MultilineCount;
@@ -3871,6 +3890,12 @@ namespace AuroraAnalyzer
                 ca.NormalizedEntropy = 0.0;
                 ca.GiniCoefficient = 0.0;
             }
+            else if (acc.DistinctCapped)
+            {
+                // 追跡上限を超えた度数ではジニ係数もエントロピーも母集団を表さない。
+                ca.NormalizedEntropy = 0.0;
+                ca.GiniCoefficient = 0.0;
+            }
             else
             {
                 ca.NormalizedEntropy = 1.0;
@@ -3911,19 +3936,29 @@ namespace AuroraAnalyzer
                     ca.NumP99 = Percentile(acc.NumSample, 0.99);
 
                     double iqr = ca.NumP75 - ca.NumP25;
+                    double lowFence;
+                    double highFence;
                     if (iqr > 0)
                     {
-                        double lowFence = ca.NumP25 - 1.5 * iqr;
-                        double highFence = ca.NumP75 + 1.5 * iqr;
-                        long outCnt = 0;
-                        for (int i = 0; i < acc.NumSample.Count; i++)
-                        {
-                            double v = acc.NumSample[i];
-                            if (v < lowFence || v > highFence) outCnt++;
-                        }
-                        ca.OutlierRate = (double)outCnt / acc.NumSample.Count;
-                        ca.OutlierCount = (long)Math.Round(ca.OutlierRate * acc.NumCount);
+                        lowFence = ca.NumP25 - 1.5 * iqr;
+                        highFence = ca.NumP75 + 1.5 * iqr;
                     }
+                    else
+                    {
+                        // IQRが0のときは四分位が一点に潰れている。Tukeyの塀もその一点になり、
+                        // 0と1の差まで外れ値になる。中心から max(1, |中央値|) を超える値だけを数える。
+                        double pad = Math.Max(1.0, Math.Abs(ca.NumMedian));
+                        lowFence = ca.NumMedian - pad;
+                        highFence = ca.NumMedian + pad;
+                    }
+                    long outCnt = 0;
+                    for (int i = 0; i < acc.NumSample.Count; i++)
+                    {
+                        double v = acc.NumSample[i];
+                        if (v < lowFence || v > highFence) outCnt++;
+                    }
+                    ca.OutlierRate = (double)outCnt / acc.NumSample.Count;
+                    ca.OutlierCount = (long)Math.Round(ca.OutlierRate * acc.NumCount);
 
                     // Build 10-bin histogram if range > 0 and not a pure unique PK ID
                     if (ca.NumMax > ca.NumMin && !ca.IsCandidatePk && acc.Freq.Count >= 3)
@@ -3938,21 +3973,42 @@ namespace AuroraAnalyzer
                             if (b >= bins) b = bins - 1;
                             counts[b]++;
                         }
-                        double hCum = 0.0;
                         double scale = (double)acc.NumCount / acc.NumSample.Count;
+                        long[] est = new long[bins];
+                        double[] remainder = new double[bins];
+                        long assigned = 0;
+                        for (int b = 0; b < bins; b++)
+                        {
+                            double exact = counts[b] * scale;
+                            est[b] = (long)Math.Floor(exact);
+                            remainder[b] = exact - est[b];
+                            assigned += est[b];
+                        }
+                        long deficit = acc.NumCount - assigned;
+                        while (deficit > 0)
+                        {
+                            int best = 0;
+                            for (int b = 1; b < bins; b++)
+                            {
+                                if (remainder[b] > remainder[best]) best = b;
+                            }
+                            est[best]++;
+                            remainder[best] = -1.0;
+                            deficit--;
+                        }
+                        double hCum = 0.0;
                         for (int b = 0; b < bins; b++)
                         {
                             double lo = ca.NumMin + b * step;
                             double hi = (b == bins - 1) ? ca.NumMax : (ca.NumMin + (b + 1) * step);
-                            long estCount = (long)Math.Round(counts[b] * scale);
-                            double share = (double)counts[b] / acc.NumSample.Count;
+                            double share = acc.NumCount > 0 ? ((double)est[b] / acc.NumCount) : 0.0;
                             hCum += share;
                             HistogramBin hb = new HistogramBin();
                             hb.BinIndex = b + 1;
                             hb.LowerBound = lo;
                             hb.UpperBound = hi;
                             hb.Label = string.Format(CultureInfo.InvariantCulture, "{0:#,##0.##} - {1:#,##0.##}", lo, hi);
-                            hb.Count = estCount;
+                            hb.Count = est[b];
                             hb.Share = share;
                             hb.CumulativeShare = Math.Min(1.0, hCum);
                             ca.Histogram.Add(hb);
@@ -3966,7 +4022,8 @@ namespace AuroraAnalyzer
             {
                 ca.MinDate = acc.MinDate;
                 ca.MaxDate = acc.MaxDate;
-                ca.DateSpanDays = Math.Max(1.0, (acc.MaxDate.Value - acc.MinDate.Value).TotalDays);
+                double spanDays = (acc.MaxDate.Value - acc.MinDate.Value).TotalDays;
+                ca.DateSpanDays = spanDays > 0 ? spanDays : 0.0;
                 ca.MonthlyCounts = acc.MonthlyCounts;
                 ca.DayOfWeekCounts = acc.DayOfWeekCounts;
                 ca.HourlyCounts = acc.HourlyCounts;
@@ -4037,6 +4094,11 @@ namespace AuroraAnalyzer
             {
                 ca.SkewRisk = "要注意 (定数)";
             }
+            else if (acc.DistinctCapped)
+            {
+                ca.SkewRisk = "未判定 (種類数上限)";
+                alerts.Add("種類数上限のためジニ係数は未算出");
+            }
             else
             {
                 ca.SkewRisk = "正常";
@@ -4102,8 +4164,8 @@ namespace AuroraAnalyzer
             else if (ca.IsDateTime && ca.MinDate.HasValue && ca.MaxDate.HasValue)
             {
                 StringBuilder ds = new StringBuilder();
-                ds.AppendFormat(CultureInfo.InvariantCulture, "期間:{0:0.0}日 / 日平均:{1:#,##0.0}件 / ピーク日:{2} ({3:#,##0}件, {4:0.0}倍)",
-                    ca.DateSpanDays, ca.AvgPerDay, ca.PeakDay, ca.PeakDayCount, ca.PeakBurstRatio);
+                ds.AppendFormat(CultureInfo.InvariantCulture, "期間:{0} / 出現日あたり平均:{1:#,##0.0}件 / ピーク日:{2} ({3:#,##0}件, {4:0.0}倍)",
+                    FormatObservedSpan(ca.DateSpanDays), ca.AvgPerDay, ca.PeakDay, ca.PeakDayCount, ca.PeakBurstRatio);
                 if (ca.HasTimeComponent)
                 {
                     int pkHr = 0;
@@ -4129,6 +4191,13 @@ namespace AuroraAnalyzer
                 if (ca.MultilineCount > 0) ss.AppendFormat(CultureInfo.InvariantCulture, " / 改行含:{0:#,##0}件", ca.MultilineCount);
                 if (ca.WhitespaceOnlyCount > 0) ss.AppendFormat(CultureInfo.InvariantCulture, " / 空白のみ:{0:#,##0}件", ca.WhitespaceOnlyCount);
                 ca.DetailStatsSummary = ss.ToString();
+            }
+
+            if (ca.IsNumeric && acc.NumCount > acc.NumSample.Count)
+            {
+                ca.NumericPercentilesSampled = true;
+                ca.DetailStatsSummary += string.Format(CultureInfo.InvariantCulture,
+                    " / パーセンタイル・外れ値率は{0:#,##0}件の無作為抽出による推定", acc.NumSample.Count);
             }
 
             ca.AlertNote = string.Join(" / ", alerts.ToArray());
@@ -4291,10 +4360,17 @@ namespace AuroraAnalyzer
                         {
                             notes.Add(string.Format("孤立子レコード {0:#,##0}件", rel.OrphanRows));
                         }
+                        if (rel.ParentDistinctCount > fanOuts.Count && rel.ParentDistinctCount > 0)
+                        {
+                            double allParentAvg = (double)sumFo / rel.ParentDistinctCount;
+                            notes.Add(string.Format(CultureInfo.InvariantCulture,
+                                "未参照の親 {0:#,##0} 件を0件に含めた全親キー平均は {1:0.0} 件（平均ファンアウトは子に出現した親だけ）",
+                                rel.ParentDistinctCount - fanOuts.Count, allParentAvg));
+                        }
                         if (rel.FanOutAvg > 0 && rel.FanOutMax >= Math.Max(50, rel.FanOutAvg * 10.0))
                         {
                             rel.RiskLevel = "高リスク (スーパーユーザー偏り)";
-                            notes.Add(string.Format("最大ファンアウト {0:#,##0}件 (平均の{1:0.0}倍, Key={2})", rel.FanOutMax, rel.FanOutMax / rel.FanOutAvg, maxKey));
+                            notes.Add(string.Format("最大ファンアウト {0:#,##0}件 (出現した親の平均の{1:0.0}倍, Key={2})", rel.FanOutMax, rel.FanOutMax / rel.FanOutAvg, maxKey));
                         }
                         else if (rel.OrphanRows > 0)
                         {
@@ -4752,6 +4828,23 @@ namespace AuroraAnalyzer
                     "【JMeterパラメータ化適性】空テーブルは0件です。JMeter CSV Data Set向けに高並列適性キー(>=1,000件) {0} 列・中規模並列キー(>=100件) {1} 列を検出しました。同時更新系シナリオではスレッド間で一意キーを分割(Sharing: All threads)してください。",
                     optimalJm, goodJm));
             }
+
+            int sampledNumericCols = 0;
+            int cappedFreqCols = 0;
+            foreach (TableAnalysis ta in result.Tables)
+            {
+                foreach (ColumnAnalysis ca in ta.Columns)
+                {
+                    if (ca.NumericPercentilesSampled) sampledNumericCols++;
+                    if (ca.FrequencyCapped) cappedFreqCols++;
+                }
+            }
+
+            result.AuroraInsights.Add(
+                "【指標の読み方】全体セルNULL率は、空欄・\\N・文字列NULL・(null) を欠損として全セル数で割った値です。カードがバーガンディになるのは30%以上のときで、これは画面上の注意表示であり統計的な有意差ではありません。推定ACU目安は、推定InnoDB容量(GB)を1.5で割り、0.5 ACU単位で切り上げたBuffer Pool換算です（下限0.5）。実測のACUやCPU使用率ではありません。偏り高リスクは、有効データ20件以上かつ値の種類が3以上で、最頻値の占有率が50%以上、ジニ係数が0.70以上、または占有率20%以上かつ占有率×種類数が10倍以上のときです。");
+            result.AuroraInsights.Add(string.Format(CultureInfo.InvariantCulture,
+                "【算出条件と限界】パーセンタイルと外れ値率は5万件以下では全件、それを超えると無作為抽出5万件からの推定です。今回の抽出推定は {0} 列です。外れ値はTukey法（第1四分位−1.5×四分位範囲から第3四分位+1.5×四分位範囲）です。四分位範囲が0のときは、中央値から max(1, |中央値|) を超える値だけを外れ値とし、0と1の差だけでは外れ値にしません。日時の期間は最古と最新の実時間差で、1日未満を1日にしません。時間帯の件数は時刻を持つ行だけです。出現日あたり平均は、データがあった日の1日あたり件数であり、期間日数で割った値ではありません。値の種類が20万を超えた列はジニ係数を出していません（今回 {1} 列）。1:Nの平均ファンアウトは、子に出現した親キーの平均です。",
+                sampledNumericCols, cappedFreqCols));
         }
 
         private static void AddWarning(FolderAnalysisResult res, string sev, string cat, string tbl, string col, string metric, string impact, string rec)
@@ -12822,8 +12915,8 @@ function Export-AnalysisToExcelCom {
             $mCol[$i, 19] = [double]$c.Top1Share
             $mCol[$i, 20] = [double]$c.Top3Share
             $mCol[$i, 21] = [double]$c.Top5Share
-            $mCol[$i, 22] = [Math]::Round($c.GiniCoefficient, 3)
-            $mCol[$i, 23] = [Math]::Round($c.NormalizedEntropy, 3)
+            $mCol[$i, 22] = if ($c.FrequencyCapped) { '未算出' } else { [Math]::Round($c.GiniCoefficient, 3) }
+            $mCol[$i, 23] = if ($c.FrequencyCapped) { '未算出' } else { [Math]::Round($c.NormalizedEntropy, 3) }
             $mCol[$i, 24] = $c.SkewRisk
             $mCol[$i, 25] = if ([string]::IsNullOrEmpty($c.MinValueText)) { '-' } else { $c.MinValueText }
             $mCol[$i, 26] = if ([string]::IsNullOrEmpty($c.MaxValueText)) { '-' } else { $c.MaxValueText }
@@ -13945,7 +14038,7 @@ function Export-AnalysisToOpenXml {
             [double]$c.DistinctCount, [double]$c.CardinalityRate, $c.SelectivityRating,
             [double]$c.MinByteLen, [Math]::Round($c.AvgByteLen, 1), [double]$c.P95ByteLen, [double]$c.MaxByteLen, $charLenTxt,
             $topVal, [double]$c.Top1Count, [double]$c.Top1Share, [double]$c.Top3Share, [double]$c.Top5Share,
-            [Math]::Round($c.GiniCoefficient, 3), [Math]::Round($c.NormalizedEntropy, 3), $c.SkewRisk,
+            $(if ($c.FrequencyCapped) { '未算出' } else { [Math]::Round($c.GiniCoefficient, 3) }), $(if ($c.FrequencyCapped) { '未算出' } else { [Math]::Round($c.NormalizedEntropy, 3) }), $c.SkewRisk,
             $(if ($c.MinValueText) { $c.MinValueText } else { '-' }),
             $(if ($c.MaxValueText) { $c.MaxValueText } else { '-' }),
             $(if ($c.TopValuesSummary) { $c.TopValuesSummary } else { '-' }),

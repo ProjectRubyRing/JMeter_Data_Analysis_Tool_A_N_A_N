@@ -29,6 +29,19 @@ function Assert-True {
     }
 }
 
+function Get-ContentSha256 {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::Open($LiteralPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
+    }
+    finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 try {
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
     Write-Host "=== 1. Encoding & Syntax Checks ===" -ForegroundColor Cyan
@@ -688,14 +701,14 @@ namespace AuroraTestMock
         Assert-True ($mismatch -match '上限' -and [IO.File]::ReadAllText((Join-Path $resumeDir '_export_progress.json')) -ceq $beforeCheckpoint) "Incompatible resume preserves the checkpoint and files"
 
         $oldFile = Join-Path $singleDir 'mock_users.csv'
-        $oldHash = (Get-FileHash -LiteralPath $oldFile).Hash
+        $oldHash = (Get-ContentSha256 -LiteralPath $oldFile)
         $stopOverwrite = [AuroraAnalyzer.OperationCancelState]::new()
         $stopAtPart = { if ([IO.File]::Exists($oldFile + '.part')) { $stopOverwrite.Cancel() } }.GetNewClosure()
         $mockResume.RowDelayMs = 120
         $stopped = $false
         try { $null = Invoke-AuroraBulkCsvExport -ConnConfig $resumeCfg -ExportFolder $singleDir -IncludeTables mock_users -CancelState $stopOverwrite -PumpCallback $stopAtPart }
         catch { $stopped = $stopOverwrite.IsCancelled }
-        Assert-True ($stopped -and (Get-FileHash -LiteralPath $oldFile).Hash -ceq $oldHash -and -not [IO.File]::Exists($oldFile + '.part') -and (Get-ExportFolderResumeSummary $singleDir).RecordedDone -eq 0) "Interrupted overwrite preserves the previous CSV without marking it complete for this run"
+        Assert-True ($stopped -and (Get-ContentSha256 -LiteralPath $oldFile) -ceq $oldHash -and -not [IO.File]::Exists($oldFile + '.part') -and (Get-ExportFolderResumeSummary $singleDir).RecordedDone -eq 0) "Interrupted overwrite preserves the previous CSV without marking it complete for this run"
 
         $mockResume.RowEstimate = $null
         $mockResume.RowDelayMs = 120
@@ -728,13 +741,13 @@ namespace AuroraTestMock
 
         $reportCancel = [AuroraAnalyzer.OperationCancelState]::new()
         $cancelAtSave = { param($message, $pct) if ($pct -eq 98) { $reportCancel.Cancel() } }.GetNewClosure()
-        $originalHash = (Get-FileHash -LiteralPath $freshXlsx).Hash
+        $originalHash = (Get-ContentSha256 -LiteralPath $freshXlsx)
         $cancelledSave = $false
         try {
             $null = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $resumeCfg -ExcelOutputPath $freshXlsx -Engine OpenXml -LogCallback $cancelAtSave -CancelState $reportCancel
         }
         catch { $cancelledSave = $reportCancel.IsCancelled }
-        Assert-True ($cancelledSave -and (Get-FileHash -LiteralPath $freshXlsx).Hash -ceq $originalHash -and @(Get-ChildItem -LiteralPath $workDir -Filter '.aurora-*.xlsx').Count -eq 0) "Cancelling DirectAnalyze during workbook save preserves the previous workbook and cleans staging"
+        Assert-True ($cancelledSave -and (Get-ContentSha256 -LiteralPath $freshXlsx) -ceq $originalHash -and @(Get-ChildItem -LiteralPath $workDir -Filter '.aurora-*.xlsx').Count -eq 0) "Cancelling DirectAnalyze during workbook save preserves the previous workbook and cleans staging"
 
         $reportCancel = [AuroraAnalyzer.OperationCancelState]::new()
         $cancelAtSave = { param($message, $pct) if ($pct -eq 98) { $reportCancel.Cancel() } }.GetNewClosure()
@@ -743,7 +756,7 @@ namespace AuroraTestMock
             $null = Invoke-AnalyzerPipeline -RunMode ExportAndAnalyze -ConnConfig $resumeCfg -CsvFolder $freshDir -ExcelOutputPath $freshXlsx -Engine OpenXml -Resume -LogCallback $cancelAtSave -CancelState $reportCancel
         }
         catch { $cancelledSave = $reportCancel.IsCancelled }
-        Assert-True ($cancelledSave -and (Read-ExportProgress $freshDir).Status -eq 'CsvCompleted' -and (Get-FileHash -LiteralPath $freshXlsx).Hash -ceq $originalHash) "An interrupted Excel phase leaves a resumable checkpoint with all CSVs complete"
+        Assert-True ($cancelledSave -and (Read-ExportProgress $freshDir).Status -eq 'CsvCompleted' -and (Get-ContentSha256 -LiteralPath $freshXlsx) -ceq $originalHash) "An interrupted Excel phase leaves a resumable checkpoint with all CSVs complete"
         $mockResume.ClearExecutedSqls()
         $null = Invoke-AnalyzerPipeline -RunMode ExportAndAnalyze -ConnConfig $resumeCfg -CsvFolder $freshDir -ExcelOutputPath $freshXlsx -Engine OpenXml -Resume
         Assert-True ((Read-ExportProgress $freshDir).Status -eq 'Completed' -and $mockResume.CountTableSelects('mock_users') -eq 0 -and $mockResume.CountTableSelects('mock_orders') -eq 0) "Resuming after report interruption publishes Excel without fetching any table again"
@@ -1668,6 +1681,44 @@ namespace AuroraTestMock
     Assert-True ($fastAmt.IsNumeric -and [math]::Abs($fastAmt.NumSum - 53.5) -lt 0.0000001 -and -not $fastCode.IsNumeric -and $fastCode.InferredType -eq '文字列 (VARCHAR)') "2e1/+15/1.5 sum to 53.5 while leading-zero codes stay non-numeric"
     Assert-True ($fastLabel.MaxByteLen -eq 6 -and $fastLabel.NonAsciiCount -eq 1 -and $fastNote.NullCount -eq 4) "UTF-8 byte length of 山田 is 6 and NULL tokens stay excluded from values"
     Assert-True ($wideTbl.RowCount -eq 2 -and $wideTbl.ColumnCount -eq 3 -and $wideTbl.RaggedRowCount -eq 0 -and $wideBlob.MaxCharLen -eq 70009 -and $wideBlob.MultilineCount -eq 1 -and $wideTbl.RowMultisetHash -eq '6bae71939fdc7e1ecd2ab265bfe0b637af85a66ff7cd64d1174abdb3ba9f551c') "Quoted field straddling the 65536-char buffer keeps one record, an escaped quote, and the following column"
+
+    # 9.1c Statistical definition regressions: sub-day span, zero-inflated outliers, 0/1 fence, histogram totals, metric glossary
+    $statDir = Join-Path $workDir 'stat_defs_csv'
+    New-Item -ItemType Directory -Path $statDir -Force | Out-Null
+    $statLines = New-Object System.Collections.Generic.List[string]
+    $statLines.Add('id,score,amount,observed_at')
+    for ($i = 1; $i -le 16; $i++) { $statLines.Add("$i,0,0,2026-05-01 10:00:00") }
+    for ($i = 17; $i -le 20; $i++) { $statLines.Add("$i,1,0,2026-05-01 10:30:00") }
+    $statLines.Add('21,0,100000,2026-05-01 12:00:00')
+    $statLines.Add('22,0,100000,2026-05-01 12:00:00')
+    [System.IO.File]::WriteAllLines((Join-Path $statDir 'measures.csv'), $statLines, (New-Object System.Text.UTF8Encoding($true)))
+    $histLines = @(
+        'id,measure',
+        '1,1',
+        '2,2',
+        '3,3',
+        '4,4',
+        '5,5',
+        '6,10',
+        '7,10',
+        '8,10'
+    )
+    [System.IO.File]::WriteAllLines((Join-Path $statDir 'hist.csv'), $histLines, (New-Object System.Text.UTF8Encoding($true)))
+    $statAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($statDir)
+    $meas = $statAn.Tables | Where-Object { $_.TableName -eq 'measures' }
+    $histTbl = $statAn.Tables | Where-Object { $_.TableName -eq 'hist' }
+    $scoreCol = $meas.Columns | Where-Object { $_.ColumnName -eq 'score' }
+    $amountCol = $meas.Columns | Where-Object { $_.ColumnName -eq 'amount' }
+    $whenCol = $meas.Columns | Where-Object { $_.ColumnName -eq 'observed_at' }
+    $histCol = $histTbl.Columns | Where-Object { $_.ColumnName -eq 'measure' }
+    $histSum = 0L
+    foreach ($bin in $histCol.Histogram) { $histSum += [long]$bin.Count }
+    $insightText = $statAn.AuroraInsights -join "`n"
+    Assert-True ([math]::Abs($whenCol.DateSpanDays - (2.0 / 24.0)) -lt 0.0001 -and $whenCol.DateSpanDays -lt 1.0 -and $meas.PrimaryDateRange -match '時間' -and $whenCol.DetailStatsSummary -match '時間') "Sub-day datetime span stays at 2 hours and is not rounded up to 1 day (span=$($whenCol.DateSpanDays), range=$($meas.PrimaryDateRange))"
+    Assert-True ($scoreCol.IsNumeric -and $scoreCol.OutlierRate -eq 0 -and $scoreCol.AlertNote -notmatch '外れ値') "A 0/1 column with a collapsed IQR is not treated as outliers (rate=$($scoreCol.OutlierRate))"
+    Assert-True ($amountCol.OutlierCount -eq 2 -and $amountCol.OutlierRate -ge 0.05 -and $amountCol.AlertNote -match '外れ値') "Zero-inflated spikes are outliers when IQR is 0 (count=$($amountCol.OutlierCount), rate=$($amountCol.OutlierRate))"
+    Assert-True ($histCol.Histogram.Count -gt 0 -and $histSum -eq $histCol.NonNullCount) "Histogram bin counts sum to the numeric row count ($histSum == $($histCol.NonNullCount))"
+    Assert-True ($insightText -match '指標の読み方' -and $insightText -match '30%' -and $insightText -match 'Buffer Pool' -and $insightText -match '抽出推定は 0 列' -and $insightText -match '1日未満を1日にしません') "Summary insights state the actual NULL, ACU, sampling, and duration rules"
 
     # 9.2 Atomic comparison export preservation on cancel + relative OutputPath resolution
     $atomicTarget = Join-Path $workDir 'existing_compare.xlsx'
