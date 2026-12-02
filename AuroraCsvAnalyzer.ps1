@@ -1703,6 +1703,8 @@ namespace AuroraAnalyzer
         public bool NonUnique;
         public string IndexType;
         public string Columns;
+        public string KeyParts;
+        public string IsVisible;
         public long Cardinality;
 
         public DbIndexMetadata()
@@ -1710,6 +1712,8 @@ namespace AuroraAnalyzer
             IndexName = "";
             IndexType = "";
             Columns = "";
+            KeyParts = "";
+            IsVisible = "";
         }
     }
 
@@ -1732,6 +1736,12 @@ namespace AuroraAnalyzer
     public class DbTableMetadata
     {
         public bool HasMetadata;
+        public bool HasIndexMetadata;
+        public string TableName;
+        // Missing settings are unavailable. DEFAULT means the table inherits the server setting.
+        public string StatsPersistent;
+        public string StatsAutoRecalc;
+        public string StatsSamplePages;
         public string Engine;
         public string RowFormat;
         public long EstTableRows;
@@ -1750,6 +1760,10 @@ namespace AuroraAnalyzer
 
         public DbTableMetadata()
         {
+            TableName = "";
+            StatsPersistent = "";
+            StatsAutoRecalc = "";
+            StatsSamplePages = "";
             Engine = "";
             RowFormat = "";
             CreateTime = "";
@@ -2999,6 +3013,9 @@ namespace AuroraAnalyzer
     // Kept only for the current ExportAndAnalyze run. A resumed process reads skipped tables from disk.
     public sealed class CsvExportAnalysis
     {
+        public DbServerMetadata DbServer;
+        public readonly Dictionary<string, DbTableMetadata> TableMetadataByFile =
+            new Dictionary<string, DbTableMetadata>(StringComparer.OrdinalIgnoreCase);
         internal readonly Dictionary<string, CsvTableProfile> Profiles =
             new Dictionary<string, CsvTableProfile>(StringComparer.OrdinalIgnoreCase);
     }
@@ -3156,6 +3173,7 @@ namespace AuroraAnalyzer
             FolderAnalysisResult result = new FolderAnalysisResult();
             result.InputFolder = folderPath;
             result.AnalyzedAt = DateTime.Now;
+            if (exportAnalysis != null) result.DbServer = exportAnalysis.DbServer;
 
             // Keep key maps for cross-table FK & Fan-Out analysis
             Dictionary<string, Dictionary<string, Dictionary<string, long>>> keyMaps =
@@ -3173,6 +3191,8 @@ namespace AuroraAnalyzer
                         i + 1, files.Length, Path.GetFileName(file)));
                 }
                 if (profile == null) profile = AnalyzeCsvFile(file, cancelState);
+                if (exportAnalysis != null)
+                    exportAnalysis.TableMetadataByFile.TryGetValue(file, out profile.Table.DbMeta);
                 result.Tables.Add(profile.Table);
                 keyMaps[profile.Table.TableName] = profile.KeyMaps;
             }
@@ -4840,6 +4860,51 @@ namespace AuroraAnalyzer
                 }
             }
 
+            if (result.IsDirectDb || result.DbServer != null)
+            {
+                int idxMetaTables = 0;
+                int totalIndexes = 0;
+                int noIndexTables = 0;
+                int invisibleIndexes = 0;
+                int customStatsTables = 0;
+                int statsOffTables = 0;
+                foreach (TableAnalysis ta in result.Tables)
+                {
+                    DbTableMetadata dm = ta.DbMeta;
+                    if (dm == null) continue;
+                    if (dm.HasIndexMetadata)
+                    {
+                        idxMetaTables++;
+                        if (dm.Indexes.Count == 0) noIndexTables++;
+                        totalIndexes += dm.Indexes.Count;
+                        for (int ii = 0; ii < dm.Indexes.Count; ii++)
+                        {
+                            if (string.Equals(dm.Indexes[ii].IsVisible, "NO", StringComparison.OrdinalIgnoreCase))
+                            {
+                                invisibleIndexes++;
+                            }
+                        }
+                    }
+                    if (string.Equals(dm.Engine, "InnoDB", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool hasCustomP = !string.IsNullOrEmpty(dm.StatsPersistent) && !string.Equals(dm.StatsPersistent, "DEFAULT", StringComparison.OrdinalIgnoreCase);
+                        bool hasCustomR = !string.IsNullOrEmpty(dm.StatsAutoRecalc) && !string.Equals(dm.StatsAutoRecalc, "DEFAULT", StringComparison.OrdinalIgnoreCase);
+                        bool hasCustomS = !string.IsNullOrEmpty(dm.StatsSamplePages) && !string.Equals(dm.StatsSamplePages, "DEFAULT", StringComparison.OrdinalIgnoreCase) && dm.StatsSamplePages != "0";
+                        if (hasCustomP || hasCustomR || hasCustomS) customStatsTables++;
+                        bool offP = string.Equals(dm.StatsPersistent, "0", StringComparison.OrdinalIgnoreCase) || string.Equals(dm.StatsPersistent, "OFF", StringComparison.OrdinalIgnoreCase);
+                        bool offR = string.Equals(dm.StatsAutoRecalc, "0", StringComparison.OrdinalIgnoreCase) || string.Equals(dm.StatsAutoRecalc, "OFF", StringComparison.OrdinalIgnoreCase);
+                        if (offP || offR) statsOffTables++;
+                    }
+                }
+                string idxSummary = idxMetaTables > 0
+                    ? string.Format(CultureInfo.InvariantCulture, "インデックス定義取得済 {0}/{1} 表（計 {2:#,##0} 本、インデックスなし {3} 表、不可視 {4} 本）",
+                        idxMetaTables, result.TableCount, totalIndexes, noIndexTables, invisibleIndexes)
+                    : "インデックス定義は未取得（権限または参照エラー）";
+                result.AuroraInsights.Add(string.Format(CultureInfo.InvariantCulture,
+                    "【インデックス・InnoDB統計設定】{0}、InnoDB統計のテーブル個別指定 {1} 表（うち永続化/自動再計算OFF指定 {2} 表）。詳細はシート「09_インデックス・統計設定」を参照してください。",
+                    idxSummary, customStatsTables, statsOffTables));
+            }
+
             result.AuroraInsights.Add(
                 "【指標の読み方】全体セルNULL率は、空欄・\\N・文字列NULL・(null) を欠損として全セル数で割った値です。カードがバーガンディになるのは30%以上のときで、これは画面上の注意表示であり統計的な有意差ではありません。推定ACU目安は、推定InnoDB容量(GB)を1.5で割り、0.5 ACU単位で切り上げたBuffer Pool換算です（下限0.5）。実測のACUやCPU使用率ではありません。偏り高リスクは、有効データ20件以上かつ値の種類が3以上で、最頻値の占有率が50%以上、ジニ係数が0.70以上、または占有率20%以上かつ占有率×種類数が10倍以上のときです。");
             result.AuroraInsights.Add(string.Format(CultureInfo.InvariantCulture,
@@ -5563,10 +5628,15 @@ namespace AuroraAnalyzer
                         WriteAttrIf(xw, "warnSum", t.WarningSummary);
                         WriteAttrIf(xw, "rowHash", t.RowMultisetHash);
 
-                        if (t.DbMeta != null && (t.DbMeta.HasMetadata || t.DbMeta.Indexes.Count > 0 || t.DbMeta.DeclaredFks.Count > 0))
+                        if (t.DbMeta != null)
                         {
                             xw.WriteStartElement("DbMeta", SnapshotNamespace);
                             xw.WriteAttributeString("hasMeta", t.DbMeta.HasMetadata ? "1" : "0");
+                            xw.WriteAttributeString("indexesRead", t.DbMeta.HasIndexMetadata ? "1" : "0");
+                            WriteAttrIf(xw, "tableName", t.DbMeta.TableName);
+                            WriteAttrIf(xw, "statsPersistent", t.DbMeta.StatsPersistent);
+                            WriteAttrIf(xw, "statsAutoRecalc", t.DbMeta.StatsAutoRecalc);
+                            WriteAttrIf(xw, "statsSamplePages", t.DbMeta.StatsSamplePages);
                             WriteAttrIf(xw, "engine", t.DbMeta.Engine);
                             WriteAttrIf(xw, "rowFmt", t.DbMeta.RowFormat);
                             xw.WriteAttributeString("estRows", FmtL(t.DbMeta.EstTableRows));
@@ -5594,6 +5664,8 @@ namespace AuroraAnalyzer
                                     xw.WriteAttributeString("nonUniq", im.NonUnique ? "1" : "0");
                                     WriteAttrIf(xw, "type", im.IndexType);
                                     WriteAttrIf(xw, "cols", im.Columns);
+                                    WriteAttrIf(xw, "parts", im.KeyParts);
+                                    WriteAttrIf(xw, "visible", im.IsVisible);
                                     xw.WriteAttributeString("card", FmtL(im.Cardinality));
                                     xw.WriteEndElement();
                                 }
@@ -6043,6 +6115,12 @@ namespace AuroraAnalyzer
                             {
                                 DbTableMetadata dm = new DbTableMetadata();
                                 dm.HasMetadata = Attr(tSub, "hasMeta") == "1";
+                                // Older snapshots did not record whether the index query succeeded.
+                                dm.HasIndexMetadata = Attr(tSub, "indexesRead") != "0";
+                                dm.TableName = Attr(tSub, "tableName");
+                                dm.StatsPersistent = Attr(tSub, "statsPersistent");
+                                dm.StatsAutoRecalc = Attr(tSub, "statsAutoRecalc");
+                                dm.StatsSamplePages = Attr(tSub, "statsSamplePages");
                                 dm.Engine = Attr(tSub, "engine");
                                 dm.RowFormat = Attr(tSub, "rowFmt");
                                 dm.EstTableRows = AttrL(tSub, "estRows");
@@ -6069,6 +6147,8 @@ namespace AuroraAnalyzer
                                             im.NonUnique = Attr(ix, "nonUniq") == "1";
                                             im.IndexType = Attr(ix, "type");
                                             im.Columns = Attr(ix, "cols");
+                                            im.KeyParts = Attr(ix, "parts");
+                                            im.IsVisible = Attr(ix, "visible");
                                             im.Cardinality = AttrL(ix, "card");
                                             dm.Indexes.Add(im);
                                         }
@@ -6905,7 +6985,7 @@ namespace AuroraAnalyzer
                         }
                     }
 
-                    // Prefer lossless OOXML CustomXML snapshot if present (available in DirectDB & CSV, 3-sheet & 8-sheet)
+                    // Prefer lossless OOXML CustomXML snapshot if present (available in DirectDB & CSV, standard & detailed)
                     if (AnalysisSnapshotCodec.TryLoadFromZip(zip, snap) && snap.TableList.Count > 0)
                     {
                         return snap;
@@ -7098,6 +7178,7 @@ namespace AuroraAnalyzer
 
             // Compare MySQL Server status counters first so Uptime can supplement elapsed time if needed
             CompareServerMetrics(before, after, res);
+            CompareServerStatsVariables(before, after, res);
             if (!res.HasElapsedTime && !res.ClockReversed && res.ServerUptimeDeltaSeconds >= 1)
             {
                 res.HasElapsedTime = true;
@@ -7132,7 +7213,7 @@ namespace AuroraAnalyzer
                 before.Tables.TryGetValue(tblName, out bt);
                 after.Tables.TryGetValue(tblName, out at);
 
-                TableComparisonItem item = CompareSingleTable(bt, at, res);
+                TableComparisonItem item = CompareSingleTable(bt, at, res, before.DbServer, after.DbServer);
                 if (res.HasElapsedTime && res.ElapsedSeconds > 0.0)
                 {
                     item.HasVelocity = true;
@@ -7410,7 +7491,8 @@ namespace AuroraAnalyzer
             }
         }
 
-        private static TableComparisonItem CompareSingleTable(SnapshotTable bt, SnapshotTable at, AnalysisComparisonResult parentRes)
+        private static TableComparisonItem CompareSingleTable(SnapshotTable bt, SnapshotTable at, AnalysisComparisonResult parentRes,
+            DbServerMetadata beforeServer, DbServerMetadata afterServer)
         {
             TableComparisonItem item = new TableComparisonItem();
 
@@ -7870,10 +7952,31 @@ namespace AuroraAnalyzer
                     AddDbSchemaDiff(parentRes, item.TableName, "テーブル設定", item.TableName, "変更", bCfg, aCfg, "警告", "Engine/RowFormat/Collation変更");
                 }
 
-                // Compare Indexes
-                CompareTableIndexes(bt.DbMeta, at.DbMeta, item, parentRes, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
-                // Compare Declared Foreign Keys
+                // Compare Declared Foreign Keys (only when full DB metadata is present on both sides)
                 CompareTableDeclaredFks(bt.DbMeta, at.DbMeta, item, parentRes, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+            }
+
+            // 3.1C Index definitions, storage engine & InnoDB statistics settings (DirectDB and ExportAndAnalyze)
+            if (bt.DbMeta != null && at.DbMeta != null)
+            {
+                if (!bothHaveDbMeta &&
+                    !string.IsNullOrEmpty(bt.DbMeta.Engine) && !string.IsNullOrEmpty(at.DbMeta.Engine) &&
+                    !string.Equals(bt.DbMeta.Engine, at.DbMeta.Engine, StringComparison.OrdinalIgnoreCase))
+                {
+                    hasIntrinsicTableChange = true;
+                    hasSchemaChange = true;
+                    hasInPlaceMutation = true;
+                    AddDiff(item, "-", "DDLスキーマ", "テーブル定義(Engine)", bt.DbMeta.Engine, at.DbMeta.Engine, "ストレージエンジン変更", "警告");
+                    AddDbSchemaDiff(parentRes, item.TableName, "テーブル設定", item.TableName, "変更", bt.DbMeta.Engine, at.DbMeta.Engine, "警告", "ストレージエンジン変更");
+                }
+
+                if (bt.DbMeta.HasIndexMetadata && at.DbMeta.HasIndexMetadata)
+                {
+                    CompareTableIndexes(bt.DbMeta, at.DbMeta, item, parentRes, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+                }
+
+                CompareTableStatsSettings(bt.DbMeta, at.DbMeta, beforeServer, afterServer, item, parentRes,
+                    ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
             }
 
             // 3.2 Column-level comparison (preserving schema order)
@@ -8697,6 +8800,20 @@ namespace AuroraAnalyzer
             res.DbSchemaDiffs.Add(d);
         }
 
+        private static string FormatIndexDefinition(DbIndexMetadata im)
+        {
+            if (im == null) return "-";
+            string keys = !string.IsNullOrEmpty(im.KeyParts) ? im.KeyParts : (im.Columns ?? "");
+            string kind = string.Equals(im.IndexName, "PRIMARY", StringComparison.OrdinalIgnoreCase)
+                ? "PRIMARY KEY"
+                : (im.NonUnique ? "INDEX" : "UNIQUE");
+            string typeTag = !string.IsNullOrEmpty(im.IndexType) ? (" [" + im.IndexType + "]") : "";
+            string visTag = "";
+            if (string.Equals(im.IsVisible, "NO", StringComparison.OrdinalIgnoreCase)) visTag = " [不可視]";
+            else if (string.Equals(im.IsVisible, "YES", StringComparison.OrdinalIgnoreCase)) visTag = " [可視]";
+            return string.Format("{0} ({1}){2}{3}", keys, kind, typeTag, visTag);
+        }
+
         private static void CompareTableIndexes(DbTableMetadata bm, DbTableMetadata am, TableComparisonItem item, AnalysisComparisonResult res,
             ref bool hasIntrinsicTableChange, ref bool hasSchemaChange, ref bool hasInPlaceMutation)
         {
@@ -8717,26 +8834,44 @@ namespace AuroraAnalyzer
                 if (bi == null && ai != null)
                 {
                     hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
-                    string def = string.Format("{0} ({1}) [{2}]", ai.Columns, ai.NonUnique ? "INDEX" : "UNIQUE", ai.IndexType);
+                    string def = FormatIndexDefinition(ai);
+                    string addNote = string.Equals(ai.IsVisible, "NO", StringComparison.OrdinalIgnoreCase)
+                        ? "テスト後に不可視インデックス追加" : "テスト後にインデックス追加";
                     AddDiff(item, "-", "インデックス", "INDEX追加: " + ai.IndexName, "なし", def, "インデックス追加", "注意");
-                    AddDbSchemaDiff(res, item.TableName, "インデックス", ai.IndexName, "追加", "-", def, "注意", "テスト後にインデックス追加");
+                    AddDbSchemaDiff(res, item.TableName, "インデックス", ai.IndexName, "追加", "-", def, "注意", addNote);
                 }
                 else if (bi != null && ai == null)
                 {
                     hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
-                    string def = string.Format("{0} ({1}) [{2}]", bi.Columns, bi.NonUnique ? "INDEX" : "UNIQUE", bi.IndexType);
+                    string def = FormatIndexDefinition(bi);
                     AddDiff(item, "-", "インデックス", "INDEX削除: " + bi.IndexName, def, "なし", "インデックス削除", "警告");
                     AddDbSchemaDiff(res, item.TableName, "インデックス", bi.IndexName, "削除", def, "-", "警告", "テスト後にインデックス削除 (クエリ計画劣化注意)");
                 }
                 else if (bi != null && ai != null)
                 {
-                    if (!string.Equals(bi.Columns, ai.Columns, StringComparison.OrdinalIgnoreCase) || bi.NonUnique != ai.NonUnique)
+                    bool bothHaveParts = !string.IsNullOrEmpty(bi.KeyParts) && !string.IsNullOrEmpty(ai.KeyParts);
+                    bool keyChanged = bothHaveParts
+                        ? !string.Equals(bi.KeyParts, ai.KeyParts, StringComparison.Ordinal)
+                        : !string.Equals(bi.Columns ?? "", ai.Columns ?? "", StringComparison.OrdinalIgnoreCase);
+                    bool uniqueChanged = bi.NonUnique != ai.NonUnique;
+                    bool typeChanged = !string.IsNullOrEmpty(bi.IndexType) && !string.IsNullOrEmpty(ai.IndexType) &&
+                                       !string.Equals(bi.IndexType, ai.IndexType, StringComparison.OrdinalIgnoreCase);
+                    bool visibleChanged = !string.IsNullOrEmpty(bi.IsVisible) && !string.IsNullOrEmpty(ai.IsVisible) &&
+                                          !string.Equals(bi.IsVisible, ai.IsVisible, StringComparison.OrdinalIgnoreCase);
+
+                    if (keyChanged || uniqueChanged || typeChanged || visibleChanged)
                     {
                         hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
-                        string bDef = string.Format("{0} ({1})", bi.Columns, bi.NonUnique ? "INDEX" : "UNIQUE");
-                        string aDef = string.Format("{0} ({1})", ai.Columns, ai.NonUnique ? "INDEX" : "UNIQUE");
-                        AddDiff(item, "-", "インデックス", "INDEX構成変更: " + ai.IndexName, bDef, aDef, "インデックス定義変更", "警告");
-                        AddDbSchemaDiff(res, item.TableName, "インデックス", ai.IndexName, "変更", bDef, aDef, "警告", "インデックス列構成変更");
+                        List<string> reasons = new List<string>();
+                        if (keyChanged) reasons.Add("キー構成・式/順序変更");
+                        if (uniqueChanged) reasons.Add("ユニーク区分変更");
+                        if (typeChanged) reasons.Add("方式変更");
+                        if (visibleChanged) reasons.Add(string.Equals(ai.IsVisible, "NO", StringComparison.OrdinalIgnoreCase) ? "不可視化(INVISIBLE)" : "可視化(VISIBLE)");
+                        string reasonText = string.Join("・", reasons.ToArray());
+                        string bDef = FormatIndexDefinition(bi);
+                        string aDef = FormatIndexDefinition(ai);
+                        AddDiff(item, "-", "インデックス", "INDEX構成変更: " + ai.IndexName, bDef, aDef, reasonText, "警告");
+                        AddDbSchemaDiff(res, item.TableName, "インデックス", ai.IndexName, "変更", bDef, aDef, "警告", reasonText);
                     }
                     else if (bi.Cardinality != ai.Cardinality && Math.Abs(ai.Cardinality - bi.Cardinality) >= Math.Max(10L, bi.Cardinality / 5))
                     {
@@ -8744,6 +8879,103 @@ namespace AuroraAnalyzer
                             bi.Cardinality.ToString("#,##0"), ai.Cardinality.ToString("#,##0"),
                             FormatSignedInt(ai.Cardinality - bi.Cardinality), "通常");
                     }
+                }
+            }
+        }
+
+        private static string NormalizeStatsSettingToken(string raw, bool isBool, bool zeroMeansDefault, out bool isDefault)
+        {
+            isDefault = false;
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string t = raw.Trim();
+            if (string.Equals(t, "DEFAULT", StringComparison.OrdinalIgnoreCase) || (zeroMeansDefault && t == "0"))
+            {
+                isDefault = true;
+                return "DEFAULT";
+            }
+            if (isBool)
+            {
+                if (t == "1" || string.Equals(t, "ON", StringComparison.OrdinalIgnoreCase)) return "ON";
+                if (t == "0" || string.Equals(t, "OFF", StringComparison.OrdinalIgnoreCase)) return "OFF";
+            }
+            return t.ToUpperInvariant();
+        }
+
+        private static string FormatTableStatsSettingDisplay(string normVal, bool isDefault, DbServerMetadata srv, string varName, bool isBool)
+        {
+            if (!isDefault) return normVal + "（テーブル指定）";
+            string sv;
+            if (srv != null && srv.Variables != null && srv.Variables.TryGetValue(varName, out sv) && !string.IsNullOrWhiteSpace(sv))
+            {
+                bool unused;
+                string normSrv = NormalizeStatsSettingToken(sv, isBool, false, out unused);
+                return normSrv + "（サーバー既定）";
+            }
+            return "サーバー既定（値未取得）";
+        }
+
+        private static void CompareSingleTableStatsOption(
+            string label, string varName, bool isBool, bool zeroMeansDefault,
+            string bRaw, string aRaw, DbServerMetadata bSrv, DbServerMetadata aSrv,
+            TableComparisonItem item, AnalysisComparisonResult res,
+            ref bool hasIntrinsicTableChange, ref bool hasSchemaChange, ref bool hasInPlaceMutation)
+        {
+            bool bDef, aDef;
+            string bNorm = NormalizeStatsSettingToken(bRaw, isBool, zeroMeansDefault, out bDef);
+            string aNorm = NormalizeStatsSettingToken(aRaw, isBool, zeroMeansDefault, out aDef);
+            if (string.IsNullOrEmpty(bNorm) || string.IsNullOrEmpty(aNorm)) return;
+            if (bDef == aDef && (bDef || string.Equals(bNorm, aNorm, StringComparison.OrdinalIgnoreCase))) return;
+
+            hasIntrinsicTableChange = true;
+            hasSchemaChange = true;
+            hasInPlaceMutation = true;
+            string bDisp = FormatTableStatsSettingDisplay(bNorm, bDef, bSrv, varName, isBool);
+            string aDisp = FormatTableStatsSettingDisplay(aNorm, aDef, aSrv, varName, isBool);
+            AddDiff(item, "-", "統計設定", label, bDisp, aDisp, "InnoDB統計設定変更", "注意");
+            AddDbSchemaDiff(res, item.TableName, "統計設定", label, "変更", bDisp, aDisp, "注意", "テーブルのInnoDB統計設定変更 (オプティマイザ実行計画に影響)");
+        }
+
+        private static void CompareTableStatsSettings(
+            DbTableMetadata bm, DbTableMetadata am, DbServerMetadata bSrv, DbServerMetadata aSrv,
+            TableComparisonItem item, AnalysisComparisonResult res,
+            ref bool hasIntrinsicTableChange, ref bool hasSchemaChange, ref bool hasInPlaceMutation)
+        {
+            if (!string.Equals(bm.Engine, "InnoDB", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(am.Engine, "InnoDB", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            CompareSingleTableStatsOption("統計の永続化 (STATS_PERSISTENT)", "innodb_stats_persistent", true, false,
+                bm.StatsPersistent, am.StatsPersistent, bSrv, aSrv, item, res, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+            CompareSingleTableStatsOption("自動再計算（永続時）(STATS_AUTO_RECALC)", "innodb_stats_auto_recalc", true, false,
+                bm.StatsAutoRecalc, am.StatsAutoRecalc, bSrv, aSrv, item, res, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+            CompareSingleTableStatsOption("サンプルページ数（永続時）(STATS_SAMPLE_PAGES)", "innodb_stats_persistent_sample_pages", false, true,
+                bm.StatsSamplePages, am.StatsSamplePages, bSrv, aSrv, item, res, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+        }
+
+        private static void CompareServerStatsVariables(AnalysisWorkbookSnapshot before, AnalysisWorkbookSnapshot after, AnalysisComparisonResult res)
+        {
+            if (before.DbServer == null || after.DbServer == null || before.DbServer.Variables == null || after.DbServer.Variables == null) return;
+            string[,] defs = new string[,] {
+                { "innodb_stats_persistent", "innodb_stats_persistent (統計の永続化)", "1" },
+                { "innodb_stats_auto_recalc", "innodb_stats_auto_recalc (自動再計算)", "1" },
+                { "innodb_stats_persistent_sample_pages", "innodb_stats_persistent_sample_pages (永続時サンプルページ数)", "0" },
+                { "innodb_stats_transient_sample_pages", "innodb_stats_transient_sample_pages (非永続時サンプルページ数)", "0" }
+            };
+            for (int i = 0; i < defs.GetLength(0); i++)
+            {
+                string varName = defs[i, 0];
+                string label = defs[i, 1];
+                bool isBool = defs[i, 2] == "1";
+                string bVal, aVal;
+                if (!before.DbServer.Variables.TryGetValue(varName, out bVal) || !after.DbServer.Variables.TryGetValue(varName, out aVal)) continue;
+                bool bDef, aDef;
+                string bNorm = NormalizeStatsSettingToken(bVal, isBool, false, out bDef);
+                string aNorm = NormalizeStatsSettingToken(aVal, isBool, false, out aDef);
+                if (string.IsNullOrEmpty(bNorm) || string.IsNullOrEmpty(aNorm)) continue;
+                if (!string.Equals(bNorm, aNorm, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddDbSchemaDiff(res, "(サーバー既定)", "統計設定", label, "変更", bNorm, aNorm, "注意", "サーバー既定のInnoDB統計設定変更");
                 }
             }
         }
@@ -9363,7 +9595,7 @@ namespace AuroraAnalyzer
             if (res.DbSchemaDiffs.Count > 0)
             {
                 res.Insights.Add(string.Format(
-                    "【要注意：DBスキーマ/DDL・インデックス変化】テスト前後でDDL/INDEX/FK定義の差分を {0} 件検出しました。テスト中のマイグレーションや意図しないスキーマ差異がないか確認してください。",
+                    "【要注意：DBスキーマ/DDL・インデックス・統計設定変化】テスト前後でDDL/INDEX/統計設定/FK定義の差分を {0} 件検出しました。テスト中のマイグレーションや意図しないスキーマ・統計設定差異がないか確認してください。",
                     res.DbSchemaDiffs.Count));
             }
 
@@ -11207,6 +11439,10 @@ function Invoke-AuroraBulkCsvExport {
             throw "対象データベース '$($ConnConfig.Database)' にエクスポート対象のBASE TABLEが見つかりませんでした。"
         }
 
+        if ($null -ne $ExportAnalysis) {
+            $dbMeta = Get-AuroraDirectDbMetadata -Client $client -TableNames $tableNames -IndexSettingsOnly -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
+            $ExportAnalysis.DbServer = $dbMeta.ServerMeta
+        }
         $progressState.TotalTables = $tableNames.Count
 
         # Pre-evaluate which tables can be resumed/skipped when -Resume is active
@@ -11257,6 +11493,12 @@ function Invoke-AuroraBulkCsvExport {
             $idx++
             $safeFile = $fileNames[$tbl]
             $csvPath = Join-Path $ExportFolder $safeFile
+            if ($null -ne $ExportAnalysis) {
+                $tblMeta = $null
+                if ($dbMeta.TableMetaMap.TryGetValue($tbl, [ref]$tblMeta)) {
+                    $ExportAnalysis.TableMetadataByFile[$csvPath] = $tblMeta
+                }
+            }
             $done = $skipPlan.psbase.Count + $newlyExportedCount
 
             if ($Resume -and $skipPlan.ContainsKey($tbl)) {
@@ -11350,12 +11592,44 @@ function Get-AuroraDirectDbMetadata {
         [Parameter(Mandatory = $true)]$Client,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
         [scriptblock]$LogCallback = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        [switch]$IndexSettingsOnly,
+        [string[]]$TableNames = @()
     )
 
     $srvMeta = New-Object AuroraAnalyzer.DbServerMetadata
-    $tblMetaMap = New-Object 'System.Collections.Generic.Dictionary[string, AuroraAnalyzer.DbTableMetadata]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $colMetaMap = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[string, AuroraAnalyzer.DbColumnMetadata]]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $tblMetaMap = New-Object 'System.Collections.Generic.Dictionary[string, AuroraAnalyzer.DbTableMetadata]' ([System.StringComparer]::Ordinal)
+    $colMetaMap = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.Dictionary[string, AuroraAnalyzer.DbColumnMetadata]]' ([System.StringComparer]::Ordinal)
+
+    # Keep the result of each catalog query independent, including tables with no indexes.
+    $filterToTargets = ($TableNames.Count -gt 0)
+    $ciUniqueMap = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $ciAmbiguous = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($tn in $TableNames) {
+        if ([string]::IsNullOrEmpty($tn)) { continue }
+        if (-not $tblMetaMap.ContainsKey($tn)) {
+            $tm = New-Object AuroraAnalyzer.DbTableMetadata
+            $tm.TableName = $tn
+            $tblMetaMap[$tn] = $tm
+        }
+        if ($ciUniqueMap.ContainsKey($tn) -and ($ciUniqueMap[$tn] -cne $tn)) {
+            [void]$ciAmbiguous.Add($tn)
+        }
+        else {
+            $ciUniqueMap[$tn] = $tn
+        }
+    }
+
+    function Resolve-TargetTableName([string]$RawName) {
+        if ([string]::IsNullOrEmpty($RawName)) { return '' }
+        if (-not $filterToTargets) { return $RawName }
+        if ($tblMetaMap.ContainsKey($RawName)) { return $RawName }
+        $mapped = $null
+        if (-not $ciAmbiguous.Contains($RawName) -and $ciUniqueMap.TryGetValue($RawName, [ref]$mapped)) {
+            return $mapped
+        }
+        return ''
+    }
 
     function Invoke-OptionalMetaQuery([string]$Sql) {
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
@@ -11364,7 +11638,14 @@ function Get-AuroraDirectDbMetadata {
             return (Wait-BackgroundTask -Handle $qh -PumpCallback $PumpCallback -CancelState $CancelState)
         }
         catch [System.OperationCanceledException] { throw }
-        catch { return $null }
+        catch {
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $source = if ($Sql -match '\bFROM\s+([\w.]+)') { $Matches[1] } else { ($Sql -split ' WHERE ')[0] }
+            $errorCode = [regex]::Match($_.Exception.GetBaseException().Message, 'MySQL Error \d+ \(\w+\)').Value
+            $message = "DBメタデータを取得できませんでした ($source)。 $errorCode".TrimEnd()
+            if ($null -ne $LogCallback) { & $LogCallback $message -1 } else { Write-Warning $message }
+            return $null
+        }
     }
 
     function Get-ColIndexMap($QueryResult) {
@@ -11394,9 +11675,9 @@ function Get-AuroraDirectDbMetadata {
         return 0L
     }
 
-    # 1. Capture SHOW GLOBAL STATUS FIRST (before SELECT * scans) for clean test workload delta
+    # 1. Capture SHOW GLOBAL STATUS before the table data scans for workload comparisons.
     $statusSql = "SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Questions','Queries','Com_select','Com_insert','Com_update','Com_delete','Com_replace','Com_commit','Com_rollback','Slow_queries','Innodb_rows_read','Innodb_rows_inserted','Innodb_rows_updated','Innodb_rows_deleted','Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_row_lock_time_max','Innodb_buffer_pool_read_requests','Innodb_buffer_pool_reads','Innodb_buffer_pool_pages_data','Innodb_buffer_pool_pages_dirty','Innodb_buffer_pool_pages_total','Innodb_data_reads','Innodb_data_writes','Innodb_os_log_written','Created_tmp_tables','Created_tmp_disk_tables','Select_full_join','Select_scan','Sort_merge_passes','Threads_connected','Threads_running','Max_used_connections','Aborted_connects','Aborted_clients','Bytes_received','Bytes_sent','Handler_read_key','Handler_read_rnd_next')"
-    $stRes = Invoke-OptionalMetaQuery $statusSql
+    $stRes = if (-not $IndexSettingsOnly) { Invoke-OptionalMetaQuery $statusSql }
     if ($null -ne $stRes -and $stRes.Columns.Count -ge 2 -and $stRes.Columns[0].Name -ieq 'Variable_name' -and $stRes.Columns[1].Name -ieq 'Value') {
         foreach ($r in $stRes.Rows) {
             if ($r.Length -lt 2 -or [string]::IsNullOrWhiteSpace($r[0])) { continue }
@@ -11409,7 +11690,11 @@ function Get-AuroraDirectDbMetadata {
     }
 
     # 2. Server & Aurora environment variables
-    $varSql = "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('version','version_comment','aurora_version','innodb_buffer_pool_size','max_connections','transaction_isolation','innodb_page_size','character_set_server','time_zone')"
+    $varNames = "'innodb_stats_persistent','innodb_stats_auto_recalc','innodb_stats_persistent_sample_pages','innodb_stats_transient_sample_pages'"
+    if (-not $IndexSettingsOnly) {
+        $varNames += ",'version','version_comment','aurora_version','innodb_buffer_pool_size','max_connections','transaction_isolation','innodb_page_size','character_set_server','time_zone'"
+    }
+    $varSql = "SHOW GLOBAL VARIABLES WHERE Variable_name IN ($varNames)"
     $varRes = Invoke-OptionalMetaQuery $varSql
     if ($null -ne $varRes -and $varRes.Columns.Count -ge 2 -and $varRes.Columns[0].Name -ieq 'Variable_name' -and $varRes.Columns[1].Name -ieq 'Value') {
         foreach ($r in $varRes.Rows) {
@@ -11420,16 +11705,38 @@ function Get-AuroraDirectDbMetadata {
     }
 
     # 3. information_schema.TABLES (physical InnoDB DATA/INDEX/FREE sizes, AUTO_INCREMENT, UPDATE_TIME)
-    $tblSql = "SELECT TABLE_NAME, ENGINE, ROW_FORMAT, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH, DATA_FREE, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
+    $tableColumns = 'TABLE_NAME, ENGINE, CREATE_OPTIONS'
+    if (-not $IndexSettingsOnly) {
+        $tableColumns += ', ROW_FORMAT, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, INDEX_LENGTH, DATA_FREE, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, TABLE_COMMENT'
+    }
+    $tblSql = "SELECT $tableColumns FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
     $tblRes = Invoke-OptionalMetaQuery $tblSql
     $tMap = Get-ColIndexMap $tblRes
-    if ($tMap.ContainsKey('TABLE_NAME') -and $tMap.ContainsKey('ENGINE') -and $tMap.ContainsKey('DATA_LENGTH')) {
+    if ($tMap.ContainsKey('TABLE_NAME') -and $tMap.ContainsKey('ENGINE')) {
         foreach ($r in $tblRes.Rows) {
-            $tn = (Get-RowStr $r $tMap 'TABLE_NAME').Trim()
+            $tn = Resolve-TargetTableName (Get-RowStr $r $tMap 'TABLE_NAME')
             if ([string]::IsNullOrEmpty($tn)) { continue }
-            $tm = New-Object AuroraAnalyzer.DbTableMetadata
+            $tm = $null
+            if (-not $tblMetaMap.TryGetValue($tn, [ref]$tm)) {
+                $tm = New-Object AuroraAnalyzer.DbTableMetadata
+                $tm.TableName = $tn
+                $tblMetaMap[$tn] = $tm
+            }
+            $tm.TableName = $tn
+            $tm.Engine = Get-RowStr $r $tMap 'ENGINE'
+            if ($tMap.ContainsKey('CREATE_OPTIONS') -and $null -ne $r[$tMap['CREATE_OPTIONS']]) {
+                # Only retain statistics options. Other options can contain quoted paths or identifiers.
+                $options = $r[$tMap['CREATE_OPTIONS']] -replace '''(?:''''|\\.|[^''\\])*''|"(?:""|\\.|[^"\\])*"|`(?:``|[^`])*`', ' '
+                $stats = @{ stats_persistent = 'DEFAULT'; stats_auto_recalc = 'DEFAULT'; stats_sample_pages = 'DEFAULT' }
+                foreach ($option in [regex]::Matches($options, '(?i)(?:^|[\s,])(stats_persistent|stats_auto_recalc|stats_sample_pages)\s*=\s*([0-9A-Za-z_]+)(?=$|[\s,])')) {
+                    $stats[$option.Groups[1].Value.ToLowerInvariant()] = $option.Groups[2].Value.ToUpperInvariant()
+                }
+                $tm.StatsPersistent = $stats.stats_persistent
+                $tm.StatsAutoRecalc = $stats.stats_auto_recalc
+                $tm.StatsSamplePages = $stats.stats_sample_pages
+            }
+            if (-not $tMap.ContainsKey('DATA_LENGTH')) { continue }
             $tm.HasMetadata    = $true
-            $tm.Engine         = Get-RowStr $r $tMap 'ENGINE'
             $tm.RowFormat      = Get-RowStr $r $tMap 'ROW_FORMAT'
             $tm.EstTableRows   = Get-RowLong $r $tMap 'TABLE_ROWS'
             $tm.AvgRowLength   = Get-RowLong $r $tMap 'AVG_ROW_LENGTH'
@@ -11446,18 +11753,17 @@ function Get-AuroraDirectDbMetadata {
             $tm.UpdateTime     = Get-RowStr $r $tMap 'UPDATE_TIME'
             $tm.TableCollation = Get-RowStr $r $tMap 'TABLE_COLLATION'
             $tm.TableComment   = Get-RowStr $r $tMap 'TABLE_COMMENT'
-            $tblMetaMap[$tn] = $tm
         }
     }
 
     # 4. information_schema.COLUMNS (exact DDL types, nullability, PK/UK/MUL keys, defaults, extra)
     $colSql = "SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"
-    $colRes = Invoke-OptionalMetaQuery $colSql
+    $colRes = if (-not $IndexSettingsOnly) { Invoke-OptionalMetaQuery $colSql }
     $cMap = Get-ColIndexMap $colRes
     if ($cMap.ContainsKey('TABLE_NAME') -and $cMap.ContainsKey('COLUMN_NAME') -and $cMap.ContainsKey('COLUMN_TYPE')) {
         foreach ($r in $colRes.Rows) {
-            $tn = (Get-RowStr $r $cMap 'TABLE_NAME').Trim()
-            $cn = (Get-RowStr $r $cMap 'COLUMN_NAME').Trim()
+            $tn = Resolve-TargetTableName (Get-RowStr $r $cMap 'TABLE_NAME')
+            $cn = Get-RowStr $r $cMap 'COLUMN_NAME'
             if ([string]::IsNullOrEmpty($tn) -or [string]::IsNullOrEmpty($cn)) { continue }
             $perTbl = $null
             if (-not $colMetaMap.TryGetValue($tn, [ref]$perTbl)) {
@@ -11480,59 +11786,91 @@ function Get-AuroraDirectDbMetadata {
     }
 
     # 5. information_schema.STATISTICS (index definitions & optimizer cardinality)
-    $idxSql = "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, CARDINALITY, INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+    $idxSql = "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, CARDINALITY, INDEX_TYPE, EXPRESSION, SUB_PART, COLLATION, IS_VISIBLE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
     $idxRes = Invoke-OptionalMetaQuery $idxSql
     $iMap = Get-ColIndexMap $idxRes
-    if ($iMap.ContainsKey('TABLE_NAME') -and $iMap.ContainsKey('INDEX_NAME') -and $iMap.ContainsKey('COLUMN_NAME')) {
-        $idxAgg = @{}
+    if ($iMap.ContainsKey('TABLE_NAME') -and $iMap.ContainsKey('INDEX_NAME') -and $iMap.ContainsKey('COLUMN_NAME') -and $iMap.ContainsKey('NON_UNIQUE')) {
+        foreach ($tm in $tblMetaMap.psbase.Values) { $tm.HasIndexMetadata = $true }
+        $indexBuilders = [Collections.Generic.Dictionary[string, hashtable]]::new([StringComparer]::Ordinal)
+        $rowOrd = 0
         foreach ($r in $idxRes.Rows) {
-            $tn = (Get-RowStr $r $iMap 'TABLE_NAME').Trim()
-            $in = (Get-RowStr $r $iMap 'INDEX_NAME').Trim()
-            $cn = (Get-RowStr $r $iMap 'COLUMN_NAME').Trim()
-            if ([string]::IsNullOrEmpty($tn) -or [string]::IsNullOrEmpty($in)) { continue }
-            $k = "$tn`0$in"
-            if (-not $idxAgg.ContainsKey($k)) {
-                $idxAgg[$k] = @{
-                    TableName   = $tn
-                    IndexName   = $in
-                    NonUnique   = ((Get-RowLong $r $iMap 'NON_UNIQUE') -ne 0)
-                    IndexType   = Get-RowStr $r $iMap 'INDEX_TYPE'
-                    Cols        = (New-Object System.Collections.Generic.List[string])
-                    Cardinality = Get-RowLong $r $iMap 'CARDINALITY'
+            $rowOrd++
+            $tn = Resolve-TargetTableName (Get-RowStr $r $iMap 'TABLE_NAME')
+            $indexName = Get-RowStr $r $iMap 'INDEX_NAME'
+            if ([string]::IsNullOrEmpty($tn) -or [string]::IsNullOrEmpty($indexName)) { continue }
+            $key = "$tn`0$indexName"
+            $builder = $null
+            if (-not $indexBuilders.TryGetValue($key, [ref]$builder)) {
+                $tm = $null
+                if (-not $tblMetaMap.TryGetValue($tn, [ref]$tm)) {
+                    $tm = New-Object AuroraAnalyzer.DbTableMetadata
+                    $tm.TableName = $tn
+                    $tm.HasIndexMetadata = $true
+                    $tblMetaMap[$tn] = $tm
                 }
+                $im = New-Object AuroraAnalyzer.DbIndexMetadata
+                $im.IndexName = $indexName
+                $im.NonUnique = (Get-RowLong $r $iMap 'NON_UNIQUE') -ne 0
+                $im.IndexType = Get-RowStr $r $iMap 'INDEX_TYPE'
+                $im.IsVisible = (Get-RowStr $r $iMap 'IS_VISIBLE').Trim().ToUpperInvariant()
+                $builder = @{
+                    Table = $tm
+                    Index = $im
+                    Parts = (New-Object System.Collections.Generic.List[object])
+                }
+                $indexBuilders.Add($key, $builder)
             }
-            $idxAgg[$k].Cols.Add($cn)
-            $cardVal = Get-RowLong $r $iMap 'CARDINALITY'
-            if ($cardVal -gt $idxAgg[$k].Cardinality) { $idxAgg[$k].Cardinality = $cardVal }
+            $cn = Get-RowStr $r $iMap 'COLUMN_NAME'
+            $expr = Get-RowStr $r $iMap 'EXPRESSION'
+            $prefix = Get-RowStr $r $iMap 'SUB_PART'
+            $part = if ($cn) { '`' + $cn.Replace('`', '``') + '`' } elseif ($expr) { "($expr)" } else { '未取得' }
+            if ($prefix) { $part += "($prefix)" }
+            if ((Get-RowStr $r $iMap 'COLLATION').Trim().ToUpperInvariant() -eq 'D') { $part += ' DESC' }
+            $builder.Parts.Add([PSCustomObject]@{
+                Seq  = (Get-RowLong $r $iMap 'SEQ_IN_INDEX')
+                Ord  = $rowOrd
+                Col  = $cn
+                Part = $part
+            })
+            $builder.Index.Cardinality = [Math]::Max($builder.Index.Cardinality, (Get-RowLong $r $iMap 'CARDINALITY'))
         }
-        foreach ($item in $idxAgg.Values) {
-            $tm = $null
-            if (-not $tblMetaMap.TryGetValue($item.TableName, [ref]$tm)) {
-                $tm = New-Object AuroraAnalyzer.DbTableMetadata
-                $tblMetaMap[$item.TableName] = $tm
+        foreach ($builder in $indexBuilders.Values) {
+            $orderedParts = @($builder.Parts | Sort-Object Seq, Ord)
+            $colNames = New-Object System.Collections.Generic.List[string]
+            $keyParts = New-Object System.Collections.Generic.List[string]
+            foreach ($p in $orderedParts) {
+                if (-not [string]::IsNullOrEmpty($p.Col)) { $colNames.Add($p.Col) }
+                $keyParts.Add($p.Part)
             }
-            $im = New-Object AuroraAnalyzer.DbIndexMetadata
-            $im.IndexName   = $item.IndexName
-            $im.NonUnique   = [bool]$item.NonUnique
-            $im.IndexType   = $item.IndexType
-            $im.Columns     = ($item.Cols.ToArray() -join ', ')
-            $im.Cardinality = [long]$item.Cardinality
-            $tm.Indexes.Add($im)
+            # Preserve the original column list for comparisons with older snapshots.
+            $builder.Index.Columns = ($colNames.ToArray() -join ', ')
+            $builder.Index.KeyParts = ($keyParts.ToArray() -join ', ')
+            $builder.Table.Indexes.Add($builder.Index)
+        }
+        foreach ($tm in $tblMetaMap.psbase.Values) {
+            if ($tm.Indexes.Count -gt 1) {
+                $sortedIdx = @($tm.Indexes | Sort-Object `
+                    @{ Expression = { if ($_.IndexName -ieq 'PRIMARY') { 0 } elseif (-not $_.NonUnique) { 1 } else { 2 } } }, `
+                    @{ Expression = { $_.IndexName } })
+                $tm.Indexes.Clear()
+                foreach ($si in $sortedIdx) { $tm.Indexes.Add($si) }
+            }
         }
     }
 
     # 6. information_schema.KEY_COLUMN_USAGE (declared foreign key constraints)
     $fkSql = "SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION"
-    $fkRes = Invoke-OptionalMetaQuery $fkSql
+    $fkRes = if (-not $IndexSettingsOnly) { Invoke-OptionalMetaQuery $fkSql }
     $fMap = Get-ColIndexMap $fkRes
     if ($fMap.ContainsKey('CONSTRAINT_NAME') -and $fMap.ContainsKey('TABLE_NAME') -and $fMap.ContainsKey('REFERENCED_TABLE_NAME')) {
         foreach ($r in $fkRes.Rows) {
-            $tn = (Get-RowStr $r $fMap 'TABLE_NAME').Trim()
-            $refT = (Get-RowStr $r $fMap 'REFERENCED_TABLE_NAME').Trim()
+            $tn = Resolve-TargetTableName (Get-RowStr $r $fMap 'TABLE_NAME')
+            $refT = Get-RowStr $r $fMap 'REFERENCED_TABLE_NAME'
             if ([string]::IsNullOrEmpty($tn) -or [string]::IsNullOrEmpty($refT)) { continue }
             $tm = $null
             if (-not $tblMetaMap.TryGetValue($tn, [ref]$tm)) {
                 $tm = New-Object AuroraAnalyzer.DbTableMetadata
+                $tm.TableName = $tn
                 $tblMetaMap[$tn] = $tm
             }
             $fkm = New-Object AuroraAnalyzer.DbForeignKeyMetadata
@@ -11578,15 +11916,15 @@ function Invoke-AuroraDirectAnalysis {
         $sessionConn = Open-AuroraReadOnlySession -ConnConfig $ConnConfig -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
         $client = $sessionConn.Client
 
-        $dbMeta = Get-AuroraDirectDbMetadata -Client $client -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
-
         $tableNames = @(Get-AuroraBaseTables -Client $client -IncludeTables $IncludeTables -ExcludeTables $ExcludeTables -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback)
         if ($tableNames.Count -eq 0) {
             throw "対象データベース '$($ConnConfig.Database)' に分析対象のBASE TABLEが見つかりませんでした。"
         }
 
+        $dbMeta = Get-AuroraDirectDbMetadata -Client $client -TableNames $tableNames -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
         $metaParts = New-Object System.Collections.Generic.List[string]
-        if ($dbMeta.TableMetaMap.Count -gt 0) { $metaParts.Add("物理容量/DDL $($dbMeta.TableMetaMap.Count)表") }
+        $physicalCount = @($dbMeta.TableMetaMap.psbase.Values | Where-Object HasMetadata).Count
+        if ($physicalCount -gt 0) { $metaParts.Add("物理容量/DDL ${physicalCount}表") }
         if ($dbMeta.ServerMeta.HasStatus) { $metaParts.Add("サーバー状態 $($dbMeta.ServerMeta.StatusCounters.Count)指標") }
         $metaSuffix = if ($metaParts.Count -gt 0) { " / DBメタ取得: " + ($metaParts -join ', ') } else { '' }
         Write-DirectLog ("DB直接分析対象テーブル数: {0} 件 (CSV出力なし・ストリーミング解析{1})" -f $tableNames.Count, $metaSuffix) 25
@@ -12246,6 +12584,78 @@ function Add-StyledExcelChart {
     return $co
 }
 
+function Get-IndexSettingsSheetData {
+    param(
+        [Parameter(Mandatory = $true)]$Analysis,
+        [string]$SubtitlePrefix = ''
+    )
+
+    function Format-StatsSetting([string]$TableValue, [string]$Variable) {
+        if ([string]::IsNullOrEmpty($TableValue)) { return '未取得' }
+        $value = $TableValue.Trim()
+        $source = 'テーブル指定'
+        if ($value -ieq 'DEFAULT' -or ($Variable -eq 'innodb_stats_persistent_sample_pages' -and $value -eq '0')) {
+            $source = 'サーバー既定'
+            if ($null -eq $Analysis.DbServer -or -not $Analysis.DbServer.Variables.TryGetValue($Variable, [ref]$value) -or [string]::IsNullOrWhiteSpace($value)) {
+                return 'サーバー既定（値未取得）'
+            }
+            $value = $value.Trim()
+        }
+        if ($Variable -in 'innodb_stats_persistent', 'innodb_stats_auto_recalc') {
+            if ($value -eq '1' -or $value -ieq 'ON') { $value = 'ON' }
+            elseif ($value -eq '0' -or $value -ieq 'OFF') { $value = 'OFF' }
+            else { $value = $value.ToUpperInvariant() }
+        }
+        return ('{0}（{1}）' -f $value, $source)
+    }
+
+    $offline = $null -eq $Analysis.DbServer -and -not $Analysis.IsDirectDb
+    $rows = [Collections.Generic.List[object[]]]::new()
+    foreach ($table in $Analysis.Tables) {
+        $meta = $table.DbMeta
+        $name = $table.TableName
+        if ($null -ne $meta -and $meta.TableName) { $name = $meta.TableName }
+        $engine = $persistent = $autoRecalc = $samplePages = $transientPages = '未取得'
+        if ($null -ne $meta -and $meta.Engine) {
+            $engine = $meta.Engine
+            if ($engine -ieq 'InnoDB') {
+                $persistent = Format-StatsSetting $meta.StatsPersistent 'innodb_stats_persistent'
+                $autoRecalc = Format-StatsSetting $meta.StatsAutoRecalc 'innodb_stats_auto_recalc'
+                $samplePages = Format-StatsSetting $meta.StatsSamplePages 'innodb_stats_persistent_sample_pages'
+                $transientPages = Format-StatsSetting 'DEFAULT' 'innodb_stats_transient_sample_pages'
+            }
+            else { $persistent = $autoRecalc = $samplePages = $transientPages = '対象外' }
+        }
+
+        if ($null -eq $meta -or $meta.Indexes.Count -eq 0) {
+            $state = if ($offline) { '未取得（DB未接続）' } elseif ($null -ne $meta -and $meta.HasIndexMetadata) { 'なし' } else { '未取得' }
+            $rows.Add(@($name, $state, '', '', '', '', $engine, $persistent, $autoRecalc, $samplePages, $transientPages))
+            continue
+        }
+        foreach ($index in $meta.Indexes) {
+            $kind = if ($index.IndexName -ieq 'PRIMARY') { 'PRIMARY KEY' } elseif ($index.NonUnique) { 'INDEX' } else { 'UNIQUE' }
+            $visible = switch ($index.IsVisible) { 'YES' { '可視' } 'NO' { '不可視' } default { '未取得' } }
+            $keyParts = if (-not [string]::IsNullOrEmpty($index.KeyParts)) { $index.KeyParts } elseif (-not [string]::IsNullOrEmpty($index.Columns)) { $index.Columns } else { '未取得' }
+            $rows.Add(@($name, $kind, $index.IndexName, $keyParts, $index.IndexType, $visible,
+                        $engine, $persistent, $autoRecalc, $samplePages, $transientPages))
+        }
+    }
+    $note = if ($offline) { 'CSVのみの分析のため、DBのインデックスと統計設定は未取得です。' }
+            else { '接続時点のDB定義。サンプルページ数と自動再計算は、統計の永続化設定に対応する列を参照してください。' }
+    $subtitle = if ([string]::IsNullOrWhiteSpace($SubtitlePrefix)) { $note } else { "$SubtitlePrefix  |  $note" }
+    return @{
+        Title           = 'テーブル別インデックスとInnoDB統計設定'
+        Subtitle        = $subtitle
+        Headers         = @('テーブル名', 'インデックス区分', 'インデックス名', 'キー列・式（定義順）', '方式', '可視性',
+                            'ストレージエンジン', '統計の永続化', '自動再計算（永続時）', 'サンプルページ数（永続時）', 'サンプルページ数（非永続時）')
+        Widths          = @(26, 23, 30, 54, 12, 12, 19, 24, 25, 28, 30)
+        CenterCols      = @(2, 5, 6, 7)
+        WrapCols        = @(1, 3, 4)
+        WarnColPatterns = @{ 2 = '^なし$'; 6 = '^不可視$'; 8 = '^OFF（テーブル指定）$'; 9 = '^OFF（テーブル指定）$' }
+        Rows            = $rows.ToArray()
+    }
+}
+
 function Export-AnalysisToExcelCom {
     param(
         [Parameter(Mandatory = $true)]$Analysis,
@@ -12278,7 +12688,7 @@ function Export-AnalysisToExcelCom {
     $sheetsToRelease = New-Object System.Collections.Generic.List[object]
 
     try {
-        $modeSheetText = if ($DetailedAnalysis) { '詳細分析8シート' } else { '標準3シート' }
+        $modeSheetText = if ($DetailedAnalysis) { '詳細分析9シート' } else { '標準4シート' }
         Write-XlsLog "Excelレポート生成開始 (Excel COM / $modeSheetText / Meiryo UI モノトーン仕様)..." 60
         try { $excel = New-Object -ComObject Excel.Application }
         catch [System.Runtime.InteropServices.COMException] {
@@ -12289,7 +12699,7 @@ function Export-AnalysisToExcelCom {
         $excel.DisplayAlerts = $false
         $excel.ScreenUpdating = $false
         try { $excel.EnableEvents = $false } catch { }
-        $targetSheetCount = if ($DetailedAnalysis) { 8 } else { 3 }
+        $targetSheetCount = if ($DetailedAnalysis) { 9 } else { 4 }
         $excel.SheetsInNewWorkbook = $targetSheetCount
         $wb = $excel.Workbooks.Add()
         while ($wb.Worksheets.Count -lt $targetSheetCount) {
@@ -12313,6 +12723,9 @@ function Export-AnalysisToExcelCom {
             $wsGuide = $wb.Worksheets.Item(8); $wsGuide.Name = '08_性能試験ガイド・警告'
             $initSheets = @($wsSummary, $wsTables, $wsCols, $wsDist, $wsNum, $wsTime, $wsRel, $wsGuide)
         }
+        $wsIndex = $wb.Worksheets.Item($targetSheetCount)
+        $wsIndex.Name = '09_インデックス・統計設定'
+        $initSheets += ,$wsIndex
 
         foreach ($s in $initSheets) {
             $sheetsToRelease.Add($s)
@@ -13417,6 +13830,38 @@ function Export-AnalysisToExcelCom {
         Format-ExcelSheetCommon -Sheet $wsGuide -FreezeRow 5 -Landscape $true
         } # end if ($DetailedAnalysis)
 
+        # ======================================================================
+        #  SHEET 9: 09_インデックス・統計設定 (Indexes & InnoDB Statistics Settings)
+        # ======================================================================
+        Write-XlsLog 'シート作成中: 09_インデックス・統計設定...' 97
+        $indexSubPrefix = "分析日時: {0}{1}  |  出力構成: {2}" -f $Analysis.AnalyzedAt.ToString('yyyy/MM/dd HH:mm:ss'), $dbLabelPart, $modeSheetText
+        $indexSheet = Get-IndexSettingsSheetData -Analysis $Analysis -SubtitlePrefix $indexSubPrefix
+        $colCount = $indexSheet.Headers.Count
+        Set-ColumnWidths -Sheet $wsIndex -Widths $indexSheet.Widths
+        Set-SheetTitleBanner -Sheet $wsIndex -Title $indexSheet.Title -Subtitle $indexSheet.Subtitle -EndCol $colCount
+        $matrix = New-Object 'object[,]' ([Math]::Max(1, $indexSheet.Rows.Count)), $colCount
+        $formats = @{}
+        for ($c = 0; $c -lt $colCount; $c++) { $formats[$c + 1] = '@' }
+        for ($r = 0; $r -lt $indexSheet.Rows.Count; $r++) {
+            for ($c = 0; $c -lt $colCount; $c++) { $matrix[$r, $c] = $indexSheet.Rows[$r][$c] }
+        }
+        $endRow = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsIndex -StartRow 4 -StartCol 1 `
+            -Headers $indexSheet.Headers -DataMatrix $matrix -RowCount $indexSheet.Rows.Count -ColumnFormats $formats `
+            -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols
+        for ($r = 0; $r -lt $indexSheet.Rows.Count; $r++) {
+            $excelRow = 5 + $r
+            foreach ($wc in $indexSheet.WarnColPatterns.Keys) {
+                $valStr = [string]$matrix[$r, ($wc - 1)]
+                if ($valStr -match $indexSheet.WarnColPatterns[$wc]) {
+                    $cell = $wsIndex.Cells.Item($excelRow, $wc)
+                    $cell.Font.Color = $warnOle
+                    $cell.Font.Bold = $true
+                    $cell.Interior.Color = $warnBgOle
+                }
+            }
+        }
+        Format-ExcelSheetCommon -Sheet $wsIndex -FreezeRow 4 -AutoFilterRange "A4:$(ConvertTo-ExcelColLetter $colCount)$endRow" -Landscape $true
+
         # Embed lossless full-fidelity snapshot via standard OOXML CustomXMLPart (zero visible sheet clutter)
         $snapshotXml = [AuroraAnalyzer.AnalysisSnapshotCodec]::SerializeToXml($Analysis, $DbLabel)
         if (-not [string]::IsNullOrEmpty($snapshotXml)) {
@@ -13508,6 +13953,7 @@ function Export-AnalysisToOpenXml {
             [int[]]$CenterCols = @(),
             [int[]]$WrapCols = @(),
             [int[]]$WarnCols = @(),
+            [hashtable]$WarnColPatterns = @{},
             [int[]]$WarnPositiveIntCols = @(),
             [int[]]$NavyOptimalCols = @(),
             [bool]$HighlightCatOnWarnCol1 = $false,
@@ -13612,6 +14058,9 @@ function Export-AnalysisToOpenXml {
                     $isWarn = $false
                     if ($WarnCols -contains $col1) {
                         if (Test-WarningCellText -Text ([string]$v)) { $isWarn = $true }
+                    }
+                    if (-not $isWarn -and $WarnColPatterns.ContainsKey($col1)) {
+                        if ([string]$v -match $WarnColPatterns[$col1]) { $isWarn = $true }
                     }
                     if (-not $isWarn -and $HighlightCatOnWarnCol1 -and $col1 -eq 2 -and $rowVals.Count -gt 0) {
                         if (Test-WarningCellText -Text ([string]$rowVals[0])) { $isWarn = $true }
@@ -13976,7 +14425,7 @@ function Export-AnalysisToOpenXml {
 
     $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $stagingPath = New-AnalysisStagingPath $OutputPath
-    $modeSheetText = if ($DetailedAnalysis) { '詳細分析8シート' } else { '標準3シート' }
+    $modeSheetText = if ($DetailedAnalysis) { '詳細分析9シート' } else { '標準4シート' }
     if ($null -ne $LogCallback) { & $LogCallback "Excelレポート生成中 (OpenXML / $modeSheetText)" 60 }
 
     $isDirectDb = [bool]$Analysis.IsDirectDb
@@ -14118,6 +14567,13 @@ function Export-AnalysisToOpenXml {
         $sheetNames.Add('08_性能試験ガイド・警告')
         $sheetXmls.Add((Build-SheetXml -Title '性能試験設計ガイド・検出警告一覧' -Subtitle $subInfo -Headers @('重要度','カテゴリ','テーブル名','カラム名','検出値・指標','Aurora / 性能試験への影響','推奨アクション') -Rows $s8Rows -ColWidths @(10,18,22,18,28,42,46) -CenterCols @(1,2) -WrapCols @(5,6,7) -WarnCols @(1) -HighlightCatOnWarnCol1 $true))
     }
+
+    $indexSubPrefix = "分析日時: {0}{1} | 出力構成: {2}" -f $Analysis.AnalyzedAt.ToString('yyyy/MM/dd HH:mm:ss'), $dbLabelPart, $modeSheetText
+    $indexSheet = Get-IndexSettingsSheetData -Analysis $Analysis -SubtitlePrefix $indexSubPrefix
+    $sheetNames.Add('09_インデックス・統計設定')
+    $sheetXmls.Add((Build-SheetXml -Title $indexSheet.Title -Subtitle $indexSheet.Subtitle -Headers $indexSheet.Headers `
+        -Rows $indexSheet.Rows -ColWidths $indexSheet.Widths -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols `
+        -WarnColPatterns $indexSheet.WarnColPatterns))
 
     $hasChart1 = ($Analysis.Tables.Count -gt 0)
 
@@ -15373,8 +15829,8 @@ function Export-ComparisonToExcelCom {
         }
         $pRow = $srvEnd + 2
 
-        # Section 4C: DDL / Index / Declared FK Schema Diffs
-        Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '4C. DDLスキーマ・インデックス・外部キー制約 変更一覧 (DB直接分析時)'
+        # Section 4C: DDL / Index / Statistics Settings / Declared FK Schema Diffs
+        Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '4C. DDLスキーマ・インデックス・統計設定・外部キー制約 変更一覧 (DB接続分析時)'
         $pRow++
         $schItems = @($Comparison.DbSchemaDiffs)
         $mSch = New-Object 'object[,]' ([Math]::Max(1, $schItems.Count)), 8
@@ -15976,7 +16432,7 @@ function Export-ComparisonToOpenXml {
         @{ Title = '3. テスト期間中の時系列アクティビティ増分 (月別・日別・時間帯別)'; Headers = @('粒度','対象テーブル.日時カラム','期間・時間帯','開始前件数','開始後件数','増減件数','増減率'); Rows = $s8TsRows; NumStyles = @{4=6;5=6;6=14;7=20}; SignedCols = @(6); CenterCols = @(1,3) },
         @{ Title = '4A. Aurora / MySQL 実物理容量・断片化・AUTO_INCREMENT 推移 (DB直接分析時)'; Headers = @('テーブル名','実Data前(KB)','実Data後(KB)','Data増減(KB)','実Index前(KB)','実Index後(KB)','Index増減(KB)','断片化空き増減(KB)','AI開始前','AI開始後','AUTO_INCREMENT増減/ギャップ'); Rows = $s8PhysRows; NumStyles = @{2=12;3=12;4=18;5=12;6=12;7=18;8=18;9=6;10=6}; SignedCols = @(4,7,8); CenterCols = @(11); WrapCols = @(11); AlertCol = 11 },
         @{ Title = '4B. Aurora / MySQL サーバー負荷統計差分 (SHOW GLOBAL STATUS)'; Headers = @('カテゴリ','サーバー指標','開始前','開始後','テスト期間増分','平均レート(/秒)','判定','性能試験上の意味・所見'); Rows = $s8SrvRows; CenterCols = @(1,7); WrapCols = @(8); AlertCol = 7 },
-        @{ Title = '4C. DDLスキーマ・インデックス・外部キー制約 変更一覧 (DB直接分析時)'; Headers = @('テーブル名','種別','対象名','変更区分','開始前定義','開始後定義','重要度','備考'); Rows = $s8SchRows; CenterCols = @(2,4,7); WrapCols = @(5,6,8); AlertCol = 7 },
+        @{ Title = '4C. DDLスキーマ・インデックス・統計設定・外部キー制約 変更一覧 (DB接続分析時)'; Headers = @('テーブル名','種別','対象名','変更区分','開始前定義','開始後定義','重要度','備考'); Rows = $s8SchRows; CenterCols = @(2,4,7); WrapCols = @(5,6,8); AlertCol = 7 },
         @{ Title = '5. JMeter 並列適性・一意キー候補の変化'; Headers = @('変化状態','テーブル名','キーカラム','データ型','開始前キー数','開始後キー数','キー数増減','JMeter並列適性 (前→後)'); Rows = $s8JmRows; NumStyles = @{5=6;6=6;7=14}; SignedCols = @(7); CenterCols = @(1,4); WrapCols = @(8); StatusCol = 1 },
         @{ Title = '6. テスト前後比較 総合所見・チェックポイント'; Headers = @('No','区分','総合所見'); Rows = $s8InsRows; NumStyles = @{1=6}; CenterCols = @(1,2); WrapCols = @(3); StatusCol = 2 }
     )
@@ -16616,7 +17072,7 @@ function New-AnalyzerGuiForm {
     $gbCompare.Controls.Add($btnSwapFiles)
 
     $lblCmpInfo = New-Object System.Windows.Forms.Label
-    $lblCmpInfo.Text = "【出力される比較Excelレポート構成 (8シート / CSV未出力のDB直接分析レポート完全対応・CustomXMLハッシュ照合)】`r`n・01_比較サマリー: 12種KPIカード(件数速度・行変動・警告・FK・DB状態)、変更区分サマリー、推移比較グラフ、総合所見`r`n・02_全テーブル比較一覧 / 03_更新 / 04_追加 / 05_変更なし: 増減率・増減速度・行変動内訳(挿入/更新/削除)・変更/不変列数・ハッシュ`r`n・06_カラム・統計差分詳細: ハッシュ・DDL・INDEX・FK・物理容量・AUTO_INCREMENT・数値合計/パーセンタイル・分布・日時差分`r`n・07_全カラム比較一覧: 全テーブルの全カラムを変更あり/変更なしで一覧化 (フィルタ抽出・値ハッシュ照合根拠付き)`r`n・08_性能・DB・時系列・品質変化: 警告推移、FK孤立行/ファンアウト、時間帯増分、MySQLサーバー負荷・物理InnoDB・JMeter適性"
+    $lblCmpInfo.Text = "【出力される比較Excelレポート構成 (8シート / CSV未出力のDB直接分析レポート完全対応・CustomXMLハッシュ照合)】`r`n・01_比較サマリー: 12種KPIカード(件数速度・行変動・警告・FK・DB状態)、変更区分サマリー、推移比較グラフ、総合所見`r`n・02_全テーブル比較一覧 / 03_更新 / 04_追加 / 05_変更なし: 増減率・増減速度・行変動内訳(挿入/更新/削除)・変更/不変列数・ハッシュ`r`n・06_カラム・統計差分詳細: ハッシュ・DDL・INDEX・統計設定・FK・物理容量・AUTO_INCREMENT・数値合計/パーセンタイル・分布・日時差分`r`n・07_全カラム比較一覧: 全テーブルの全カラムを変更あり/変更なしで一覧化 (フィルタ抽出・値ハッシュ照合根拠付き)`r`n・08_性能・DB・時系列・品質変化: 警告推移、FK孤立行/ファンアウト、時間帯増分、MySQLサーバー負荷・物理InnoDB・DDL/INDEX/統計設定・JMeter適性"
     $lblCmpInfo.Font = $fontSmall; $lblCmpInfo.ForeColor = $cMuted
     $lblCmpInfo.BackColor = $cBg
     $lblCmpInfo.BorderStyle = 'FixedSingle'
@@ -17276,7 +17732,7 @@ function New-AnalyzerGuiForm {
                 -CancelState $cancelState `
                 -PumpCallback $pumpUi
 
-            $sheetModeLabel = if ($useDetailed) { '詳細分析 (8シート)' } else { '標準出力 (3シート)' }
+            $sheetModeLabel = if ($useDetailed) { '詳細分析 (9シート)' } else { '標準出力 (4シート)' }
             $msgDone = if ($runMode -eq 'ExportOnly') {
                 $skipCnt = @($res.ExportedTables | Where-Object { $_.Skipped }).Count
                 $newCnt = $res.ExportedTables.Count - $skipCnt

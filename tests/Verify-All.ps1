@@ -29,6 +29,44 @@ function Assert-True {
     }
 }
 
+function Get-IndexSheetRows([string]$Path) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        function Read-Part([string]$Name) {
+            $reader = [IO.StreamReader]::new($zip.GetEntry($Name).Open())
+            try { return [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        $wb = Read-Part 'xl/workbook.xml'
+        $sheet = $wb.workbook.sheets.sheet | Where-Object name -ceq '09_インデックス・統計設定'
+        $rid = $sheet.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+        $rels = Read-Part 'xl/_rels/workbook.xml.rels'
+        $target = ($rels.Relationships.Relationship | Where-Object Id -ceq $rid).Target
+        $part = [Uri]::new([Uri]'http://workbook/xl/workbook.xml', $target).AbsolutePath.TrimStart('/')
+        $xml = Read-Part $part
+        $strings = @()
+        if ($null -ne $zip.GetEntry('xl/sharedStrings.xml')) {
+            $strings = @((Read-Part 'xl/sharedStrings.xml').DocumentElement.ChildNodes | ForEach-Object { $_.InnerText })
+        }
+        foreach ($row in $xml.worksheet.sheetData.row) {
+            if ([int]$row.r -lt 5) { continue }
+            $cells = @{}
+            foreach ($cell in $row.c) {
+                $col = $cell.r -replace '\d+$', ''
+                $cells[$col] = if ($cell.GetAttribute('t') -eq 's') { $strings[[int]$cell.v] } else { $cell.InnerText }
+            }
+            $cells
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+function Assert-ReadOnlyQueries([string[]]$Queries, [string]$Mode) {
+    $unexpected = @($Queries | Where-Object {
+        $_ -notin 'SET NAMES utf8mb4', 'SET SESSION TRANSACTION READ ONLY' -and ($_ -notmatch '^(SELECT |SHOW )' -or $_.Contains(';'))
+    })
+    Assert-True ($Queries[0] -eq 'SET NAMES utf8mb4' -and $Queries[1] -eq 'SET SESSION TRANSACTION READ ONLY' -and $unexpected.Count -eq 0) "$Mode sets read-only before reading and issues only SELECT and SHOW afterwards"
+}
+
 function Get-ContentSha256 {
     param([Parameter(Mandatory = $true)][string]$LiteralPath)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -186,6 +224,7 @@ namespace AuroraTestMock
         public int DataRepeats { get; set; }
         public string RowEstimate { get; set; }
         public bool BinaryMemo { get; set; }
+        public bool LimitMetadata { get; set; }
         public string LastError { get; private set; }
         private readonly object _sqlSync = new object();
         private readonly List<string> _executedSqls = new List<string>();
@@ -420,6 +459,35 @@ namespace AuroraTestMock
                             new string[] { "mock_orders", "BASE TABLE" }
                         }, ref seq, false);
                     }
+                    else if (sql.StartsWith("SHOW GLOBAL VARIABLES", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string[][] variables = LimitMetadata ? new string[0][] : new string[][] {
+                            new string[] { "innodb_stats_persistent", "OFF" }, new string[] { "innodb_stats_auto_recalc", "ON" },
+                            new string[] { "innodb_stats_persistent_sample_pages", "37" }, new string[] { "innodb_stats_transient_sample_pages", "11" }
+                        };
+                        SendResultSet(ns, new string[] { "Variable_name", "Value" }, variables, ref seq, false);
+                    }
+                    else if (sql.IndexOf("FROM information_schema.TABLES", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                             sql.IndexOf("CREATE_OPTIONS", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        SendResultSet(ns, new string[] { "TABLE_NAME", "ENGINE", "CREATE_OPTIONS" }, new string[][] {
+                            new string[] { "mock_users", "InnoDB", "stats_persistent=1 STATS_AUTO_RECALC=0 stats_sample_pages=27" },
+                            new string[] { "mock_orders", "InnoDB", "" }
+                        }, ref seq, false);
+                    }
+                    else if (sql.IndexOf("FROM information_schema.STATISTICS", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (LimitMetadata)
+                            WritePkt(ns, new byte[] { 0xFF, 0x76, 0x04, 35, 52, 50, 48, 48, 48 }, ref seq); // 1142 / 42000
+                        else
+                            SendResultSet(ns, new string[] { "TABLE_NAME", "INDEX_NAME", "NON_UNIQUE", "SEQ_IN_INDEX", "COLUMN_NAME",
+                                "CARDINALITY", "INDEX_TYPE", "EXPRESSION", "SUB_PART", "COLLATION", "IS_VISIBLE" }, new string[][] {
+                                new string[] { "mock_users", "idx_name_plan", "1", "1", "name", "2", "BTREE", null, "8", "A", "YES" },
+                                new string[] { "mock_users", "idx_name_plan", "1", "2", "plan", "3", "BTREE", null, null, "D", "YES" },
+                                new string[] { "mock_users", "PRIMARY", "0", "1", "id", "3", "BTREE", null, null, "A", "YES" },
+                                new string[] { "mock_users", "ux_plan", "0", "1", null, "2", "BTREE", "lower(`plan`)", null, "A", "NO" }
+                            }, ref seq, false);
+                    }
                     else if (sql.IndexOf("information_schema.tables", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         SendResultSet(ns, new string[] { "TABLE_NAME", "TABLE_ROWS" }, new string[][] {
@@ -471,7 +539,7 @@ namespace AuroraTestMock
                 {
                     foreach (string cell in r)
                     {
-                        if (cell == null && BinaryMemo) ms.Write(new byte[] { 2, 0xFF, 0x2C }, 0, 3);
+                        if (cell == null && applyDelay && BinaryMemo) ms.Write(new byte[] { 2, 0xFF, 0x2C }, 0, 3);
                         else if (cell == null) ms.WriteByte(0xFB);
                         else WriteLenStr(ms, cell);
                     }
@@ -546,8 +614,13 @@ namespace AuroraTestMock
             $exFiles = @(Invoke-AuroraBulkCsvExport -ConnConfig $cfg -ExportFolder $expDir)
             Assert-True ($mock.AuthSucceeded -and $exFiles.Count -eq 2) "MySQL 8.4.7 protocol ($authMode auth) connected and bulk-exported 2 tables cleanly"
 
+            $exportQueries = $mock.GetExecutedSqls()
+            Assert-True (@($exportQueries -match 'CREATE_OPTIONS|information_schema\.STATISTICS|SHOW GLOBAL VARIABLES').Count -eq 0) "CSV-only export does not fetch report metadata"
+            $mock.ClearExecutedSqls()
+
             # Direct DB streaming analysis without exporting any CSV files
             $directAn = Invoke-AuroraDirectAnalysis -ConnConfig $cfg -DbLabel "Direct_$authMode"
+            Assert-ReadOnlyQueries $mock.GetExecutedSqls() 'DirectAnalyze'
             $csvAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($expDir)
             $directUsers = $directAn.Tables | Where-Object { $_.TableName -eq 'mock_users' }
             $csvUsers = $csvAn.Tables | Where-Object { $_.TableName -eq 'mock_users' }
@@ -594,10 +667,12 @@ namespace AuroraTestMock
                 [IO.File]::WriteAllLines($mockList, @('[DatabaseList]', "検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mock.Port);Database=mockdb;UserName=tester;UseSSL=False"), [Text.Encoding]::UTF8)
                 $portableCsv = Join-Path $workDir 'portable_csv'
                 $portableReport = Join-Path $workDir 'portable.xlsx'
+                $mock.ClearExecutedSqls()
                 $portableOut = & $batPath -Mode ExportAndAnalyze -NoGui -A5DbListPath $mockList -A5DbName '検証DB' -DbPassword $cfg.Password -InputFolder $portableCsv -OutputPath $portableReport -ExcelEngine OpenXml
                 Assert-True ($LASTEXITCODE -eq 0 -and @(Get-ChildItem -LiteralPath $portableCsv -Filter '*.csv').Count -eq 2 -and (Test-Path -LiteralPath $portableReport)) "Portable .bat export authenticates and creates two CSVs and an Excel report"
                 if ($LASTEXITCODE -ne 0) { Write-Host ($portableOut -join "`n") -ForegroundColor Red }
 
+                Assert-ReadOnlyQueries $mock.GetExecutedSqls() 'ExportAndAnalyze'
                 $portableDirectDir = Join-Path $workDir 'portable_direct_out'
                 New-Item -ItemType Directory -Path $portableDirectDir -Force | Out-Null
                 $portableDirectReport = Join-Path $portableDirectDir 'portable_direct.xlsx'
@@ -605,6 +680,26 @@ namespace AuroraTestMock
                 $portableDirectCsvs = @(Get-ChildItem -LiteralPath $portableDirectDir -Filter '*.csv' -Recurse).Count
                 Assert-True ($LASTEXITCODE -eq 0 -and $portableDirectCsvs -eq 0 -and (Test-Path -LiteralPath $portableDirectReport)) "Portable .bat DirectAnalyze creates Excel report without InputFolder or CSV export"
                 if ($LASTEXITCODE -ne 0) { Write-Host ($portableDirectOut -join "`n") -ForegroundColor Red }
+                foreach ($path in $portableReport, $portableDirectReport) {
+                    $rows = @(Get-IndexSheetRows $path)
+                    $pk = $rows | Where-Object { $_.C -ceq 'PRIMARY' }
+                    $idx = $rows | Where-Object { $_.C -ceq 'idx_name_plan' }
+                    $ux = $rows | Where-Object { $_.C -ceq 'ux_plan' }
+                    $none = $rows | Where-Object { $_.A -ceq 'mock_orders' }
+                    Assert-True ($rows.Count -eq 4 -and $pk.B -eq 'PRIMARY KEY' -and $idx.B -eq 'INDEX' -and $idx.D -ceq '`name`(8), `plan` DESC' -and $idx.F -eq '可視' -and $ux.B -eq 'UNIQUE' -and $ux.D -ceq '(lower(`plan`))' -and $ux.F -eq '不可視') "Default workbook shows ordered composite, primary and invisible functional indexes ($path)"
+                    Assert-True ($pk.H -eq 'ON（テーブル指定）' -and $pk.I -eq 'OFF（テーブル指定）' -and $pk.J -eq '27（テーブル指定）' -and $none.B -eq 'なし' -and $none.H -eq 'OFF（サーバー既定）' -and $none.I -eq 'ON（サーバー既定）' -and $none.J -eq '37（サーバー既定）' -and $none.K -eq '11（サーバー既定）') "Workbook distinguishes table overrides, inherited settings and confirmed absence of indexes ($path)"
+                }
+                $offlinePath = Join-Path $workDir 'offline_detailed.xlsx'
+                $mock.ClearExecutedSqls()
+                $null = Invoke-AnalyzerPipeline -RunMode AnalyzeOnly -CsvFolder $portableCsv -ExcelOutputPath $offlinePath -Engine OpenXml -DetailedAnalysis
+                $offlineRows = @(Get-IndexSheetRows $offlinePath)
+                Assert-True ($mock.GetExecutedSqls().Length -eq 0 -and $offlineRows.Count -eq 2 -and @($offlineRows | Where-Object { $_.B -ne '未取得（DB未接続）' -or $_.H -ne '未取得' }).Count -eq 0) 'CSV-only detailed report includes every table with offline metadata status'
+
+                $mock.LimitMetadata = $true
+                $limitedPath = Join-Path $workDir 'limited.xlsx'
+                $null = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $cfg -ExcTables 'mock_users' -ExcelOutputPath $limitedPath -Engine OpenXml
+                $limited = @(Get-IndexSheetRows $limitedPath)
+                Assert-True ($limited.Count -eq 1 -and $limited[0].A -eq 'mock_orders' -and $limited[0].B -eq '未取得' -and $limited[0].H -eq 'サーバー既定（値未取得）') 'Denied index query and unavailable defaults remain unknown for the selected table'
                 $crossMode = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($portableDirectReport,$portableReport)
                 Assert-True ($crossMode.TotalUniqueTableCount -eq 2 -and $crossMode.UnchangedTableCount -eq 2) "Direct and CSV-backed Excel reports have identical table and column statistics"
             }
@@ -667,6 +762,8 @@ namespace AuroraTestMock
         $resumeLog = [Collections.Generic.List[string]]::new()
         $resumedRes = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $resumeCfg -CsvFolder $resumeDir -ExcelOutputPath $resumeXlsx -Engine 'OpenXml' -Resume -LogCallback { param($message) $resumeLog.Add($message) }
         Assert-True (($resumeLog -match 'CSV解析中.*mock_users.csv').Count -eq 1 -and ($resumeLog -match '出力時の集計を使用.*mock_orders.csv').Count -eq 1) "Resume reads only skipped CSVs and uses the streamed profile for newly exported tables"
+        $resumedIndexes = @(Get-IndexSheetRows $resumeXlsx)
+        Assert-True ($resumedIndexes.Count -eq 4 -and @($resumedIndexes | Where-Object { $_.A -eq 'mock_users' -and $_.C -eq 'PRIMARY' }).Count -eq 1) "Resumed workbook includes current DB metadata for the skipped CSV and excludes unrelated files"
         $usersExpEntry = $resumedRes.ExportedTables | Where-Object { $_.TableName -eq 'mock_users' }
         $ordersExpEntry = $resumedRes.ExportedTables | Where-Object { $_.TableName -eq 'mock_orders' }
         Assert-True ($resumedRes.ExportedTables.Count -eq 2 -and $usersExpEntry.Skipped -and -not $ordersExpEntry.Skipped) "Resume skips already-exported mock_users and exports only remaining mock_orders"
@@ -983,18 +1080,18 @@ namespace AuroraTestMock
     Assert-True (@($an.Warnings | Where-Object { $_.Category -eq '大容量ペイロード' -and $_.TableName -eq 'orders' -and $_.ColumnName -eq 'payload_json' }).Count -ge 1) "Detected Large Payload warning on orders.payload_json"
     Assert-True (@($an.Warnings | Where-Object { $_.Category -eq '全NULLカラム' -and $_.TableName -eq 'audit_logs' -and $_.ColumnName -eq 'legacy_trace_id' }).Count -ge 1) "Detected 100% NULL column warning on audit_logs.legacy_trace_id"
 
-    # Execute TWO-STAGE .bat -> .ps1 invocation (Excel COM: Default 3 sheets & Detailed 8 sheets)
+    # Execute TWO-STAGE .bat -> .ps1 invocation (Excel COM: Default 4 sheets & Detailed 9 sheets)
     $excelBefore = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $outCom = Join-Path $workDir 'Aurora_Report_COM.xlsx'
     $batCmd = "`"$batPath`" -Mode AnalyzeOnly -NoGui -InputFolder `"$csvDir`" -OutputPath `"$outCom`" -ExcelEngine Com"
     $batOut = cmd.exe /c $batCmd 2>&1
     $batExit = $LASTEXITCODE
-    Assert-True ($batExit -eq 0 -and (Test-Path -LiteralPath $outCom)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Default 3-sheet) exited 0 and created report ($outCom)"
+    Assert-True ($batExit -eq 0 -and (Test-Path -LiteralPath $outCom)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Default 4-sheet) exited 0 and created report ($outCom)"
     if ($batExit -ne 0) { Write-Host ($batOut -join "`n") -ForegroundColor Red }
 
     $outComDetail = Join-Path $workDir 'Aurora_Report_COM_Detail.xlsx'
     $batOutDetail = cmd.exe /c "`"$batPath`" -Mode AnalyzeOnly -NoGui -DetailedAnalysis -InputFolder `"$csvDir`" -OutputPath `"$outComDetail`" -ExcelEngine Com" 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outComDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Detailed 8-sheet) exited 0 and created report"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outComDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Detailed 9-sheet) exited 0 and created report"
     if ($LASTEXITCODE -ne 0) { Write-Host ($batOutDetail -join "`n") -ForegroundColor Red }
 
     Start-Sleep -Milliseconds 500
@@ -1002,28 +1099,30 @@ namespace AuroraTestMock
     $leakedExcel = @($excelAfter | Where-Object { $excelBefore -notcontains $_ })
     Assert-True ($leakedExcel.Count -eq 0) "Zero lingering EXCEL.EXE COM processes after generation"
 
-    # Also test OpenXML Fallback engine via .bat (Default 3 sheets & Detailed 8 sheets)
+    # Also test OpenXML Fallback engine via .bat (Default 4 sheets & Detailed 9 sheets)
     $outXml = Join-Path $workDir 'Aurora_Report_OpenXML.xlsx'
     $batOut2 = cmd.exe /c "`"$batPath`" -Mode AnalyzeOnly -NoGui -InputFolder `"$csvDir`" -OutputPath `"$outXml`" -ExcelEngine OpenXml" 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outXml)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (OpenXML fallback Default 3-sheet) exited 0 and created report"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outXml)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (OpenXML fallback Default 4-sheet) exited 0 and created report"
     if ($LASTEXITCODE -ne 0) { Write-Host ($batOut2 -join "`n") -ForegroundColor Red }
 
     $outXmlDetail = Join-Path $workDir 'Aurora_Report_OpenXML_Detail.xlsx'
     $batOut2Detail = cmd.exe /c "`"$batPath`" -Mode AnalyzeOnly -NoGui -DetailedAnalysis -InputFolder `"$csvDir`" -OutputPath `"$outXmlDetail`" -ExcelEngine OpenXml" 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outXmlDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (OpenXML fallback Detailed 8-sheet) exited 0 and created report"
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outXmlDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (OpenXML fallback Detailed 9-sheet) exited 0 and created report"
     if ($LASTEXITCODE -ne 0) { Write-Host ($batOut2Detail -join "`n") -ForegroundColor Red }
 
-    Write-Host "`n=== 6. Deep OOXML Verification (Default 3 Sheets vs Detailed 8 Sheets, Header Term, Rich Contents, Font/Colors/Charts) ===" -ForegroundColor Cyan
+    Write-Host "`n=== 6. Deep OOXML Verification (Default 4 Sheets vs Detailed 9 Sheets, Header Term, Rich Contents, Font/Colors/Charts) ===" -ForegroundColor Cyan
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $defaultSheets = @('01_サマリー','02_テーブル一覧','03_カラム分析')
+    $coreSheets = @('01_サマリー','02_テーブル一覧','03_カラム分析')
     $detailOnlySheets = @('04_分布・割合分析','05_数値統計・ヒストグラム','06_時系列分析','07_リレーション・ファンアウト','08_性能試験ガイド・警告')
-    $allEightSheets = $defaultSheets + $detailOnlySheets
+    $indexSheetName = '09_インデックス・統計設定'
+    $defaultSheets = $coreSheets + $indexSheetName
+    $allSheets = $coreSheets + $detailOnlySheets + $indexSheetName
 
     $auditTargets = @(
-        @{ Name = 'Excel COM (Default 3-sheet)';      Path = $outCom;       Detailed = $false; MinCharts = 5 },
-        @{ Name = 'OpenXML Fallback (Default 3-sheet)'; Path = $outXml;     Detailed = $false; MinCharts = 1 },
-        @{ Name = 'Excel COM (Detailed 8-sheet)';     Path = $outComDetail; Detailed = $true;  MinCharts = 9 },
-        @{ Name = 'OpenXML Fallback (Detailed 8-sheet)'; Path = $outXmlDetail; Detailed = $true; MinCharts = 1 }
+        @{ Name = 'Excel COM (Default 4-sheet)';      Path = $outCom;       Detailed = $false; MinCharts = 5 },
+        @{ Name = 'OpenXML Fallback (Default 4-sheet)'; Path = $outXml;     Detailed = $false; MinCharts = 1 },
+        @{ Name = 'Excel COM (Detailed 9-sheet)';     Path = $outComDetail; Detailed = $true;  MinCharts = 9 },
+        @{ Name = 'OpenXML Fallback (Detailed 9-sheet)'; Path = $outXmlDetail; Detailed = $true; MinCharts = 1 }
     )
     foreach ($pair in $auditTargets) {
         $z = [System.IO.Compression.ZipFile]::OpenRead($pair.Path)
@@ -1040,14 +1139,14 @@ namespace AuroraTestMock
             $actualSheetNames = @($wbDoc.SelectNodes('//x:sheets/x:sheet', $nsmWb) | ForEach-Object { $_.GetAttribute('name') })
 
             if ($pair.Detailed) {
-                $exactMatch = ($actualSheetNames.Count -eq 8) -and (($actualSheetNames -join '|') -ceq ($allEightSheets -join '|'))
-                Assert-True $exactMatch "[$($pair.Name)] Exact 8 worksheets present (got: $($actualSheetNames -join ', '))"
+                $exactMatch = ($actualSheetNames.Count -eq 9) -and (($actualSheetNames -join '|') -ceq ($allSheets -join '|'))
+                Assert-True $exactMatch "[$($pair.Name)] Exact 9 worksheets present (got: $($actualSheetNames -join ', '))"
             }
             else {
-                $exactMatch = ($actualSheetNames.Count -eq 3) -and (($actualSheetNames -join '|') -ceq ($defaultSheets -join '|'))
+                $exactMatch = ($actualSheetNames.Count -eq 4) -and (($actualSheetNames -join '|') -ceq ($defaultSheets -join '|'))
                 $noneDetail = $true
                 foreach ($dn in $detailOnlySheets) { if ($actualSheetNames -contains $dn) { $noneDetail = $false } }
-                Assert-True ($exactMatch -and $noneDetail) "[$($pair.Name)] Default mode outputs ONLY 3 worksheets (01/02/03) and omits 04-08 (got: $($actualSheetNames -join ', '))"
+                Assert-True ($exactMatch -and $noneDetail) "[$($pair.Name)] Default mode outputs 4 worksheets (01/02/03/09) and omits 04-08 (got: $($actualSheetNames -join ', '))"
             }
 
             # Read sheet1/2/3 + sharedStrings to verify header terminology and enriched detailed content
@@ -1125,7 +1224,7 @@ namespace AuroraTestMock
         Assert-True ($notice.Caption -eq '入力チェック') "Run with an empty input folder shows the validation message"
         $inputField.Text = $csvDir
         $runButton.PerformClick()
-        Assert-True ($notice.Caption -eq '完了' -and (Test-Path -LiteralPath $guiReport) -and $runButton.Enabled -and -not $cancelButton.Enabled) "Run analyzes the CSV fixture and creates default 3-sheet report ($($notice.Text))"
+        Assert-True ($notice.Caption -eq '完了' -and (Test-Path -LiteralPath $guiReport) -and $runButton.Enabled -and -not $cancelButton.Enabled) "Run analyzes the CSV fixture and creates default 4-sheet report ($($notice.Text))"
 
         $zGuiDef = [System.IO.Compression.ZipFile]::OpenRead($guiReport)
         try {
@@ -1133,11 +1232,11 @@ namespace AuroraTestMock
             $srG = New-Object System.IO.StreamReader($zGuiDef.GetEntry('xl/workbook.xml').Open()); $wbGuiDef.LoadXml($srG.ReadToEnd()); $srG.Dispose()
             $nsmG = New-Object System.Xml.XmlNamespaceManager (New-Object System.Xml.NameTable); $nsmG.AddNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
             $guiDefSheets = @($wbGuiDef.SelectNodes('//x:sheets/x:sheet', $nsmG) | ForEach-Object { $_.GetAttribute('name') })
-            Assert-True ($guiDefSheets.Count -eq 3 -and ($guiDefSheets -join '|') -ceq '01_サマリー|02_テーブル一覧|03_カラム分析') "GUI run with DetailedAnalysis unchecked outputs exact 3 default sheets ($($guiDefSheets -join ', '))"
+            Assert-True ($guiDefSheets.Count -eq 4 -and ($guiDefSheets -join '|') -ceq ($defaultSheets -join '|')) "GUI run with DetailedAnalysis unchecked outputs exact 4 default sheets ($($guiDefSheets -join ', '))"
         }
         finally { $zGuiDef.Dispose() }
 
-        # Check DetailedAnalysis in GUI and verify 8 sheets are output
+        # Check DetailedAnalysis in GUI and verify 9 sheets are output
         $guiReportDetail = Join-Path $workDir 'Aurora_Report_GUI_Detail.xlsx'
         $outputField.Text = $guiReportDetail
         $detailedChk.Checked = $true
@@ -1149,7 +1248,7 @@ namespace AuroraTestMock
             $srG2 = New-Object System.IO.StreamReader($zGuiDet.GetEntry('xl/workbook.xml').Open()); $wbGuiDet.LoadXml($srG2.ReadToEnd()); $srG2.Dispose()
             $nsmG2 = New-Object System.Xml.XmlNamespaceManager (New-Object System.Xml.NameTable); $nsmG2.AddNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
             $guiDetSheets = @($wbGuiDet.SelectNodes('//x:sheets/x:sheet', $nsmG2) | ForEach-Object { $_.GetAttribute('name') })
-            Assert-True ($guiDetSheets.Count -eq 8 -and $guiDetSheets[7] -eq '08_性能試験ガイド・警告') "GUI run with DetailedAnalysis checked outputs all 8 sheets ($($guiDetSheets -join ', '))"
+            Assert-True ($guiDetSheets.Count -eq 9 -and ($guiDetSheets -join '|') -ceq ($allSheets -join '|')) "GUI run with DetailedAnalysis checked outputs all 9 sheets ($($guiDetSheets -join ', '))"
         }
         finally { $zGuiDet.Dispose() }
     }
@@ -1265,7 +1364,7 @@ namespace AuroraTestMock
     [System.IO.File]::WriteAllLines((Join-Path $cmpAfterDir 'new_batch_results.csv'), $nbLines, (New-Object System.Text.UTF8Encoding($true)))
     # Note: legacy_temp.csv is intentionally absent in After -> 削除（テーブル消失） + Alert!
 
-    # Generate Before (both COM & OpenXML, default 3-sheet) and After (COM & OpenXML, default 3-sheet) + Detailed 8-sheet comparison parity
+    # Generate Before (both COM & OpenXML, default 4-sheet) and After (COM & OpenXML, default 4-sheet) + Detailed 9-sheet comparison parity
     $beforeComXlsx = Join-Path $workDir 'Before_Analysis_COM.xlsx'
     $beforeXmlXlsx = Join-Path $workDir 'Before_Analysis_XML.xlsx'
     $afterComXlsx  = Join-Path $workDir 'After_Analysis_COM.xlsx'
@@ -1280,13 +1379,13 @@ namespace AuroraTestMock
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpBeforeDir -ExcelOutputPath $beforeDetXlsx -Engine 'OpenXml' -DetailedAnalysis
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpAfterDir  -ExcelOutputPath $afterDetXlsx  -Engine 'OpenXml' -DetailedAnalysis
 
-    # 8.7 Cross-engine identity test (Before COM vs Before OpenXML, and Default 3-sheet vs Detailed 8-sheet -> 0 false positives!)
+    # 8.7 Cross-engine identity test (Before COM vs Before OpenXML, and Default 4-sheet vs Detailed 9-sheet -> 0 false positives!)
     $sameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $beforeXmlXlsx)
-    Assert-True ($sameCmp.TotalUniqueTableCount -eq 7 -and $sameCmp.UnchangedTableCount -eq 7 -and $sameCmp.UpdatedSheetCount -eq 0 -and $sameCmp.AddedSheetCount -eq 0 -and $sameCmp.DeletedTableCount -eq 0) "Cross-engine identical comparison (COM vs OpenXML, default 3-sheet) yields 0 false positives (7/7 unchanged)"
+    Assert-True ($sameCmp.TotalUniqueTableCount -eq 7 -and $sameCmp.UnchangedTableCount -eq 7 -and $sameCmp.UpdatedSheetCount -eq 0 -and $sameCmp.AddedSheetCount -eq 0 -and $sameCmp.DeletedTableCount -eq 0) "Cross-engine identical comparison (COM vs OpenXML, default 4-sheet) yields 0 false positives (7/7 unchanged)"
     $crossDetailSameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $beforeDetXlsx)
-    Assert-True ($crossDetailSameCmp.TotalUniqueTableCount -eq 7 -and $crossDetailSameCmp.UnchangedTableCount -eq 7 -and $crossDetailSameCmp.UpdatedSheetCount -eq 0 -and $crossDetailSameCmp.AddedSheetCount -eq 0) "Cross-mode identical comparison (default 3-sheet COM vs detailed 8-sheet OpenXML) yields 0 false positives (7/7 unchanged)"
+    Assert-True ($crossDetailSameCmp.TotalUniqueTableCount -eq 7 -and $crossDetailSameCmp.UnchangedTableCount -eq 7 -and $crossDetailSameCmp.UpdatedSheetCount -eq 0 -and $crossDetailSameCmp.AddedSheetCount -eq 0) "Cross-mode identical comparison (default 4-sheet COM vs detailed 9-sheet OpenXML) yields 0 false positives (7/7 unchanged)"
     $detCmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeDetXlsx, $afterDetXlsx)
-    Assert-True ($detCmpRes.TotalUniqueTableCount -eq 8 -and $detCmpRes.UnchangedTables.Count -eq 2 -and $detCmpRes.AddedTables.Count -eq 3 -and $detCmpRes.UpdatedTables.Count -eq 3 -and $detCmpRes.DeletedTables.Count -eq 1) "Detailed 8-sheet Before/After comparison matches exact bucket counts (Unchanged=2, Added=3, Updated=3, Deleted=1)"
+    Assert-True ($detCmpRes.TotalUniqueTableCount -eq 8 -and $detCmpRes.UnchangedTables.Count -eq 2 -and $detCmpRes.AddedTables.Count -eq 3 -and $detCmpRes.UpdatedTables.Count -eq 3 -and $detCmpRes.DeletedTables.Count -eq 1) "Detailed 9-sheet Before/After comparison matches exact bucket counts (Unchanged=2, Added=3, Updated=3, Deleted=1)"
 
     # 8.8 Full Before vs After classification accuracy verification
     $cmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $afterComXlsx)
@@ -1611,10 +1710,10 @@ namespace AuroraTestMock
         finally { $z.Dispose() }
     }
 
-    Test-WorkbookVisualAudit -Label 'Analysis COM (Default 3-sheet)'      -XlsxPath $outCom       -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $false
-    Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Default 3-sheet)'  -XlsxPath $outXml       -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $false
-    Test-WorkbookVisualAudit -Label 'Analysis COM (Detailed 8-sheet)'     -XlsxPath $outComDetail -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $true
-    Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Detailed 8-sheet)' -XlsxPath $outXmlDetail -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $true
+    Test-WorkbookVisualAudit -Label 'Analysis COM (Default 4-sheet)'      -XlsxPath $outCom       -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $false
+    Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Default 4-sheet)'  -XlsxPath $outXml       -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $false
+    Test-WorkbookVisualAudit -Label 'Analysis COM (Detailed 9-sheet)'     -XlsxPath $outComDetail -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $true
+    Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Detailed 9-sheet)' -XlsxPath $outXmlDetail -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $true
     Test-WorkbookVisualAudit -Label 'Compare COM'                         -XlsxPath $diffComOut   -IsAnalysisWorkbook $false -IsComWorkbook $true  -HasDetailedSheets $false
     Test-WorkbookVisualAudit -Label 'Compare OpenXML'                     -XlsxPath $diffXmlOut   -IsAnalysisWorkbook $false -IsComWorkbook $false -HasDetailedSheets $false
 
@@ -1927,19 +2026,19 @@ namespace AuroraTestMock
                 else if (sql.IndexOf("information_schema.TABLES", StringComparison.OrdinalIgnoreCase) >= 0 &&
                          sql.IndexOf("DATA_LENGTH", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    string[] cols = new string[] { "TABLE_NAME", "ENGINE", "ROW_FORMAT", "TABLE_ROWS", "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "DATA_FREE", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION", "TABLE_COMMENT" };
+                    string[] cols = new string[] { "TABLE_NAME", "ENGINE", "ROW_FORMAT", "TABLE_ROWS", "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "DATA_FREE", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION", "TABLE_COMMENT", "CREATE_OPTIONS" };
                     string[][] rows = isAfter ? new string[][] {
-                        new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "" },
-                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ" },
-                        new string[] { "new_audit", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-11-24 15:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "" },
-                        new string[] { "orders", "InnoDB", "Dynamic", "13", "256", "49152", "32768", "4096", "18", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "注文" },
-                        new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "16384", "0", "6", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "会員" }
+                        new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "", "" },
+                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
+                        new string[] { "new_audit", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-11-24 15:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "", "" },
+                        new string[] { "orders", "InnoDB", "Dynamic", "13", "256", "49152", "32768", "4096", "18", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "注文", "stats_auto_recalc=0" },
+                        new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "16384", "0", "6", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "会員", "" }
                     } : new string[][] {
-                        new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "" },
-                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ" },
-                        new string[] { "orders", "InnoDB", "Dynamic", "10", "240", "16384", "16384", "0", "11", "2026-01-01 00:00:00", "2026-11-24 11:00:00", "utf8mb4_0900_ai_ci", "注文" },
-                        new string[] { "temp_work", "InnoDB", "Dynamic", "2", "64", "16384", "0", "0", "3", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "" },
-                        new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "0", "0", "6", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "会員" }
+                        new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "", "" },
+                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
+                        new string[] { "orders", "InnoDB", "Dynamic", "10", "240", "16384", "16384", "0", "11", "2026-01-01 00:00:00", "2026-11-24 11:00:00", "utf8mb4_0900_ai_ci", "注文", "stats_auto_recalc=0" },
+                        new string[] { "temp_work", "InnoDB", "Dynamic", "2", "64", "16384", "0", "0", "3", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "", "" },
+                        new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "0", "0", "6", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "会員", "" }
                     };
                     SendResultSet(ns, cols, rows, ref seq);
                 }
@@ -2197,7 +2296,7 @@ namespace AuroraTestMock
         $csvCountInRichDir = @(Get-ChildItem -LiteralPath $richDir -Filter '*.csv' -Recurse).Count
         Assert-True ($csvCountInRichDir -eq 0) "DirectAnalyze Before & After emitted ZERO CSV files ($csvCountInRichDir CSVs)"
 
-        # Verify both COM and OpenXML default-mode DirectAnalyze reports keep exact 3 visible sheets AND embed customXml/item1.xml
+        # Verify both COM and OpenXML default-mode DirectAnalyze reports keep exact 4 visible sheets AND embed customXml/item1.xml
         foreach ($rp in @(@{ Name = 'Direct Before COM'; Path = $directBeforeCom }, @{ Name = 'Direct Before XML'; Path = $directBeforeXml })) {
             $rz = [System.IO.Compression.ZipFile]::OpenRead($rp.Path)
             try {
@@ -2205,8 +2304,12 @@ namespace AuroraTestMock
                 $rSr = New-Object System.IO.StreamReader($rz.GetEntry('xl/workbook.xml').Open()); $rWb.LoadXml($rSr.ReadToEnd()); $rSr.Dispose()
                 $rNsm = New-Object System.Xml.XmlNamespaceManager (New-Object System.Xml.NameTable); $rNsm.AddNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
                 $rSheets = @($rWb.SelectNodes('//x:sheets/x:sheet', $rNsm) | ForEach-Object { $_.GetAttribute('name') })
+                $indexRows = @(Get-IndexSheetRows $rp.Path)
+                $orderPk = $indexRows | Where-Object { $_.A -ceq 'orders' -and $_.C -ceq 'PRIMARY' }
+                $noIndex = $indexRows | Where-Object { $_.A -ceq 'temp_work' }
+                Assert-True ($orderPk.D -ceq '`id`' -and $orderPk.I -eq 'OFF（テーブル指定）' -and $noIndex.B -eq 'なし' -and $noIndex.I -eq 'サーバー既定（値未取得）') "[$($rp.Name)] Visible cells show DB index definitions and table statistics settings"
                 $hasCustomXml = (@($rz.Entries | Where-Object { $_.FullName -like 'customXml/item*.xml' -and $_.FullName -notlike '*itemProps*' }).Count -ge 1)
-                Assert-True ($rSheets.Count -eq 3 -and $hasCustomXml) "[$($rp.Name)] Keeps exact 3 visible sheets while embedding lossless CustomXML snapshot"
+                Assert-True ($rSheets.Count -eq 4 -and $hasCustomXml) "[$($rp.Name)] Keeps exact 4 visible sheets while embedding lossless CustomXML snapshot"
             }
             finally { $rz.Dispose() }
         }
@@ -2220,7 +2323,7 @@ namespace AuroraTestMock
             $wbOpenTest = $xlOpenTest.Workbooks.Open($directBeforeXml, 0, $true)
             $openedSheets = $wbOpenTest.Worksheets.Count
             $openedXmlParts = $wbOpenTest.CustomXMLParts.Count
-            Assert-True ($openedSheets -eq 3 -and $openedXmlParts -ge 1) "Real Excel COM opens OpenXML DirectAnalyze workbook cleanly (Sheets=$openedSheets, CustomXMLParts=$openedXmlParts)"
+            Assert-True ($openedSheets -eq 4 -and $openedXmlParts -ge 1) "Real Excel COM opens OpenXML DirectAnalyze workbook cleanly (Sheets=$openedSheets, CustomXMLParts=$openedXmlParts)"
             $wbOpenTest.Close($false)
             $xlOpenTest.Quit()
         }
@@ -2235,7 +2338,7 @@ namespace AuroraTestMock
         $directIdentity = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBeforeCom, $directBeforeXml)
         Assert-True ($directIdentity.UsedFullSnapshot -and $directIdentity.TotalUniqueTableCount -eq 5 -and $directIdentity.UnchangedTableCount -eq 5 -and $directIdentity.ChangedTableCount -eq 0 -and $directIdentity.ChangedColumnTotal -eq 0) "DirectDB Before COM vs OpenXML yields 0 false positives (5/5 tables & all columns unchanged)"
 
-        # Verify rich DirectDB Before vs After comparison (default 3-sheet reports, ZERO CSV!)
+        # Verify rich DirectDB Before vs After comparison (default 4-sheet reports, ZERO CSV!)
         $directCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBeforeCom, $directAfterCom)
         Assert-True ($directCmp.UsedFullSnapshot -and $directCmp.BeforeIsDirectDb -and $directCmp.AfterIsDirectDb -and $directCmp.BeforeSourceMode -eq 'DB直接' -and $directCmp.AfterSourceMode -eq 'DB直接') "DirectDB Before vs After uses full embedded CustomXML snapshot & DirectDB provenance"
         Assert-True ($directCmp.HasElapsedTime -and $directCmp.HasDbPhysicalMeta -and $directCmp.HasDbServerStatus -and $directCmp.HasAnyRowChurn) "DirectDB comparison computes elapsed velocity, physical DB metadata, server status deltas, and PK row churn"
@@ -2332,6 +2435,395 @@ namespace AuroraTestMock
     $bigCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($bigXlsxB, $bigXlsxA)
     $bigT = $bigCmp.AllTables[0]
     Assert-True ($bigT.HasRowChurn -and (-not $bigT.RowChurnExact) -and $bigT.RowDelta -eq 150 -and ($bigT.InsertedRows - $bigT.DeletedRows) -eq 150 -and $bigT.UpdatedRows -ge 65 -and $bigT.UpdatedRows -le 135 -and $bigT.DeletedRows -ge 20 -and $bigT.DeletedRows -le 80 -and $bigT.InsertedRows -ge 155 -and $bigT.InsertedRows -le 245) "Bottom-K coordinated sketch (>2,048 rows) end-to-end accurately estimates churn (+$($bigT.InsertedRows) / upd $($bigT.UpdatedRows) / -$($bigT.DeletedRows) / unc $($bigT.UnchangedRows); exact net delta=+150)"
+
+    # 10.5 Deep Index & InnoDB Statistics Settings Verification (ordering, composite functional index, MyISAM, quotes/commas, COM/OpenXML Burgundy styling, ExportAndAnalyze diff, legacy snapshot parity)
+    $idxStatsMockCs = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace AuroraTestMock
+{
+    public class IndexStatsDiffMockServer : IDisposable
+    {
+        private TcpListener _listener;
+        private Thread _thread;
+        private volatile bool _stop;
+        public int Port { get; private set; }
+        public string Phase { get; set; }
+
+        public IndexStatsDiffMockServer()
+        {
+            Phase = "before";
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _thread = new Thread(RunLoop);
+            _thread.IsBackground = true;
+            _thread.Start();
+        }
+
+        private void RunLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    if (!_listener.Pending()) { Thread.Sleep(15); continue; }
+                    using (TcpClient client = _listener.AcceptTcpClient())
+                    {
+                        try { HandleClient(client); }
+                        catch (IOException) { }
+                        catch (SocketException) { }
+                    }
+                }
+                catch { break; }
+            }
+        }
+
+        private void HandleClient(TcpClient client)
+        {
+            NetworkStream ns = client.GetStream();
+            byte seq = 0;
+            byte[] nonce = Encoding.ASCII.GetBytes("12345678901234567890");
+            using (MemoryStream ms = new MemoryStream())
+            {
+                ms.WriteByte(0x0A);
+                byte[] ver = Encoding.ASCII.GetBytes("8.4.7-aurora-idx\0");
+                ms.Write(ver, 0, ver.Length);
+                ms.Write(new byte[] { 1, 0, 0, 0 }, 0, 4);
+                ms.Write(nonce, 0, 8);
+                ms.WriteByte(0x00);
+                ushort lowCaps = 0xA20D;
+                ms.WriteByte((byte)(lowCaps & 0xFF)); ms.WriteByte((byte)(lowCaps >> 8));
+                ms.WriteByte(255);
+                ms.Write(new byte[] { 2, 0 }, 0, 2);
+                ushort hiCaps = 0x000A;
+                ms.WriteByte((byte)(hiCaps & 0xFF)); ms.WriteByte((byte)(hiCaps >> 8));
+                ms.WriteByte(21);
+                ms.Write(new byte[10], 0, 10);
+                ms.Write(nonce, 8, 12);
+                ms.WriteByte(0x00);
+                byte[] plug = Encoding.ASCII.GetBytes("caching_sha2_password\0");
+                ms.Write(plug, 0, plug.Length);
+                WritePkt(ns, ms.ToArray(), ref seq);
+            }
+            ReadPkt(ns, ref seq);
+            WritePkt(ns, new byte[] { 0x01, 0x03 }, ref seq);
+            WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+
+            while (!_stop)
+            {
+                byte[] cmd;
+                try { cmd = ReadPkt(ns, ref seq); }
+                catch { break; }
+                if (cmd.Length == 0 || cmd[0] == 0x01) break;
+                if (cmd[0] != 0x03) continue;
+                string sql = Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1).Trim();
+                bool isAfter = string.Equals(Phase, "after", StringComparison.OrdinalIgnoreCase);
+
+                if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase))
+                {
+                    WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+                }
+                else if (sql.IndexOf("SHOW GLOBAL STATUS", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "Variable_name", "Value" }, new string[][] {
+                        new string[] { "Uptime", isAfter ? "2000" : "1000" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("SHOW GLOBAL VARIABLES", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "Variable_name", "Value" }, new string[][] {
+                        new string[] { "innodb_stats_persistent", "on" },
+                        new string[] { "innodb_stats_auto_recalc", "off" },
+                        new string[] { "innodb_stats_persistent_sample_pages", "24" },
+                        new string[] { "innodb_stats_transient_sample_pages", isAfter ? "16" : "12" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("SHOW FULL TABLES", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "Tables_in_idxdb", "Table_type" }, new string[][] {
+                        new string[] { "t_archive", "BASE TABLE" },
+                        new string[] { "t_excluded", "BASE TABLE" },
+                        new string[] { "t_orders", "BASE TABLE" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("information_schema.TABLES", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                         sql.IndexOf("CREATE_OPTIONS", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    bool fullMeta = sql.IndexOf("DATA_LENGTH", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string orderOpts = isAfter
+                        ? "stats_persistent=1 stats_auto_recalc=1 stats_sample_pages=50"
+                        : "DATA DIRECTORY='/tmp/stats_persistent=0' stats_persistent=1, STATS_AUTO_RECALC=0 stats_sample_pages=0";
+                    string archiveEng = isAfter ? "InnoDB" : "MyISAM";
+                    if (fullMeta)
+                    {
+                        string[] cols = new string[] { "TABLE_NAME", "ENGINE", "CREATE_OPTIONS", "ROW_FORMAT", "TABLE_ROWS", "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "DATA_FREE", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION", "TABLE_COMMENT" };
+                        SendResultSet(ns, cols, new string[][] {
+                            new string[] { "t_archive", archiveEng, "", "Dynamic", "2", "64", "16384", "0", "0", "3", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "" },
+                            new string[] { "t_excluded", "InnoDB", "", "Dynamic", "1", "64", "16384", "0", "0", "2", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "" },
+                            new string[] { "t_orders", "InnoDB", orderOpts, "Dynamic", "3", "128", "16384", "16384", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "" }
+                        }, ref seq);
+                    }
+                    else
+                    {
+                        SendResultSet(ns, new string[] { "TABLE_NAME", "ENGINE", "CREATE_OPTIONS" }, new string[][] {
+                            new string[] { "t_archive", archiveEng, "" },
+                            new string[] { "t_excluded", "InnoDB", "" },
+                            new string[] { "t_orders", "InnoDB", orderOpts }
+                        }, ref seq);
+                    }
+                }
+                else if (sql.IndexOf("information_schema.tables", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "TABLE_NAME", "TABLE_ROWS" }, new string[][] {
+                        new string[] { "t_archive", "2" },
+                        new string[] { "t_excluded", "1" },
+                        new string[] { "t_orders", "3" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("information_schema.STATISTICS", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    // Intentionally emit idx_mixed parts out of SEQ_IN_INDEX order (2 then 1) and non-PRIMARY before PRIMARY
+                    string[] cols = new string[] { "TABLE_NAME", "INDEX_NAME", "NON_UNIQUE", "SEQ_IN_INDEX", "COLUMN_NAME", "CARDINALITY", "INDEX_TYPE", "EXPRESSION", "SUB_PART", "COLLATION", "IS_VISIBLE" };
+                    SendResultSet(ns, cols, new string[][] {
+                        new string[] { "t_excluded", "PRIMARY", "0", "1", "id", "1", "BTREE", null, null, "A", "YES" },
+                        new string[] { "t_orders", "idx_mixed", "1", "2", null, "2", "BTREE", isAfter ? "upper(`plan`)" : "lower(`plan`)", null, "A", "YES" },
+                        new string[] { "t_orders", "idx_mixed", "1", "1", "user_id", "3", "BTREE", null, isAfter ? "16" : "12", "A", "YES" },
+                        new string[] { "t_orders", "ux_code", "0", "1", "code", "3", "BTREE", null, null, isAfter ? "A" : "D", isAfter ? "NO" : "YES" },
+                        new string[] { "t_orders", "PRIMARY", "0", "1", "id", "3", "BTREE", null, null, "A", "YES" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("t_orders", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "id", "user_id", "code", "plan" }, new string[][] {
+                        new string[] { "1", "u001", "C01", "PRO" },
+                        new string[] { "2", "u002", "C02", "STD" },
+                        new string[] { "3", "u003", "C03", "FREE" }
+                    }, ref seq);
+                }
+                else if (sql.IndexOf("t_archive", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    SendResultSet(ns, new string[] { "id", "note" }, new string[][] {
+                        new string[] { "1", "old_1" },
+                        new string[] { "2", "old_2" }
+                    }, ref seq);
+                }
+                else
+                {
+                    SendResultSet(ns, new string[] { "k" }, new string[0][], ref seq);
+                }
+            }
+        }
+
+        private void SendResultSet(NetworkStream ns, string[] cols, string[][] rows, ref byte seq)
+        {
+            WritePkt(ns, new byte[] { (byte)cols.Length }, ref seq);
+            for (int c = 0; c < cols.Length; c++)
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    WriteLenStr(ms, "def"); WriteLenStr(ms, "idxdb"); WriteLenStr(ms, "t"); WriteLenStr(ms, "t");
+                    WriteLenStr(ms, cols[c]); WriteLenStr(ms, cols[c]);
+                    ms.WriteByte(0x0C);
+                    byte flagsLow = (c == 0 && cols[c] == "id") ? (byte)0x02 : (byte)0x00;
+                    ms.Write(new byte[] { 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFD, flagsLow, 0x00, 0x00, 0x00, 0x00 }, 0, 12);
+                    WritePkt(ns, ms.ToArray(), ref seq);
+                }
+            }
+            WritePkt(ns, new byte[] { 0xFE, 0x00, 0x00, 0x02, 0x00 }, ref seq);
+            foreach (string[] r in rows)
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    foreach (string cell in r)
+                    {
+                        if (cell == null) ms.WriteByte(0xFB);
+                        else WriteLenStr(ms, cell);
+                    }
+                    WritePkt(ns, ms.ToArray(), ref seq);
+                }
+            }
+            WritePkt(ns, new byte[] { 0xFE, 0x00, 0x00, 0x02, 0x00 }, ref seq);
+        }
+
+        private static void WriteLenStr(Stream s, string v)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(v);
+            s.WriteByte((byte)b.Length);
+            s.Write(b, 0, b.Length);
+        }
+        private static byte[] ReadPkt(NetworkStream ns, ref byte seq)
+        {
+            byte[] hdr = new byte[4];
+            int off = 0;
+            while (off < 4) { int r = ns.Read(hdr, off, 4 - off); if (r <= 0) throw new EndOfStreamException(); off += r; }
+            int len = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16);
+            seq = (byte)(hdr[3] + 1);
+            byte[] body = new byte[len];
+            off = 0;
+            while (off < len) { int r = ns.Read(body, off, len - off); if (r <= 0) throw new EndOfStreamException(); off += r; }
+            return body;
+        }
+        private static void WritePkt(NetworkStream ns, byte[] body, ref byte seq)
+        {
+            byte[] hdr = new byte[] { (byte)(body.Length & 0xFF), (byte)((body.Length >> 8) & 0xFF), (byte)((body.Length >> 16) & 0xFF), seq++ };
+            ns.Write(hdr, 0, 4);
+            ns.Write(body, 0, body.Length);
+            ns.Flush();
+        }
+        public void Dispose()
+        {
+            _stop = true;
+            try { _listener.Stop(); } catch { }
+        }
+    }
+}
+'@
+    if (-not ([System.Management.Automation.PSTypeName]'AuroraTestMock.IndexStatsDiffMockServer').Type) {
+        Add-Type -TypeDefinition $idxStatsMockCs -ReferencedAssemblies @('System', 'System.Core')
+    }
+
+    function Get-IndexSheetStyledCells([string]$Path) {
+        $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $nsm = New-Object System.Xml.XmlNamespaceManager (New-Object System.Xml.NameTable)
+            $nsm.AddNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+            $wb = New-Object System.Xml.XmlDocument; $sr = [IO.StreamReader]::new($zip.GetEntry('xl/workbook.xml').Open()); $wb.LoadXml($sr.ReadToEnd()); $sr.Dispose()
+            $rels = New-Object System.Xml.XmlDocument; $sr = [IO.StreamReader]::new($zip.GetEntry('xl/_rels/workbook.xml.rels').Open()); $rels.LoadXml($sr.ReadToEnd()); $sr.Dispose()
+            $stDoc = New-Object System.Xml.XmlDocument; $sr = [IO.StreamReader]::new($zip.GetEntry('xl/styles.xml').Open()); $stDoc.LoadXml($sr.ReadToEnd()); $sr.Dispose()
+            $fonts = @($stDoc.SelectNodes('//x:fonts/x:font', $nsm) | ForEach-Object {
+                $cn = $_.SelectSingleNode('x:color', $nsm)
+                $rgb = if ($null -ne $cn -and $cn.HasAttribute('rgb')) { $cn.GetAttribute('rgb').ToUpperInvariant() } else { '' }
+                if ($rgb.Length -eq 8) { $rgb = $rgb.Substring(2) }
+                $rgb
+            })
+            $xfs = @($stDoc.SelectNodes('//x:cellXfs/x:xf', $nsm) | ForEach-Object {
+                $fid = if ($_.HasAttribute('fontId')) { [int]$_.GetAttribute('fontId') } else { 0 }
+                $al = $_.SelectSingleNode('x:alignment', $nsm)
+                [PSCustomObject]@{ FontRgb = $fonts[$fid]; Horiz = if ($null -ne $al) { $al.GetAttribute('horizontal') } else { '' } }
+            })
+            $sst = @()
+            if ($null -ne $zip.GetEntry('xl/sharedStrings.xml')) {
+                $ssDoc = New-Object System.Xml.XmlDocument; $sr = [IO.StreamReader]::new($zip.GetEntry('xl/sharedStrings.xml').Open()); $ssDoc.LoadXml($sr.ReadToEnd()); $sr.Dispose()
+                $sst = @($ssDoc.SelectNodes('//x:si', $nsm) | ForEach-Object { $_.InnerText })
+            }
+            $sheet = $wb.SelectNodes('//x:sheets/x:sheet', $nsm) | Where-Object { $_.GetAttribute('name') -ceq '09_インデックス・統計設定' }
+            $rid = $sheet.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+            $target = ($rels.DocumentElement.ChildNodes | Where-Object { $_.GetAttribute('Id') -ceq $rid }).GetAttribute('Target')
+            $part = [Uri]::new([Uri]'http://workbook/xl/workbook.xml', $target).AbsolutePath.TrimStart('/')
+            $shDoc = New-Object System.Xml.XmlDocument; $sr = [IO.StreamReader]::new($zip.GetEntry($part).Open()); $shDoc.LoadXml($sr.ReadToEnd()); $sr.Dispose()
+            $subCell = $shDoc.SelectSingleNode('//x:sheetData/x:row[@r="2"]/x:c[@r="A2"]', $nsm)
+            $subtitle = if ($null -ne $subCell) { if ($subCell.GetAttribute('t') -eq 's') { $sst[[int]$subCell.SelectSingleNode('x:v', $nsm).InnerText] } else { $subCell.InnerText } } else { '' }
+            $burgundyTexts = New-Object System.Collections.Generic.List[string]
+            $centeredCols = New-Object System.Collections.Generic.HashSet[string]
+            foreach ($row in $shDoc.SelectNodes('//x:sheetData/x:row', $nsm)) {
+                if ([int]$row.GetAttribute('r') -lt 5) { continue }
+                foreach ($c in $row.SelectNodes('x:c', $nsm)) {
+                    $colL = $c.GetAttribute('r') -replace '\d+$', ''
+                    $val = if ($c.GetAttribute('t') -eq 's') { $sst[[int]$c.SelectSingleNode('x:v', $nsm).InnerText] } else { $c.InnerText }
+                    $sIdx = if ($c.HasAttribute('s')) { [int]$c.GetAttribute('s') } else { 0 }
+                    if ($sIdx -ge 0 -and $sIdx -lt $xfs.Count) {
+                        if ($xfs[$sIdx].FontRgb -eq '800020') { $burgundyTexts.Add("${colL}:${val}") }
+                        if ($xfs[$sIdx].Horiz -eq 'center') { [void]$centeredCols.Add($colL) }
+                    }
+                }
+            }
+            return @{ Subtitle = $subtitle; Burgundy = $burgundyTexts.ToArray(); Centered = $centeredCols }
+        }
+        finally { $zip.Dispose() }
+    }
+
+    function Copy-WithOldSnapshotSchema([string]$Src, [string]$Dst) {
+        $srcZip = [System.IO.Compression.ZipFile]::OpenRead($Src)
+        $dstZip = [System.IO.Compression.ZipFile]::Open($Dst, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($e in $srcZip.Entries) {
+                $ne = $dstZip.CreateEntry($e.FullName, [System.IO.Compression.CompressionLevel]::Optimal)
+                if ($e.FullName -like 'customXml/item*.xml' -and $e.FullName -notlike '*itemProps*') {
+                    $sr = [IO.StreamReader]::new($e.Open()); $xmlText = $sr.ReadToEnd(); $sr.Dispose()
+                    $xmlText = $xmlText -replace '\s+(indexesRead|tableName|statsPersistent|statsAutoRecalc|statsSamplePages|parts|visible)="[^"]*"', ''
+                    $sw = [IO.StreamWriter]::new($ne.Open(), (New-Object System.Text.UTF8Encoding($false)))
+                    try { $sw.Write($xmlText) } finally { $sw.Dispose() }
+                }
+                else {
+                    $inS = $e.Open(); $outS = $ne.Open()
+                    try { $inS.CopyTo($outS) } finally { $inS.Dispose(); $outS.Dispose() }
+                }
+            }
+        }
+        finally { $srcZip.Dispose(); $dstZip.Dispose() }
+    }
+
+    $idxDir = Join-Path $workDir 'idx_stats_verify'
+    $idxCsvB = Join-Path $idxDir 'csv_before'
+    $idxCsvA = Join-Path $idxDir 'csv_after'
+    New-Item -ItemType Directory -Path $idxDir, $idxCsvB, $idxCsvA -Force | Out-Null
+    $idxMock = New-Object AuroraTestMock.IndexStatsDiffMockServer
+    try {
+        $idxCfg = @{
+            ServerName = '127.0.0.1'; Port = $idxMock.Port; Database = 'idxdb'; UserName = 'tester'; Password = 'pw'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $idxDirectBeforeXml = Join-Path $idxDir 'Idx_Direct_Before_XML.xlsx'
+        $idxDirectAfterCom  = Join-Path $idxDir 'Idx_Direct_After_COM.xlsx'
+        $idxExpBeforeXml    = Join-Path $idxDir 'Idx_Export_Before_XML.xlsx'
+        $idxExpAfterXml     = Join-Path $idxDir 'Idx_Export_After_XML.xlsx'
+
+        $idxMock.Phase = 'before'
+        $resDirBefore = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -ExcelOutputPath $idxDirectBeforeXml -Engine 'OpenXml'
+        $resExpBefore = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -CsvFolder $idxCsvB -ExcelOutputPath $idxExpBeforeXml -Engine 'OpenXml'
+
+        $idxMock.Phase = 'after'
+        $resDirAfter = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -ExcelOutputPath $idxDirectAfterCom -Engine 'Com'
+        $resExpAfter = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -CsvFolder $idxCsvA -ExcelOutputPath $idxExpAfterXml -Engine 'OpenXml'
+
+        # Verify target-table filtering, PRIMARY-first sorting, SEQ_IN_INDEX ordering, composite functional Columns integrity, MyISAM, STATS_SAMPLE_PAGES=0, lowercase normalization, and Summary insight
+        $tOrdMeta = ($resDirBefore.Analysis.Tables | Where-Object { $_.TableName -eq 't_orders' }).DbMeta
+        $mixedIdx = $tOrdMeta.Indexes | Where-Object { $_.IndexName -eq 'idx_mixed' }
+        Assert-True ($resDirBefore.Analysis.TableCount -eq 2 -and @($resDirBefore.Analysis.Tables | Where-Object { $_.TableName -eq 't_excluded' }).Count -eq 0) "ExcludeTables keeps excluded table out of DirectAnalyze results"
+        Assert-True ($mixedIdx.Columns -ceq 'user_id' -and $mixedIdx.KeyParts -ceq '`user_id`(12), (lower(`plan`))') "Composite column+expression index preserves SEQ_IN_INDEX order without dangling commas (Cols='$($mixedIdx.Columns)', Parts='$($mixedIdx.KeyParts)')"
+        Assert-True (($resDirBefore.Analysis.AuroraInsights -join "`n") -match '【インデックス・InnoDB統計設定】.*09_インデックス・統計設定') "01_サマリー insights include DB index & InnoDB statistics summary"
+
+        $beforeRows = @(Get-IndexSheetRows $idxDirectBeforeXml)
+        $ordRows = @($beforeRows | Where-Object { $_.A -ceq 't_orders' })
+        $arcRow = $beforeRows | Where-Object { $_.A -ceq 't_archive' }
+        Assert-True ($beforeRows.Count -eq 4 -and $ordRows.Count -eq 3 -and $ordRows[0].C -ceq 'PRIMARY' -and $ordRows[1].C -ceq 'ux_code' -and $ordRows[2].C -ceq 'idx_mixed') "09_インデックス・統計設定 sorts indexes PRIMARY KEY -> UNIQUE -> INDEX per table"
+        Assert-True ($ordRows[0].H -eq 'ON（テーブル指定）' -and $ordRows[0].I -eq 'OFF（テーブル指定）' -and $ordRows[0].J -eq '24（サーバー既定）' -and $ordRows[0].K -eq '12（サーバー既定）') "Quoted fake options ignored, comma-separated stats parsed, STATS_SAMPLE_PAGES=0 inherits server default, lowercase on/off normalized"
+        Assert-True ($arcRow.B -eq 'なし' -and $arcRow.G -eq 'MyISAM' -and $arcRow.H -eq '対象外' -and $arcRow.I -eq '対象外' -and $arcRow.J -eq '対象外' -and $arcRow.K -eq '対象外') "Non-InnoDB (MyISAM) table displays 対象外 for all four InnoDB statistics columns"
+
+        # Verify visual styling parity (Subtitle metadata, CenterCols, Burgundy highlights on なし / 不可視 / OFF（テーブル指定）) for BOTH OpenXML and COM
+        $styBeforeXml = Get-IndexSheetStyledCells $idxDirectBeforeXml
+        $styAfterCom  = Get-IndexSheetStyledCells $idxDirectAfterCom
+        Assert-True ($styBeforeXml.Subtitle -match '分析日時:' -and $styBeforeXml.Subtitle -match '接続時点のDB定義' -and $styBeforeXml.Centered.Contains('B') -and $styBeforeXml.Centered.Contains('F') -and ($styBeforeXml.Burgundy -contains 'B:なし') -and ($styBeforeXml.Burgundy -contains 'I:OFF（テーブル指定）')) "OpenXML 09_インデックス・統計設定 has metadata subtitle, centered status columns, and Burgundy highlights on なし & OFF（テーブル指定）"
+        Assert-True ($styAfterCom.Subtitle -match '分析日時:' -and $styAfterCom.Subtitle -match '接続時点のDB定義' -and $styAfterCom.Centered.Contains('B') -and $styAfterCom.Centered.Contains('F') -and ($styAfterCom.Burgundy -contains 'F:不可視')) "Excel COM 09_インデックス・統計設定 has metadata subtitle, centered status columns, and Burgundy highlight on 不可視"
+        Test-WorkbookVisualAudit -Label 'Index/Stats Direct COM (After)'    -XlsxPath $idxDirectAfterCom  -IsAnalysisWorkbook $true -IsComWorkbook $true  -HasDetailedSheets $false
+        Test-WorkbookVisualAudit -Label 'Index/Stats Direct OpenXML (Before)' -XlsxPath $idxDirectBeforeXml -IsAnalysisWorkbook $true -IsComWorkbook $false -HasDetailedSheets $false
+
+        # Verify ExportAndAnalyze Before vs After detects visibility, functional expression, prefix, DESC, table stats, engine, and server stats diffs (even when HasMetadata=false!)
+        $expDiff = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($idxExpBeforeXml, $idxExpAfterXml)
+        Assert-True (@($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq 't_orders' -and $_.ObjectType -eq 'インデックス' -and $_.ObjectName -eq 'ux_code' -and $_.Note -match '不可視化' -and $_.Note -match 'キー構成' }).Count -eq 1) "ExportAndAnalyze comparison detects index INVISIBLE toggle and DESC->ASC change on ux_code"
+        Assert-True (@($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq 't_orders' -and $_.ObjectType -eq 'インデックス' -and $_.ObjectName -eq 'idx_mixed' -and $_.BeforeDef -match 'lower' -and $_.AfterDef -match 'upper' }).Count -eq 1) "ExportAndAnalyze comparison detects functional expression & prefix length change on idx_mixed"
+        Assert-True (@($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq 't_orders' -and $_.ObjectType -eq '統計設定' -and $_.ObjectName -match 'STATS_AUTO_RECALC' }).Count -eq 1 -and @($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq 't_orders' -and $_.ObjectType -eq '統計設定' -and $_.ObjectName -match 'STATS_SAMPLE_PAGES' }).Count -eq 1) "ExportAndAnalyze comparison detects table-level InnoDB STATS_AUTO_RECALC and STATS_SAMPLE_PAGES changes"
+        Assert-True (@($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq 't_archive' -and $_.ObjectType -eq 'テーブル設定' -and $_.BeforeDef -eq 'MyISAM' -and $_.AfterDef -eq 'InnoDB' }).Count -eq 1) "ExportAndAnalyze comparison detects storage engine change (MyISAM -> InnoDB)"
+        Assert-True (@($expDiff.DbSchemaDiffs | Where-Object { $_.TableName -eq '(サーバー既定)' -and $_.ObjectType -eq '統計設定' -and $_.ObjectName -match 'innodb_stats_transient_sample_pages' -and $_.BeforeDef -eq '12' -and $_.AfterDef -eq '16' }).Count -eq 1) "Comparison detects global server innodb_stats_transient_sample_pages change (12 -> 16)"
+
+        # Verify 0 false positives: DirectAnalyze Before vs ExportAndAnalyze Before, and Old-Schema CustomXML vs New-Schema CustomXML
+        $crossIdxSame = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($idxDirectBeforeXml, $idxExpBeforeXml)
+        Assert-True ($crossIdxSame.TotalUniqueTableCount -eq 2 -and $crossIdxSame.UnchangedTableCount -eq 2 -and $crossIdxSame.ChangedTableCount -eq 0 -and $crossIdxSame.DbSchemaDiffs.Count -eq 0) "DirectAnalyze vs ExportAndAnalyze identical DB state yields 0 false positives (0 schema/stats diffs)"
+
+        $oldSchemaXml = Join-Path $idxDir 'Idx_OldSchema_Before.xlsx'
+        Copy-WithOldSnapshotSchema $idxDirectBeforeXml $oldSchemaXml
+        $oldVsNewCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($oldSchemaXml, $idxDirectBeforeXml)
+        Assert-True ($oldVsNewCmp.TotalUniqueTableCount -eq 2 -and $oldVsNewCmp.UnchangedTableCount -eq 2 -and $oldVsNewCmp.ChangedTableCount -eq 0 -and $oldVsNewCmp.DbSchemaDiffs.Count -eq 0) "Older CustomXML snapshot (without parts/visible/stats* attrs) vs New snapshot yields 0 false positives"
+    }
+    finally { $idxMock.Dispose() }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
     Write-Host "VERIFICATION SUMMARY: PASS = $passCount, FAIL = $failCount" -ForegroundColor $(if ($failCount -eq 0) { 'Green' } else { 'Red' })
