@@ -49,7 +49,7 @@ param(
     [string]$SshKnownHostsFile = '',
     [switch]$DisableSsh,
 
-    [ValidateSet('Auto', 'Disabled', 'Preferred', 'Required', 'VerifyCA', 'VerifyIdentity')]
+    [ValidateSet('Auto', 'Disabled', 'Preferred', 'Required', 'VerifyCA', 'VerifyIdentity', 'VerifyFull')]
     [string]$SslMode = 'Auto',
     [string]$SslCaCertPath = '',
     [switch]$AllowPublicKeyRetrieval,
@@ -77,64 +77,224 @@ $ErrorActionPreference = 'Stop'
 
 if ($ReplayLauncherArgs) {
     # cmd.exe expands %name% when %* is written back onto a command line. The parent cmd process
-    # command line still has the original text, so arguments are taken from there and applied in
-    # this process. They are not placed on another process command line.
+    # command line still has the original text, so arguments are taken from there when available
+    # (falling back to shift-collected env vars for interactive cmd.exe / nested CALL invocations).
     $ProgressPreference = 'SilentlyContinue'
-    $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)
-    $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $proc.ParentProcessId)
-    $line = [string]$parent.CommandLine
     $batPath = [string]$env:AURORA_LAUNCHER_BAT
-    if ([string]::IsNullOrEmpty($batPath)) { Write-Error 'AURORA_LAUNCHER_BAT is not set'; exit 1 }
-    $idx = $line.LastIndexOf($batPath, [StringComparison]::OrdinalIgnoreCase)
-    if ($idx -lt 0) { Write-Error 'launcher command line did not include the bat path'; exit 1 }
-    $rest = $line.Substring($idx + $batPath.Length)
-    $quote = [string][char]34
-    if ($rest.StartsWith($quote)) { $rest = $rest.Substring(1) }
-    $rest = $rest.TrimStart()
-    $qcount = ([regex]::Matches($rest, $quote)).Count
-    if ((($qcount % 2) -eq 1) -and $rest.EndsWith($quote)) { $rest = $rest.Substring(0, $rest.Length - 1) }
+    Remove-Item -LiteralPath 'Env:\AURORA_LAUNCHER_BAT' -ErrorAction SilentlyContinue
+    $fbTokens = New-Object System.Collections.Generic.List[string]
+    $fbCountRaw = [string]$env:AURORA_LAUNCHER_FB_COUNT
+    Remove-Item -LiteralPath 'Env:\AURORA_LAUNCHER_FB_COUNT' -ErrorAction SilentlyContinue
+    $fbCount = 0
+    if ([int]::TryParse($fbCountRaw, [ref]$fbCount) -and $fbCount -gt 0) {
+        for ($fi = 0; $fi -lt $fbCount; $fi++) {
+            $fk = "AURORA_LAUNCHER_FB_$fi"
+            $fv = [Environment]::GetEnvironmentVariable($fk)
+            if ($null -eq $fv) { $fv = '' }
+            $fbTokens.Add($fv)
+            [Environment]::SetEnvironmentVariable($fk, $null)
+        }
+    }
+    if ([string]::IsNullOrEmpty($batPath)) { [Console]::Error.WriteLine('[ERROR] AURORA_LAUNCHER_BAT is not set'); exit 1 }
+
+    $line = ''
+    try {
+        $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID) -ErrorAction SilentlyContinue
+        if ($null -ne $proc -and $proc.ParentProcessId -gt 0) {
+            $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $proc.ParentProcessId) -ErrorAction SilentlyContinue
+            if ($null -ne $parent -and -not [string]::IsNullOrEmpty([string]$parent.CommandLine) -and
+                [string]$parent.Name -match '^cmd(\.exe)?$') {
+                $line = [string]$parent.CommandLine
+            }
+        }
+    }
+    catch { $line = '' }
 
     $list = New-Object System.Collections.Generic.List[string]
-    $cur = New-Object System.Text.StringBuilder
-    $inQuote = $false
-    $i = 0
-    $argText = 'dummy.exe ' + $rest
-    while ($i -lt $argText.Length) {
-        $ch = $argText[$i]
-        if ($ch -eq '\') {
-            $slashes = 0
-            while ($i -lt $argText.Length -and $argText[$i] -eq '\') { $slashes++; $i++ }
-            if ($i -lt $argText.Length -and $argText[$i] -eq '"') {
-                $keep = [int][Math]::Floor($slashes / 2)
-                for ($k = 0; $k -lt $keep; $k++) { [void]$cur.Append('\') }
-                if (($slashes % 2) -eq 1) { [void]$cur.Append('"'); $i++ }
-                else { $inQuote = -not $inQuote; $i++ }
+    $matchedPeb = $false
+    if (-not [string]::IsNullOrEmpty($line)) {
+        $batNorm = $batPath.Replace('/', '\')
+        $batFile = [System.IO.Path]::GetFileName($batNorm)
+        $batStem = [System.IO.Path]::GetFileNameWithoutExtension($batNorm)
+        $lineNorm = $line.Replace('/', '\')
+        $matchEnd = -1
+
+        $idxFull = $lineNorm.IndexOf($batNorm, [StringComparison]::OrdinalIgnoreCase)
+        if ($idxFull -ge 0) {
+            $matchEnd = $idxFull + $batNorm.Length
+        }
+        else {
+            $pat = '(?:^|[\s"&|(])(?:[^\s"&|<>()]*(?:\\))?' + [regex]::Escape($batStem) + '(?:\.bat)?(?=(?:["\s&|<>()]|$))'
+            $m = [regex]::Match($lineNorm, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($m.Success) { $matchEnd = $m.Index + $m.Length }
+        }
+
+        if ($matchEnd -ge 0) {
+            $matchedPeb = $true
+            $rest = $line.Substring($matchEnd)
+            if ($rest.StartsWith('"')) { $rest = $rest.Substring(1) }
+            $rest = $rest.TrimStart()
+
+            # Count only unescaped double quotes when stripping outer cmd /c "..." wrapper quote.
+            $unescQuotes = 0
+            $qi = 0
+            while ($qi -lt $rest.Length) {
+                if ($rest[$qi] -eq '\') {
+                    $bs = 0
+                    while ($qi -lt $rest.Length -and $rest[$qi] -eq '\') { $bs++; $qi++ }
+                    if ($qi -lt $rest.Length -and $rest[$qi] -eq '"') {
+                        if (($bs % 2) -eq 0) { $unescQuotes++ }
+                        $qi++
+                    }
+                    continue
+                }
+                if ($rest[$qi] -eq '"') { $unescQuotes++ }
+                $qi++
+            }
+            if ((($unescQuotes % 2) -eq 1) -and $rest.EndsWith('"')) {
+                $rest = $rest.Substring(0, $rest.Length - 1)
+            }
+
+            $cur = New-Object System.Text.StringBuilder
+            $inQuote = $false
+            $hasToken = $false
+            $i = 0
+            while ($i -lt $rest.Length) {
+                $ch = $rest[$i]
+                if (-not $inQuote -and ($ch -eq '&' -or $ch -eq '|' -or $ch -eq '>' -or $ch -eq '<')) {
+                    # Strip trailing single redirection fd digit like 2> or 1>
+                    if ($cur.Length -eq 1 -and ($ch -eq '>' -or $ch -eq '<') -and $cur[0] -ge '0' -and $cur[0] -le '9') {
+                        [void]$cur.Clear()
+                        $hasToken = $false
+                    }
+                    break
+                }
+                if ($ch -eq '\') {
+                    $slashes = 0
+                    while ($i -lt $rest.Length -and $rest[$i] -eq '\') { $slashes++; $i++ }
+                    if ($i -lt $rest.Length -and $rest[$i] -eq '"') {
+                        $keep = [int][Math]::Floor($slashes / 2)
+                        for ($k = 0; $k -lt $keep; $k++) { [void]$cur.Append('\') }
+                        if (($slashes % 2) -eq 1) { [void]$cur.Append('"'); $hasToken = $true; $i++ }
+                        else { $inQuote = -not $inQuote; $hasToken = $true; $i++ }
+                    }
+                    else {
+                        for ($k = 0; $k -lt $slashes; $k++) { [void]$cur.Append('\') }
+                        $hasToken = $true
+                    }
+                    continue
+                }
+                if ($ch -eq '"') {
+                    if ($inQuote -and ($i + 1) -lt $rest.Length -and $rest[$i + 1] -eq '"') {
+                        [void]$cur.Append('"')
+                        $hasToken = $true
+                        $i += 2
+                    }
+                    else {
+                        $inQuote = -not $inQuote
+                        $hasToken = $true
+                        $i++
+                    }
+                    continue
+                }
+                if (-not $inQuote -and [char]::IsWhiteSpace($ch)) {
+                    if ($hasToken) { $list.Add($cur.ToString()); [void]$cur.Clear(); $hasToken = $false }
+                    $i++
+                    continue
+                }
+                [void]$cur.Append($ch)
+                $hasToken = $true
+                $i++
+            }
+            if ($hasToken) { $list.Add($cur.ToString()) }
+        }
+    }
+    if (-not $matchedPeb) {
+        if ($fbTokens.Count -gt 0) {
+            foreach ($ft in $fbTokens) { $list.Add($ft) }
+        }
+        else {
+            [Console]::Error.WriteLine('[ERROR] launcher command line did not include the bat path')
+            exit 1
+        }
+    }
+
+    $switches = @('DisableSsh', 'AllowPublicKeyRetrieval', 'OpenAfterCreate', 'NoGui', 'Resume', 'DetailedAnalysis', 'Verbose', 'Debug')
+    $arrayParams = @('IncludeTables', 'ExcludeTables')
+    $knownValueParams = @(
+        'Mode', 'A5DbName', 'A5RegistryRoot', 'ConnectionStringOverride',
+        'InputFolder', 'OutputPath', 'BeforeAnalysisPath', 'AfterAnalysisPath',
+        'DbHost', 'DbPort', 'DbName', 'DbUser', 'DbPassword',
+        'SshHost', 'SshPort', 'SshUser', 'SshKeyPath', 'SshPassphrase', 'SshKnownHostsFile',
+        'SslMode', 'SslCaCertPath', 'MaxRowsPerTable', 'IncludeTables', 'ExcludeTables',
+        'ExcelEngine', 'A5DbListPath', 'ErrorAction', 'WarningAction', 'InformationAction',
+        'OutVariable', 'OutBuffer', 'PipelineVariable'
+    )
+    $bound = @{}
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $token = [string]$list[$i]
+        if ($token.Length -lt 2 -or $token[0] -ne '-') {
+            [Console]::Error.WriteLine("[ERROR] unexpected argument at position $($i + 1)")
+            exit 1
+        }
+        $rawName = $token.Substring(1)
+        $hasInlineVal = $false
+        $inlineVal = ''
+        $colonIdx = $rawName.IndexOf(':')
+        if ($colonIdx -gt 0) {
+            $hasInlineVal = $true
+            $inlineVal = $rawName.Substring($colonIdx + 1)
+            $rawName = $rawName.Substring(0, $colonIdx)
+        }
+        if ($rawName -ieq 'ReplayLauncherArgs') {
+            [Console]::Error.WriteLine('[ERROR] -ReplayLauncherArgs is an internal launcher flag')
+            exit 1
+        }
+        if ($switches -contains $rawName) {
+            if ($hasInlineVal) {
+                $bound[$rawName] = ($inlineVal -notmatch '^(?i:\$?false|0)$')
             }
             else {
-                for ($k = 0; $k -lt $slashes; $k++) { [void]$cur.Append('\') }
+                $bound[$rawName] = $true
             }
             continue
         }
-        if ($ch -eq '"') { $inQuote = -not $inQuote; $i++; continue }
-        if (-not $inQuote -and [char]::IsWhiteSpace($ch)) {
-            if ($cur.Length -gt 0) { $list.Add($cur.ToString()); [void]$cur.Clear() }
-            $i++
-            continue
+        if ($knownValueParams -notcontains $rawName) {
+            [Console]::Error.WriteLine("[ERROR] unknown parameter: -$rawName")
+            exit 1
         }
-        [void]$cur.Append($ch)
-        $i++
-    }
-    if ($cur.Length -gt 0) { $list.Add($cur.ToString()) }
-    $switches = @('DisableSsh', 'AllowPublicKeyRetrieval', 'OpenAfterCreate', 'NoGui', 'Resume', 'DetailedAnalysis', 'ReplayLauncherArgs')
-    $bound = @{}
-    for ($i = 1; $i -lt $list.Count; $i++) {
-        $token = [string]$list[$i]
-        if ($token -notlike '-*') { Write-Error "unexpected argument: $token"; exit 1 }
-        $name = $token.TrimStart('-')
-        if ($switches -contains $name) { $bound[$name] = $true; continue }
-        if ($i + 1 -ge $list.Count) { Write-Error "missing value for -$name"; exit 1 }
-        $i++
-        $bound[$name] = [string]$list[$i]
+        $val = ''
+        if ($hasInlineVal) {
+            $val = $inlineVal
+        }
+        else {
+            if ($i + 1 -ge $list.Count) { [Console]::Error.WriteLine("[ERROR] missing value for -$rawName"); exit 1 }
+            $i++
+            $val = [string]$list[$i]
+        }
+        if ($arrayParams -contains $rawName) {
+            $acc = New-Object System.Collections.Generic.List[string]
+            if ($bound.ContainsKey($rawName)) {
+                foreach ($prev in @($bound[$rawName])) { $acc.Add([string]$prev) }
+            }
+            foreach ($piece in ($val -split ',')) {
+                $p = $piece.Trim()
+                if ($p.Length -gt 0) { $acc.Add($p) }
+            }
+            while (-not $hasInlineVal -and ($i + 1) -lt $list.Count) {
+                $nxt = [string]$list[$i + 1]
+                if ($nxt.Length -ge 2 -and $nxt[0] -eq '-') { break }
+                $i++
+                foreach ($piece in ($nxt -split ',')) {
+                    $p = $piece.Trim()
+                    if ($p.Length -gt 0) { $acc.Add($p) }
+                }
+            }
+            $bound[$rawName] = [string[]]$acc.ToArray()
+        }
+        else {
+            $bound[$rawName] = $val
+        }
     }
     $global:LASTEXITCODE = $null
     & $PSCommandPath @bound
@@ -179,6 +339,7 @@ function ConvertTo-ExcelOleColor {
 function ConvertTo-DrawingColor {
     param([Parameter(Mandatory = $true)][string]$Hex)
     $clean = $Hex.TrimStart('#')
+    if ($clean.Length -ne 6) { throw "Invalid hex color: $Hex" }
     $r = [Convert]::ToInt32($clean.Substring(0, 2), 16)
     $g = [Convert]::ToInt32($clean.Substring(2, 2), 16)
     $b = [Convert]::ToInt32($clean.Substring(4, 2), 16)
@@ -404,7 +565,7 @@ namespace AuroraAnalyzer
 
         public bool WaitStep(int milliseconds)
         {
-            return _done.Wait(milliseconds > 0 ? milliseconds : 25);
+            return _done.Wait(milliseconds >= 0 ? milliseconds : 25);
         }
 
         public string[] DrainMessages()
@@ -431,8 +592,11 @@ namespace AuroraAnalyzer
 
         public void Dispose()
         {
-            _worker.Join();
-            _done.Dispose();
+            bool joined = _worker.Join(2000);
+            if (joined)
+            {
+                _done.Dispose();
+            }
         }
     }
 
@@ -473,6 +637,7 @@ namespace AuroraAnalyzer
             {
                 char ch = value[i];
                 if ((ch <= 0x1F && ch != 0x09 && ch != 0x0A && ch != 0x0D) ||
+                    ch == 0xFFFE || ch == 0xFFFF || char.IsSurrogate(ch) ||
                     ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\'')
                 {
                     dirty = true;
@@ -484,7 +649,18 @@ namespace AuroraAnalyzer
             for (int i = 0; i < value.Length; i++)
             {
                 char ch = value[i];
-                if (ch <= 0x1F && ch != 0x09 && ch != 0x0A && ch != 0x0D) continue;
+                if ((ch <= 0x1F && ch != 0x09 && ch != 0x0A && ch != 0x0D) || ch == 0xFFFE || ch == 0xFFFF) continue;
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                    {
+                        sb.Append(ch);
+                        sb.Append(value[i + 1]);
+                        i++;
+                    }
+                    continue;
+                }
+                if (char.IsLowSurrogate(ch)) continue;
                 switch (ch)
                 {
                     case '&': sb.Append("&amp;"); break;
@@ -496,6 +672,749 @@ namespace AuroraAnalyzer
                 }
             }
             return sb.ToString();
+        }
+
+        public static bool NeedsSpacePreserve(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            if (char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[value.Length - 1])) return true;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch == '\n' || ch == '\r' || ch == '\t') return true;
+            }
+            return false;
+        }
+    }
+
+    // Single-pass OpenXML shared string table: occurrences 1 and 2 stay inlineStr so unique text
+    // never bloats sharedStrings.xml, and occurrence 3+ is promoted to a shared string index (t="s").
+    public sealed class OoxmlSharedStringTable
+    {
+        private readonly Dictionary<string, int> _seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _index = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly List<string> _items = new List<string>();
+        private readonly int _threshold;
+        private int _refCount;
+
+        public OoxmlSharedStringTable() : this(3) { }
+
+        public OoxmlSharedStringTable(int threshold)
+        {
+            _threshold = threshold < 1 ? 1 : threshold;
+        }
+
+        public int UniqueCount { get { return _items.Count; } }
+        public int RefCount { get { return _refCount; } }
+
+        public int TryGetSharedIndex(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return -1;
+            int idx;
+            if (_index.TryGetValue(value, out idx))
+            {
+                _refCount++;
+                return idx;
+            }
+            int cnt;
+            _seen.TryGetValue(value, out cnt);
+            cnt++;
+            _seen[value] = cnt;
+            if (cnt >= _threshold)
+            {
+                idx = _items.Count;
+                _items.Add(value);
+                _index[value] = idx;
+                _refCount++;
+                return idx;
+            }
+            return -1;
+        }
+
+        public void WriteStringCell(TextWriter w, string cellRef, int styleIdx, string value)
+        {
+            string s = value ?? "";
+            int sIdx = TryGetSharedIndex(s);
+            w.Write("<c r=\"");
+            w.Write(cellRef);
+            w.Write("\" s=\"");
+            w.Write(styleIdx.ToString(CultureInfo.InvariantCulture));
+            if (sIdx >= 0)
+            {
+                w.Write("\" t=\"s\"><v>");
+                w.Write(sIdx.ToString(CultureInfo.InvariantCulture));
+                w.Write("</v></c>");
+            }
+            else
+            {
+                string esc = XmlText.Escape(s);
+                if (XmlText.NeedsSpacePreserve(s))
+                {
+                    w.Write("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                }
+                else
+                {
+                    w.Write("\" t=\"inlineStr\"><is><t>");
+                }
+                w.Write(esc);
+                w.Write("</t></is></c>");
+            }
+        }
+
+        public void WriteNumberCell(TextWriter w, string cellRef, int styleIdx, object numVal)
+        {
+            string text = FormatFiniteNumber(numVal);
+            if (text == null)
+            {
+                WriteStringCell(w, cellRef, styleIdx, "");
+                return;
+            }
+            w.Write("<c r=\"");
+            w.Write(cellRef);
+            w.Write("\" s=\"");
+            w.Write(styleIdx.ToString(CultureInfo.InvariantCulture));
+            w.Write("\"><v>");
+            w.Write(text);
+            w.Write("</v></c>");
+        }
+
+        public static string FormatFiniteNumber(object val)
+        {
+            if (val == null) return null;
+            if (val is int) return ((int)val).ToString(CultureInfo.InvariantCulture);
+            if (val is long) return ((long)val).ToString(CultureInfo.InvariantCulture);
+            if (val is decimal) return ((decimal)val).ToString(CultureInfo.InvariantCulture);
+            if (val is double)
+            {
+                double d = (double)val;
+                if (double.IsNaN(d) || double.IsInfinity(d)) return null;
+                return d.ToString("G17", CultureInfo.InvariantCulture);
+            }
+            if (val is float)
+            {
+                float f = (float)val;
+                if (float.IsNaN(f) || float.IsInfinity(f)) return null;
+                return ((double)f).ToString("G17", CultureInfo.InvariantCulture);
+            }
+            return null;
+        }
+
+        public void WriteSharedStringsXml(TextWriter w)
+        {
+            w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            w.Write("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"");
+            w.Write(_refCount.ToString(CultureInfo.InvariantCulture));
+            w.Write("\" uniqueCount=\"");
+            w.Write(_items.Count.ToString(CultureInfo.InvariantCulture));
+            w.Write("\">");
+            for (int i = 0; i < _items.Count; i++)
+            {
+                string raw = _items[i];
+                string esc = XmlText.Escape(raw);
+                if (XmlText.NeedsSpacePreserve(raw))
+                {
+                    w.Write("<si><t xml:space=\"preserve\">");
+                }
+                else
+                {
+                    w.Write("<si><t>");
+                }
+                w.Write(esc);
+                w.Write("</t></si>");
+            }
+            w.Write("</sst>");
+        }
+    }
+
+    public static class OoxmlColRef
+    {
+        private static readonly string[] Cache = BuildCache();
+        private static string[] BuildCache()
+        {
+            string[] arr = new string[128];
+            for (int c = 1; c < arr.Length; c++)
+            {
+                int n = c;
+                char[] buf = new char[4];
+                int p = 4;
+                while (n > 0)
+                {
+                    int rem = (n - 1) % 26;
+                    buf[--p] = (char)('A' + rem);
+                    n = (n - rem - 1) / 26;
+                }
+                arr[c] = new string(buf, p, 4 - p);
+            }
+            return arr;
+        }
+        public static string Letter(int colIndex1Based)
+        {
+            if (colIndex1Based >= 1 && colIndex1Based < Cache.Length) return Cache[colIndex1Based];
+            int n = colIndex1Based;
+            string s = "";
+            while (n > 0)
+            {
+                int rem = (n - 1) % 26;
+                s = ((char)('A' + rem)) + s;
+                n = (n - rem - 1) / 26;
+            }
+            return s;
+        }
+    }
+
+    // Fast streaming OpenXML worksheet row writer + shared visual width / warning classifier.
+    public static class OoxmlSheetWriter
+    {
+        private static readonly Regex WarnBenignPrefix = new Regex(
+            @"^(正常|なし|通常|0|最適|良好|均衡|変化なし|変更なし|変更検出|継続警告|-)",
+            RegexOptions.Compiled);
+        private static readonly Regex WarnPattern = new Regex(
+            @"^(高|中)$|高リスク|高NULL|要注意|空テーブル|全行NULL|全NULL|偏り(?!なし|小)|孤立(?!なし|\s*0(?:件|行|\b))|大容量|外れ値(?!なし|\s*0)|不一致(?!なし|\s*0)|定数|件数過小|キー数少|警告(?!なし|0)|注意(?!なし)|減少|消失|(?<!論理)削除(?!フラグ|日時|時刻|済)|スキーマ",
+            RegexOptions.Compiled);
+        private static readonly Regex CmpDelDecRegex = new Regex(@"(削除|減少)", RegexOptions.Compiled);
+        private static readonly Regex CmpAddNewRegex = new Regex(@"^(追加|新規|レコード追加)", RegexOptions.Compiled);
+        private static readonly Regex CmpUpdRegex = new Regex(@"更新|変更あり", RegexOptions.Compiled);
+        private static readonly Regex CmpMultiWarnRegex = new Regex(@"(新規発生|悪化|消失|削除|減少|要注意)", RegexOptions.Compiled);
+        private static readonly Regex CmpMultiGoodRegex = new Regex(@"(解消|改善|新規|増加)", RegexOptions.Compiled);
+        private static readonly Regex CmpMultiMutedRegex = new Regex(@"変化なし|継続|所見", RegexOptions.Compiled);
+
+        public static bool IsWarningCellText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string s = text.Trim();
+            if (WarnBenignPrefix.IsMatch(s)) return false;
+            return WarnPattern.IsMatch(s);
+        }
+
+        public static double GetVisualTextWidth(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return 0.0;
+            double w = 0.0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                w += text[i] > '\x7F' ? 1.85 : 1.0;
+            }
+            return w;
+        }
+
+        public static double EstimateRowHeight(string[] texts, double[] colWidths, double minHeight, double maxHeight)
+        {
+            if (texts == null || texts.Length == 0) return minHeight;
+            int maxLines = 1;
+            for (int i = 0; i < texts.Length; i++)
+            {
+                string t = texts[i];
+                if (string.IsNullOrEmpty(t)) continue;
+                double cw = (colWidths != null && i < colWidths.Length && colWidths[i] > 0.0) ? colWidths[i] : 20.0;
+                double usable = Math.Max(8.0, cw - 2.0);
+                int lines = 0;
+                double segW = 0.0;
+                for (int k = 0; k < t.Length; k++)
+                {
+                    char ch = t[k];
+                    if (ch == '\r' || ch == '\n')
+                    {
+                        lines += Math.Max(1, (int)Math.Ceiling(segW / usable));
+                        segW = 0.0;
+                        if (ch == '\r' && k + 1 < t.Length && t[k + 1] == '\n') k++;
+                    }
+                    else
+                    {
+                        segW += ch > '\x7F' ? 1.85 : 1.0;
+                    }
+                }
+                lines += Math.Max(1, (int)Math.Ceiling(segW / usable));
+                if (lines > maxLines) maxLines = lines;
+            }
+            if (maxLines <= 1) return minHeight;
+            return Math.Max(minHeight, Math.Min(maxHeight, 9.0 + (maxLines * 14.5)));
+        }
+
+        private static double EstimateWrapRowHeight(object[] rowVals, int[] wrapCols, double[] colWidths, double minHeight, double maxHeight, double fallbackWidth)
+        {
+            if (wrapCols == null || wrapCols.Length == 0 || rowVals == null) return minHeight;
+            int maxLines = 1;
+            for (int i = 0; i < wrapCols.Length; i++)
+            {
+                int idx = wrapCols[i] - 1;
+                if (idx < 0 || idx >= rowVals.Length || rowVals[idx] == null) continue;
+                string t = Convert.ToString(rowVals[idx], CultureInfo.InvariantCulture);
+                if (string.IsNullOrEmpty(t)) continue;
+                double cw = (colWidths != null && idx < colWidths.Length && colWidths[idx] > 0.0) ? colWidths[idx] : fallbackWidth;
+                double usable = Math.Max(8.0, cw - 2.0);
+                int lines = 0;
+                double segW = 0.0;
+                for (int k = 0; k < t.Length; k++)
+                {
+                    char ch = t[k];
+                    if (ch == '\r' || ch == '\n')
+                    {
+                        lines += Math.Max(1, (int)Math.Ceiling(segW / usable));
+                        segW = 0.0;
+                        if (ch == '\r' && k + 1 < t.Length && t[k + 1] == '\n') k++;
+                    }
+                    else
+                    {
+                        segW += ch > '\x7F' ? 1.85 : 1.0;
+                    }
+                }
+                lines += Math.Max(1, (int)Math.Ceiling(segW / usable));
+                if (lines > maxLines) maxLines = lines;
+            }
+            if (maxLines <= 1) return minHeight;
+            return Math.Max(minHeight, Math.Min(maxHeight, 9.0 + (maxLines * 14.5)));
+        }
+
+        private static bool[] BuildColFlags(int colCount, int[] cols)
+        {
+            bool[] flags = new bool[colCount + 1];
+            if (cols != null)
+            {
+                for (int i = 0; i < cols.Length; i++)
+                {
+                    int c = cols[i];
+                    if (c >= 1 && c <= colCount) flags[c] = true;
+                }
+            }
+            return flags;
+        }
+
+        private static int[] BuildStyleMap(int colCount, System.Collections.IDictionary map)
+        {
+            int[] arr = new int[colCount + 1];
+            for (int i = 0; i < arr.Length; i++) arr[i] = -1;
+            if (map != null)
+            {
+                foreach (System.Collections.DictionaryEntry de in map)
+                {
+                    int c = Convert.ToInt32(de.Key, CultureInfo.InvariantCulture);
+                    if (c >= 1 && c <= colCount) arr[c] = Convert.ToInt32(de.Value, CultureInfo.InvariantCulture);
+                }
+            }
+            return arr;
+        }
+
+        private static bool IsNumericValue(object v)
+        {
+            return v is int || v is long || v is double || v is decimal || v is float;
+        }
+
+        public static void WriteCols(TextWriter w, double[] colWidths)
+        {
+            w.Write("<cols>");
+            for (int i = 0; i < colWidths.Length; i++)
+            {
+                w.Write("<col min=\"");
+                w.Write((i + 1).ToString(CultureInfo.InvariantCulture));
+                w.Write("\" max=\"");
+                w.Write((i + 1).ToString(CultureInfo.InvariantCulture));
+                w.Write("\" width=\"");
+                w.Write(colWidths[i].ToString(CultureInfo.InvariantCulture));
+                w.Write("\" customWidth=\"1\"/>");
+            }
+            w.Write("</cols>");
+        }
+
+        public static void WriteMergedTextRow(TextWriter w, OoxmlSharedStringTable sst, List<string> merges, int rowNum, double height, int colCount, int styleIdx, string text)
+        {
+            string rStr = rowNum.ToString(CultureInfo.InvariantCulture);
+            string sStr = styleIdx.ToString(CultureInfo.InvariantCulture);
+            w.Write("<row r=\"");
+            w.Write(rStr);
+            w.Write("\" ht=\"");
+            w.Write(height.ToString("0.#", CultureInfo.InvariantCulture));
+            w.Write("\" customHeight=\"1\">");
+            sst.WriteStringCell(w, "A" + rStr, styleIdx, text);
+            for (int c = 2; c <= colCount; c++)
+            {
+                w.Write("<c r=\"");
+                w.Write(OoxmlColRef.Letter(c));
+                w.Write(rStr);
+                w.Write("\" s=\"");
+                w.Write(sStr);
+                w.Write("\"/>");
+            }
+            w.Write("</row>");
+            if (colCount > 1 && merges != null)
+            {
+                merges.Add("A" + rStr + ":" + OoxmlColRef.Letter(colCount) + rStr);
+            }
+        }
+
+        public static void WriteHeaderRow(TextWriter w, OoxmlSharedStringTable sst, int rowNum, double height, string[] headers, int styleIdx)
+        {
+            string rStr = rowNum.ToString(CultureInfo.InvariantCulture);
+            w.Write("<row r=\"");
+            w.Write(rStr);
+            w.Write("\" ht=\"");
+            w.Write(height.ToString("0.#", CultureInfo.InvariantCulture));
+            w.Write("\" customHeight=\"1\">");
+            for (int c = 0; c < headers.Length; c++)
+            {
+                sst.WriteStringCell(w, OoxmlColRef.Letter(c + 1) + rStr, styleIdx, headers[c]);
+            }
+            w.Write("</row>");
+        }
+
+        public static int WriteAnalysisTableRows(
+            TextWriter w,
+            OoxmlSharedStringTable sst,
+            List<string> merges,
+            int startRow,
+            int colCount,
+            object[][] rows,
+            double[] colWidths,
+            System.Collections.IDictionary numColStyles,
+            int[] centerCols,
+            int[] wrapCols,
+            int[] warnCols,
+            System.Collections.IDictionary warnColPatterns,
+            int[] warnPositiveIntCols,
+            int[] navyOptimalCols,
+            bool highlightCatOnWarnCol1,
+            System.Collections.IDictionary cellStyles,
+            OperationCancelState cancelState,
+            Action pumpAction)
+        {
+            int rNum = startRow;
+            if (rows == null || rows.Length == 0)
+            {
+                WriteMergedTextRow(w, sst, merges, rNum, 24.0, colCount, 23, "該当データなし");
+                return rNum + 1;
+            }
+            int[] numMap = BuildStyleMap(colCount, numColStyles);
+            bool[] isCenter = BuildColFlags(colCount, centerCols);
+            bool[] isWrap = BuildColFlags(colCount, wrapCols);
+            bool[] isWarnCol = BuildColFlags(colCount, warnCols);
+            bool[] isWarnPos = BuildColFlags(colCount, warnPositiveIntCols);
+            bool[] isNavyOpt = BuildColFlags(colCount, navyOptimalCols);
+            Regex[] patMap = new Regex[colCount + 1];
+            if (warnColPatterns != null)
+            {
+                foreach (System.Collections.DictionaryEntry de in warnColPatterns)
+                {
+                    int c = Convert.ToInt32(de.Key, CultureInfo.InvariantCulture);
+                    if (c >= 1 && c <= colCount && de.Value != null)
+                    {
+                        patMap[c] = new Regex(Convert.ToString(de.Value, CultureInfo.InvariantCulture), RegexOptions.IgnoreCase);
+                    }
+                }
+            }
+            bool hasCellStyles = cellStyles != null && cellStyles.Count > 0;
+            string[] colLetters = new string[colCount + 1];
+            for (int c = 1; c <= colCount; c++) colLetters[c] = OoxmlColRef.Letter(c);
+
+            for (int r = 0; r < rows.Length; r++)
+            {
+                if ((r & 31) == 0)
+                {
+                    if (pumpAction != null) pumpAction();
+                    if (cancelState != null) cancelState.ThrowIfCancelled();
+                }
+                object[] rowVals = rows[r];
+                bool isZebra = (r & 1) == 1;
+                double ht = EstimateWrapRowHeight(rowVals, wrapCols, colWidths, 22.0, 110.0, 24.0);
+                string rStr = rNum.ToString(CultureInfo.InvariantCulture);
+                w.Write("<row r=\"");
+                w.Write(rStr);
+                w.Write("\" ht=\"");
+                w.Write(ht.ToString("0.#", CultureInfo.InvariantCulture));
+                w.Write("\" customHeight=\"1\">");
+
+                bool col1Warn = highlightCatOnWarnCol1 && rowVals != null && rowVals.Length > 0 && rowVals[0] != null &&
+                                IsWarningCellText(Convert.ToString(rowVals[0], CultureInfo.InvariantCulture));
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    int col1 = c + 1;
+                    string cellRef = colLetters[col1] + rStr;
+                    object v = (rowVals != null && c < rowVals.Length) ? rowVals[c] : null;
+                    bool num = IsNumericValue(v);
+                    string sv = num ? null : (v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture));
+                    bool isWarn = false;
+                    if (isWarnCol[col1])
+                    {
+                        string wt = num ? Convert.ToString(v, CultureInfo.InvariantCulture) : sv;
+                        if (IsWarningCellText(wt)) isWarn = true;
+                    }
+                    if (!isWarn && patMap[col1] != null)
+                    {
+                        string wt = num ? Convert.ToString(v, CultureInfo.InvariantCulture) : sv;
+                        if (patMap[col1].IsMatch(wt)) isWarn = true;
+                    }
+                    if (!isWarn && col1 == 2 && col1Warn) isWarn = true;
+                    if (!isWarn && isWarnPos[col1] && num && Convert.ToDouble(v, CultureInfo.InvariantCulture) > 0.0) isWarn = true;
+
+                    if (num)
+                    {
+                        int st;
+                        if (isWarn)
+                        {
+                            st = isCenter[col1] ? 49 : 22;
+                        }
+                        else if (hasCellStyles && cellStyles.Contains(r.ToString(CultureInfo.InvariantCulture) + "," + col1.ToString(CultureInfo.InvariantCulture)))
+                        {
+                            int baseSt = Convert.ToInt32(cellStyles[r.ToString(CultureInfo.InvariantCulture) + "," + col1.ToString(CultureInfo.InvariantCulture)], CultureInfo.InvariantCulture);
+                            st = isZebra ? baseSt + 1 : baseSt;
+                        }
+                        else if (numMap[col1] >= 0)
+                        {
+                            int baseSt = numMap[col1];
+                            if (baseSt == 6 && isCenter[col1]) baseSt = 47;
+                            st = isZebra ? baseSt + 1 : baseSt;
+                        }
+                        else
+                        {
+                            st = isCenter[col1] ? (isZebra ? 17 : 16) : (isZebra ? 5 : 4);
+                        }
+                        sst.WriteNumberCell(w, cellRef, st, v);
+                    }
+                    else
+                    {
+                        int st;
+                        if (isWarn) st = isCenter[col1] ? 21 : 20;
+                        else if (isNavyOpt[col1] && sv.StartsWith("最適", StringComparison.Ordinal)) st = isZebra ? 38 : 37;
+                        else if (isWrap[col1]) st = isZebra ? 19 : 18;
+                        else if (isCenter[col1]) st = isZebra ? 17 : 16;
+                        else st = isZebra ? 5 : 4;
+                        sst.WriteStringCell(w, cellRef, st, sv);
+                    }
+                }
+                w.Write("</row>");
+                rNum++;
+            }
+            return rNum;
+        }
+
+        public static int WriteComparisonTableRows(
+            TextWriter w,
+            OoxmlSharedStringTable sst,
+            List<string> merges,
+            int startRow,
+            int colCount,
+            object[][] rows,
+            double[] colWidths,
+            System.Collections.IDictionary numColStyles,
+            int statusCol,
+            int alertCol,
+            int[] signedDeltaCols,
+            int[] centerCols,
+            int[] wrapCols,
+            OperationCancelState cancelState,
+            Action pumpAction)
+        {
+            int rNum = startRow;
+            if (rows == null || rows.Length == 0)
+            {
+                WriteMergedTextRow(w, sst, merges, rNum, 24.0, colCount, 29, "該当データなし");
+                return rNum + 1;
+            }
+            int[] numMap = BuildStyleMap(colCount, numColStyles);
+            bool[] isSigned = BuildColFlags(colCount, signedDeltaCols);
+            bool[] isCenter = BuildColFlags(colCount, centerCols);
+            bool[] isWrap = BuildColFlags(colCount, wrapCols);
+            string[] colLetters = new string[colCount + 1];
+            for (int c = 1; c <= colCount; c++) colLetters[c] = OoxmlColRef.Letter(c);
+
+            for (int r = 0; r < rows.Length; r++)
+            {
+                if ((r & 31) == 0)
+                {
+                    if (pumpAction != null) pumpAction();
+                    if (cancelState != null) cancelState.ThrowIfCancelled();
+                }
+                object[] rowVals = rows[r];
+                bool isZebra = (r & 1) == 1;
+                double ht = EstimateWrapRowHeight(rowVals, wrapCols, colWidths, 22.0, 110.0, 26.0);
+                string rStr = rNum.ToString(CultureInfo.InvariantCulture);
+                w.Write("<row r=\"");
+                w.Write(rStr);
+                w.Write("\" ht=\"");
+                w.Write(ht.ToString("0.#", CultureInfo.InvariantCulture));
+                w.Write("\" customHeight=\"1\">");
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    int col1 = c + 1;
+                    string cellRef = colLetters[col1] + rStr;
+                    object v = (rowVals != null && c < rowVals.Length) ? rowVals[c] : null;
+                    if (IsNumericValue(v))
+                    {
+                        double dv = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                        int baseSt = numMap[col1] >= 0 ? numMap[col1] : 4;
+                        int st = isZebra ? baseSt + 1 : baseSt;
+                        if (baseSt == 20 && dv < -1e-9)
+                        {
+                            // Keep index 50 for negative growth rate (burgundy signed pct).
+                            st = 50;
+                        }
+                        else if (isSigned[col1])
+                        {
+                            if (dv < -1e-9)
+                            {
+                                if (baseSt == 14) st = isCenter[col1] ? 61 : 31;
+                                else if (baseSt == 16) st = 32;
+                                else if (baseSt == 18) st = 33;
+                            }
+                            else if (Math.Abs(dv) <= 1e-9)
+                            {
+                                if (baseSt == 14) st = isCenter[col1] ? (isZebra ? 58 : 57) : (isZebra ? 7 : 6);
+                                else if (baseSt == 16) st = isZebra ? 9 : 8;
+                                else if (baseSt == 18) st = isZebra ? 13 : 12;
+                            }
+                            else if (baseSt == 14 && isCenter[col1])
+                            {
+                                st = isZebra ? 60 : 59;
+                            }
+                        }
+                        else if (baseSt == 6 && isCenter[col1])
+                        {
+                            st = isZebra ? 58 : 57;
+                        }
+                        sst.WriteNumberCell(w, cellRef, st, v);
+                    }
+                    else
+                    {
+                        string sv = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture);
+                        int st = isWrap[col1] ? (isZebra ? 23 : 22) : (isCenter[col1] ? (isZebra ? 25 : 24) : (isZebra ? 5 : 4));
+                        if (col1 == statusCol)
+                        {
+                            bool isZeroSummaryBucket = (statusCol == 1 && rowVals != null && rowVals.Length > 1 &&
+                                IsNumericValue(rowVals[1]) && Convert.ToDouble(rowVals[1], CultureInfo.InvariantCulture) == 0.0);
+                            if (isZeroSummaryBucket) st = isZebra ? 30 : 29;
+                            else if (CmpDelDecRegex.IsMatch(sv)) st = 26;
+                            else if (CmpAddNewRegex.IsMatch(sv)) st = 27;
+                            else if (CmpUpdRegex.IsMatch(sv)) st = 28;
+                            else if (sv.IndexOf("変更なし", StringComparison.Ordinal) >= 0) st = isZebra ? 30 : 29;
+                        }
+                        else if (col1 == alertCol && IsWarningCellText(sv))
+                        {
+                            st = isCenter[col1] ? 26 : 46;
+                        }
+                        else if (col1 == alertCol && sv == "通常")
+                        {
+                            st = isZebra ? 30 : 29;
+                        }
+                        sst.WriteStringCell(w, cellRef, st, sv);
+                    }
+                }
+                w.Write("</row>");
+                rNum++;
+            }
+            return rNum;
+        }
+
+        public static int WriteComparisonMultiSectionRows(
+            TextWriter w,
+            OoxmlSharedStringTable sst,
+            List<string> merges,
+            int startRow,
+            int colCount,
+            object[][] rows,
+            double[] colWidths,
+            System.Collections.IDictionary numColStyles,
+            int statusCol,
+            int alertCol,
+            int[] signedCols,
+            int[] invertSignedCols,
+            int[] centerCols,
+            int[] wrapCols,
+            OperationCancelState cancelState,
+            Action pumpAction)
+        {
+            int rNum = startRow;
+            if (rows == null || rows.Length == 0)
+            {
+                WriteMergedTextRow(w, sst, merges, rNum, 22.0, colCount, 29, "該当データなし");
+                return rNum + 1;
+            }
+            int[] numMap = BuildStyleMap(colCount, numColStyles);
+            bool[] isSigned = BuildColFlags(colCount, signedCols);
+            bool[] isInvert = BuildColFlags(colCount, invertSignedCols);
+            bool[] isCenter = BuildColFlags(colCount, centerCols);
+            bool[] isWrap = BuildColFlags(colCount, wrapCols);
+            string[] colLetters = new string[colCount + 1];
+            for (int c = 1; c <= colCount; c++) colLetters[c] = OoxmlColRef.Letter(c);
+
+            for (int r = 0; r < rows.Length; r++)
+            {
+                if ((r & 31) == 0)
+                {
+                    if (pumpAction != null) pumpAction();
+                    if (cancelState != null) cancelState.ThrowIfCancelled();
+                }
+                object[] rowVals = rows[r];
+                bool isZebra = (r & 1) == 1;
+                double ht = EstimateWrapRowHeight(rowVals, wrapCols, colWidths, 22.0, 95.0, 24.0);
+                string rStr = rNum.ToString(CultureInfo.InvariantCulture);
+                w.Write("<row r=\"");
+                w.Write(rStr);
+                w.Write("\" ht=\"");
+                w.Write(ht.ToString("0.#", CultureInfo.InvariantCulture));
+                w.Write("\" customHeight=\"1\">");
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    int col1 = c + 1;
+                    string cellRef = colLetters[col1] + rStr;
+                    object v = (rowVals != null && c < rowVals.Length) ? rowVals[c] : null;
+                    if (IsNumericValue(v))
+                    {
+                        double dv = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                        int baseSt = numMap[col1] >= 0 ? numMap[col1] : 6;
+                        int st = isZebra ? baseSt + 1 : baseSt;
+                        if (baseSt == 20 && dv < -1e-9)
+                        {
+                            st = 50;
+                        }
+                        else if (isSigned[col1])
+                        {
+                            bool isNegWarn = isInvert[col1] ? (dv > 1e-9) : (dv < -1e-9);
+                            if (isNegWarn)
+                            {
+                                if (baseSt == 14) st = 31;
+                                else if (baseSt == 16) st = 32;
+                                else if (baseSt == 18) st = 33;
+                            }
+                            else if (Math.Abs(dv) <= 1e-9)
+                            {
+                                if (baseSt == 14) st = isZebra ? 7 : 6;
+                                else if (baseSt == 16) st = isZebra ? 9 : 8;
+                                else if (baseSt == 18) st = isZebra ? 13 : 12;
+                            }
+                        }
+                        else if (baseSt == 6 && isCenter[col1])
+                        {
+                            st = isZebra ? 58 : 57;
+                        }
+                        sst.WriteNumberCell(w, cellRef, st, v);
+                    }
+                    else
+                    {
+                        string sv = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture);
+                        int st = isWrap[col1] ? (isZebra ? 23 : 22) : (isCenter[col1] ? (isZebra ? 25 : 24) : (isZebra ? 5 : 4));
+                        if (col1 == statusCol)
+                        {
+                            if (CmpMultiWarnRegex.IsMatch(sv)) st = 26;
+                            else if (CmpMultiGoodRegex.IsMatch(sv)) st = 27;
+                            else if (CmpMultiMutedRegex.IsMatch(sv)) st = isZebra ? 30 : 29;
+                        }
+                        else if (col1 == alertCol && (sv == "警告" || sv == "注意" || sv == "高" || sv.IndexOf("ギャップ", StringComparison.Ordinal) >= 0))
+                        {
+                            string stText = (statusCol > 0 && rowVals != null && (statusCol - 1) < rowVals.Length && rowVals[statusCol - 1] != null)
+                                ? Convert.ToString(rowVals[statusCol - 1], CultureInfo.InvariantCulture) : "";
+                            if (sv != "高" || stText != "解消")
+                            {
+                                st = isCenter[col1] ? 26 : 46;
+                            }
+                        }
+                        sst.WriteStringCell(w, cellRef, st, sv);
+                    }
+                }
+                w.Write("</row>");
+                rNum++;
+            }
+            return rNum;
         }
     }
 
@@ -565,9 +1484,23 @@ namespace AuroraAnalyzer
                    "\"/></a:defRPr></a:pPr><a:endParaRPr lang=\"ja-JP\"/></a:p></c:txPr>";
         }
 
+        private static string SanitizeHex(string hex, string fallback)
+        {
+            if (string.IsNullOrEmpty(hex)) return fallback;
+            string clean = hex[0] == '#' ? hex.Substring(1) : hex;
+            if (clean.Length != 6) return fallback;
+            for (int i = 0; i < 6; i++)
+            {
+                char c = clean[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+                if (!ok) return fallback;
+            }
+            return clean.ToUpperInvariant();
+        }
+
         private static string Fill(string hex)
         {
-            return "<a:solidFill><a:srgbClr val=\"" + hex + "\"/></a:solidFill>";
+            return "<a:solidFill><a:srgbClr val=\"" + SanitizeHex(hex, "1A2B4C") + "\"/></a:solidFill>";
         }
 
         public static string Build(OxChartSpec spec)
@@ -593,20 +1526,28 @@ namespace AuroraAnalyzer
                 List<OxChartSeries> primary = new List<OxChartSeries>();
                 List<OxChartSeries> secondary = new List<OxChartSeries>();
                 foreach (OxChartSeries s in spec.Series) { if (s.Secondary) secondary.Add(s); else primary.Add(s); }
-                string barDir = string.Equals(spec.Kind, "col", StringComparison.OrdinalIgnoreCase) ? "col" : "bar";
-                AppendBarChart(sb, spec, primary, barDir, 1, 2, 0, spec.GapWidth);
-                if (secondary.Count > 0)
+                if (primary.Count == 0 && secondary.Count > 0)
                 {
-                    // Thin bars on the secondary axis drawn over the primary bars.
-                    AppendBarChart(sb, spec, secondary, barDir, 3, 4, primary.Count, Math.Max(spec.GapWidth, 250));
+                    primary = secondary;
+                    secondary = new List<OxChartSeries>();
                 }
-                bool horizontal = barDir == "bar";
-                AppendCatAx(sb, 1, 2, horizontal ? "l" : "b", spec.ReverseCategories, false);
-                AppendValAx(sb, 2, 1, horizontal ? "b" : "l", spec.ValueFormat, spec.PrimaryMax, true, false);
-                if (secondary.Count > 0)
+                string barDir = string.Equals(spec.Kind, "col", StringComparison.OrdinalIgnoreCase) ? "col" : "bar";
+                if (primary.Count > 0)
                 {
-                    AppendCatAx(sb, 3, 4, horizontal ? "r" : "t", spec.ReverseCategories, true);
-                    AppendValAx(sb, 4, 3, horizontal ? "t" : "r", spec.SecondaryFormat, spec.SecondaryMax, false, true);
+                    AppendBarChart(sb, spec, primary, barDir, 1, 2, 0, spec.GapWidth);
+                    if (secondary.Count > 0)
+                    {
+                        // Thin bars on the secondary axis drawn over the primary bars.
+                        AppendBarChart(sb, spec, secondary, barDir, 3, 4, primary.Count, Math.Max(spec.GapWidth, 250));
+                    }
+                    bool horizontal = barDir == "bar";
+                    AppendCatAx(sb, 1, 2, horizontal ? "l" : "b", spec.ReverseCategories, false);
+                    AppendValAx(sb, 2, 1, horizontal ? "b" : "l", spec.ValueFormat, spec.PrimaryMax, true, false);
+                    if (secondary.Count > 0)
+                    {
+                        AppendCatAx(sb, 3, 4, horizontal ? "r" : "t", spec.ReverseCategories, true);
+                        AppendValAx(sb, 4, 3, horizontal ? "t" : "r", spec.SecondaryFormat, spec.SecondaryMax, false, true);
+                    }
                 }
             }
             sb.Append("<c:spPr><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill><a:ln><a:noFill/></a:ln></c:spPr>");
@@ -657,8 +1598,9 @@ namespace AuroraAnalyzer
                 sb.Append("<c:val><c:numRef><c:f>" + Esc(s.ValueRef) + "</c:f></c:numRef></c:val>");
                 sb.Append("</c:ser>");
             }
-            sb.Append("<c:gapWidth val=\"" + gapWidth.ToString(CultureInfo.InvariantCulture) + "\"/>");
-            sb.Append("<c:axId val=\"" + catAxId + "\"/><c:axId val=\"" + valAxId + "\"/></c:barChart>");
+            int clampedGap = gapWidth < 0 ? 0 : (gapWidth > 500 ? 500 : gapWidth);
+            sb.Append("<c:gapWidth val=\"" + clampedGap.ToString(CultureInfo.InvariantCulture) + "\"/>");
+            sb.Append("<c:axId val=\"" + catAxId.ToString(CultureInfo.InvariantCulture) + "\"/><c:axId val=\"" + valAxId.ToString(CultureInfo.InvariantCulture) + "\"/></c:barChart>");
         }
 
         private static void AppendCatAx(StringBuilder sb, int axId, int crossAx, string pos, bool reverse, bool deleted)
@@ -674,7 +1616,7 @@ namespace AuroraAnalyzer
         private static void AppendValAx(StringBuilder sb, int axId, int crossAx, string pos, string numFmt, double max, bool gridlines, bool secondary)
         {
             sb.Append("<c:valAx><c:axId val=\"" + axId + "\"/><c:scaling><c:orientation val=\"minMax\"/>");
-            if (max > 0) sb.Append("<c:max val=\"" + max.ToString("R", CultureInfo.InvariantCulture) + "\"/><c:min val=\"0\"/>");
+            if (max > 0 && !double.IsInfinity(max) && !double.IsNaN(max)) sb.Append("<c:max val=\"" + max.ToString("G17", CultureInfo.InvariantCulture) + "\"/><c:min val=\"0\"/>");
             sb.Append("</c:scaling><c:delete val=\"0\"/><c:axPos val=\"" + pos + "\"/>");
             if (gridlines) sb.Append("<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"E6E6E6\"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>");
             if (!string.IsNullOrEmpty(numFmt)) sb.Append("<c:numFmt formatCode=\"" + Esc(numFmt) + "\" sourceLinked=\"0\"/>");
@@ -697,7 +1639,8 @@ namespace AuroraAnalyzer
                 int points = s.PointColors != null ? s.PointColors.Length : 0;
                 for (int p = 0; p < points; p++)
                 {
-                    sb.Append("<c:dPt><c:idx val=\"" + p + "\"/><c:bubble3D val=\"0\"/><c:spPr>" + Fill(s.PointColors[p]) +
+                    if (string.IsNullOrEmpty(s.PointColors[p])) continue;
+                    sb.Append("<c:dPt><c:idx val=\"" + p.ToString(CultureInfo.InvariantCulture) + "\"/><c:bubble3D val=\"0\"/><c:spPr>" + Fill(s.PointColors[p]) +
                               "<a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:ln></c:spPr></c:dPt>");
                 }
                 if (spec.ShowDataLabels)
@@ -760,7 +1703,10 @@ namespace AuroraAnalyzer
                     {
                         if (_stderr.Length > 0) _stderr.AppendLine();
                         int remaining = MaxStderrChars - _stderr.Length;
-                        _stderr.Append(e.Data.Length <= remaining ? e.Data : e.Data.Substring(0, remaining));
+                        if (remaining > 0)
+                        {
+                            _stderr.Append(e.Data.Length <= remaining ? e.Data : e.Data.Substring(0, remaining));
+                        }
                     }
                 }
             };
@@ -815,10 +1761,14 @@ namespace AuroraAnalyzer
         private const uint CLIENT_SECURE_CONNECTION = 0x00008000;
         private const uint CLIENT_MULTI_RESULTS = 0x00020000;
         private const uint CLIENT_PLUGIN_AUTH = 0x00080000;
+        private const uint CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA = 0x00200000;
+        private const int BulkPacketShrinkThreshold = 16 * 1024 * 1024;
+        private const int BulkPacketResetSize = 65536;
 
-        private TcpClient _tcp;
-        private Stream _stream;
+        private volatile TcpClient _tcp;
+        private volatile Stream _stream;
         private readonly byte[] _packetHeader = new byte[4];
+        private readonly byte[] _writeHeader = new byte[4];
         private byte[] _bulkPacket = new byte[8192];
         private bool _isSsl;
         private byte _seqId;
@@ -860,6 +1810,25 @@ namespace AuroraAnalyzer
             Connect(connectHost, connectPort, tlsTargetHost, user, password, database, sslMode, caCertPath, timeoutSeconds, null);
         }
 
+        private static string NormalizeSslMode(string sslMode)
+        {
+            if (string.IsNullOrEmpty(sslMode)) return "Preferred";
+            string s = sslMode.Trim();
+            if (string.Equals(s, "Auto", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "Preferred", StringComparison.OrdinalIgnoreCase)) return "Preferred";
+            if (string.Equals(s, "Disabled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "None", StringComparison.OrdinalIgnoreCase)) return "Disabled";
+            if (string.Equals(s, "Required", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "Require", StringComparison.OrdinalIgnoreCase)) return "Required";
+            if (string.Equals(s, "VerifyCA", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "verify_ca", StringComparison.OrdinalIgnoreCase)) return "VerifyCA";
+            if (string.Equals(s, "VerifyIdentity", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "verify_identity", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "VerifyFull", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "verify_full", StringComparison.OrdinalIgnoreCase)) return "VerifyIdentity";
+            throw new ArgumentException("Unsupported MySQL SslMode: " + sslMode, "sslMode");
+        }
+
         public void Connect(
             string connectHost,
             int connectPort,
@@ -872,7 +1841,7 @@ namespace AuroraAnalyzer
             int timeoutSeconds,
             OperationCancelState cancelState)
         {
-            _sslMode = string.IsNullOrEmpty(sslMode) ? "Preferred" : sslMode;
+            _sslMode = NormalizeSslMode(sslMode);
             _caCertPath = caCertPath;
             _isSsl = false;
             _seqId = 0;
@@ -881,48 +1850,79 @@ namespace AuroraAnalyzer
             if (_cancelReg != null) { try { _cancelReg.Dispose(); } catch { } _cancelReg = null; }
             if (cancelState != null) cancelState.ThrowIfCancelled();
 
-            _tcp = new TcpClient();
-            _tcp.NoDelay = true;
-            _tcp.ReceiveBufferSize = 1024 * 1024;
-            _tcp.SendBufferSize = 262144;
-            if (cancelState != null)
-            {
-                _cancelReg = cancelState.RegisterAbort(delegate() { Abort(); });
-            }
-
-            IAsyncResult ar = _tcp.BeginConnect(connectHost, connectPort, null, null);
-            DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds > 0 ? timeoutSeconds : 30);
-            while (!ar.AsyncWaitHandle.WaitOne(100))
-            {
-                if (cancelState != null && cancelState.IsCancelled)
-                {
-                    Abort();
-                    cancelState.ThrowIfCancelled();
-                }
-                if (DateTime.UtcNow >= deadline)
-                {
-                    Abort();
-                    throw new TimeoutException(string.Format("MySQL TCP connection timed out ({0}:{1})", connectHost, connectPort));
-                }
-            }
-            if (cancelState != null && cancelState.IsCancelled)
-            {
-                Abort();
-                cancelState.ThrowIfCancelled();
-            }
+            bool connectedOk = false;
             try
             {
-                _tcp.EndConnect(ar);
-            }
-            catch
-            {
-                if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
-                throw;
-            }
-            int ioTimeoutSeconds = Math.Max(300, timeoutSeconds > 0 ? timeoutSeconds : 300);
-            _tcp.ReceiveTimeout = ioTimeoutSeconds * 1000;
-            _tcp.SendTimeout = ioTimeoutSeconds * 1000;
-            _stream = _tcp.GetStream();
+                TcpClient tcp = new TcpClient();
+                tcp.NoDelay = true;
+                tcp.ReceiveBufferSize = 1024 * 1024;
+                tcp.SendBufferSize = 262144;
+                _tcp = tcp;
+                if (cancelState != null)
+                {
+                    _cancelReg = cancelState.RegisterAbort(delegate() { Abort(); });
+                    cancelState.ThrowIfCancelled();
+                }
+
+                IAsyncResult ar;
+                try
+                {
+                    ar = tcp.BeginConnect(connectHost, connectPort, null, null);
+                }
+                catch
+                {
+                    if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
+                    throw;
+                }
+                int effTimeoutSec = timeoutSeconds > 0 ? Math.Min(timeoutSeconds, 86400) : 30;
+                Stopwatch connectSw = Stopwatch.StartNew();
+                long timeoutMs = (long)effTimeoutSec * 1000L;
+                try
+                {
+                    while (!ar.AsyncWaitHandle.WaitOne(100))
+                    {
+                        if (cancelState != null && cancelState.IsCancelled)
+                        {
+                            Abort();
+                            cancelState.ThrowIfCancelled();
+                        }
+                        if (connectSw.ElapsedMilliseconds >= timeoutMs)
+                        {
+                            Abort();
+                            throw new TimeoutException(string.Format("MySQL TCP connection timed out ({0}:{1})", connectHost, connectPort));
+                        }
+                    }
+                    if (cancelState != null && cancelState.IsCancelled)
+                    {
+                        Abort();
+                        cancelState.ThrowIfCancelled();
+                    }
+                    try
+                    {
+                        tcp.EndConnect(ar);
+                    }
+                    catch
+                    {
+                        if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
+                        throw;
+                    }
+                }
+                finally
+                {
+                    try { ar.AsyncWaitHandle.Close(); } catch { }
+                }
+                int ioTimeoutSeconds = Math.Min(86400, Math.Max(300, timeoutSeconds > 0 ? timeoutSeconds : 300));
+                try
+                {
+                    tcp.ReceiveTimeout = ioTimeoutSeconds * 1000;
+                    tcp.SendTimeout = ioTimeoutSeconds * 1000;
+                    _stream = tcp.GetStream();
+                }
+                catch
+                {
+                    if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
+                    throw;
+                }
 
             // 1. Read Initial Handshake Packet (v10)
             byte[] hs = ReadPacket();
@@ -941,6 +1941,10 @@ namespace AuroraAnalyzer
 
             int pos = 1;
             _serverVersion = ReadNullTerminatedString(hs, ref pos);
+            if (pos + 15 > hs.Length)
+            {
+                throw new InvalidDataException("Truncated MySQL initial handshake packet.");
+            }
             pos += 4; // connection id
 
             byte[] salt1 = new byte[8];
@@ -951,12 +1955,10 @@ namespace AuroraAnalyzer
             uint serverCaps = (uint)(hs[pos] | (hs[pos + 1] << 8));
             pos += 2;
 
-            byte serverCharset = 45;
             if (pos < hs.Length)
             {
-                serverCharset = hs[pos];
-                pos += 1;
-                pos += 2; // status flags
+                pos += 1; // server charset
+                if (pos + 2 <= hs.Length) pos += 2; // status flags
                 if (pos + 2 <= hs.Length)
                 {
                     uint upperCaps = (uint)(hs[pos] | (hs[pos + 1] << 8));
@@ -999,6 +2001,11 @@ namespace AuroraAnalyzer
             uint clientCaps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 |
                               CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION |
                               CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH;
+            bool serverLenEncAuth = (serverCaps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0;
+            if (serverLenEncAuth)
+            {
+                clientCaps |= CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+            }
 
             if (!string.IsNullOrEmpty(database))
             {
@@ -1007,17 +2014,20 @@ namespace AuroraAnalyzer
 
             bool serverSupportsSsl = (serverCaps & CLIENT_SSL) != 0;
             bool wantSsl = false;
-            if (string.Equals(_sslMode, "Disabled", StringComparison.OrdinalIgnoreCase))
+            if (_sslMode == "Disabled")
             {
                 wantSsl = false;
             }
-            else if (string.Equals(_sslMode, "Required", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(_sslMode, "VerifyCA", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(_sslMode, "VerifyIdentity", StringComparison.OrdinalIgnoreCase))
+            else if (_sslMode == "Required" || _sslMode == "VerifyCA" || _sslMode == "VerifyIdentity")
             {
                 if (!serverSupportsSsl)
                 {
                     throw new AuthenticationException("MySQL server does not advertise SSL/TLS support, but SslMode=" + _sslMode);
+                }
+                if ((_sslMode == "VerifyCA" || _sslMode == "VerifyIdentity") &&
+                    !string.IsNullOrEmpty(_caCertPath) && !File.Exists(_caCertPath))
+                {
+                    throw new FileNotFoundException("Specified SSL CA certificate file not found: " + _caCertPath, _caCertPath);
                 }
                 wantSsl = true;
             }
@@ -1047,31 +2057,50 @@ namespace AuroraAnalyzer
                 }
 
                 string targetName = string.IsNullOrEmpty(tlsTargetHost) ? connectHost : tlsTargetHost;
-                SslStream ssl = new SslStream(_stream, true, ValidateServerCertificate);
-                SslProtocols protocols = SslProtocols.Tls12;
+                SslStream ssl = new SslStream(_stream, false, ValidateServerCertificate);
                 try
                 {
                     // Include TLS 1.3 (12288) on Windows 11 when supported
-                    ssl.AuthenticateAsClient(targetName, null, protocols | (SslProtocols)12288, false);
+                    ssl.AuthenticateAsClient(targetName, null, SslProtocols.Tls12 | (SslProtocols)12288, false);
                 }
                 catch (Exception ex)
                 {
-                    if (_cancelState != null && _cancelState.IsCancelled) _cancelState.ThrowIfCancelled();
-                    if (ex is AuthenticationException)
+                    if (_cancelState != null && _cancelState.IsCancelled)
+                    {
+                        try { ssl.Dispose(); } catch { }
+                        _cancelState.ThrowIfCancelled();
+                    }
+                    if (ex is NotSupportedException || ex is ArgumentException)
+                    {
+                        // TLS 1.3 enum value rejected locally before sending ClientHello; retry TLS 1.2
+                        SslStream ssl12 = new SslStream(_stream, false, ValidateServerCertificate);
+                        try
+                        {
+                            ssl12.AuthenticateAsClient(targetName, null, SslProtocols.Tls12, false);
+                            ssl = ssl12;
+                        }
+                        catch
+                        {
+                            try { ssl12.Dispose(); } catch { }
+                            throw;
+                        }
+                    }
+                    else
                     {
                         try { ssl.Dispose(); } catch { }
                         throw;
                     }
-                    try { ssl.Dispose(); } catch { }
-                    ssl = new SslStream(_stream, false, ValidateServerCertificate);
-                    ssl.AuthenticateAsClient(targetName, null, SslProtocols.Tls12, false);
                 }
                 _stream = ssl;
                 _isSsl = true;
             }
 
             // 3. Send HandshakeResponse41
-            byte[] authResp = ComputeAuthResponse(authPlugin, password ?? "", nonce);
+            byte[] authResp = ComputeAuthResponse(authPlugin, password ?? "", nonce, _isSsl);
+            if (!serverLenEncAuth && authResp.Length >= 251)
+            {
+                throw new AuthenticationException("MySQL server does not advertise CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA for an auth payload of " + authResp.Length + " bytes.");
+            }
             using (MemoryStream ms = new MemoryStream())
             {
                 WriteUInt32LE(ms, clientCaps);
@@ -1083,7 +2112,7 @@ namespace AuroraAnalyzer
                 ms.Write(userBytes, 0, userBytes.Length);
                 ms.WriteByte(0);
 
-                // length-encoded auth response
+                // length-encoded auth response (1 byte when < 251)
                 WriteLenEncInt(ms, (ulong)authResp.Length);
                 if (authResp.Length > 0)
                 {
@@ -1108,75 +2137,125 @@ namespace AuroraAnalyzer
             HandleAuthLoop(authPlugin, password ?? "", nonce);
             // Buffer complete command responses after the TLS/authentication handshake.
             _stream = new BufferedStream(_stream, 262144);
+            connectedOk = true;
+            }
+            finally
+            {
+                if (!connectedOk)
+                {
+                    IDisposable reg = _cancelReg;
+                    _cancelReg = null;
+                    if (reg != null) { try { reg.Dispose(); } catch { } }
+                    Stream st = _stream;
+                    TcpClient tc = _tcp;
+                    _stream = null;
+                    _tcp = null;
+                    try { if (st != null) st.Dispose(); } catch { }
+                    try { if (tc != null) tc.Close(); } catch { }
+                }
+            }
         }
 
         // Preferred / Required: encryption only (unchanged). VerifyCA: the chain must reach a trusted CA,
         // the host name is not checked. VerifyIdentity: the chain and the host name must both match.
         internal static bool AcceptsCertificate(string sslMode, SslPolicyErrors errors, Func<bool> customChainTrusted)
         {
-            bool verifyIdentity = string.Equals(sslMode, "VerifyIdentity", StringComparison.OrdinalIgnoreCase);
-            bool verifyCa = verifyIdentity || string.Equals(sslMode, "VerifyCA", StringComparison.OrdinalIgnoreCase);
+            return AcceptsCertificate(sslMode, errors, false, customChainTrusted);
+        }
+
+        internal static bool AcceptsCertificate(string sslMode, SslPolicyErrors errors, bool requireCustomCa, Func<bool> customChainTrusted)
+        {
+            string norm;
+            try { norm = NormalizeSslMode(sslMode); }
+            catch { return false; }
+            bool verifyIdentity = norm == "VerifyIdentity";
+            bool verifyCa = verifyIdentity || norm == "VerifyCA";
             if (!verifyCa) return true;
-            if (errors == SslPolicyErrors.None) return true;
             if ((errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return false;
             if (verifyIdentity && (errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0) return false;
+            if (requireCustomCa)
+            {
+                return customChainTrusted != null && customChainTrusted();
+            }
+            if (errors == SslPolicyErrors.None) return true;
             if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0) return true;
             return customChainTrusted != null && customChainTrusted();
         }
 
         private bool ValidateServerCertificate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors)
         {
-            return AcceptsCertificate(_sslMode, sslPolicyErrors, delegate() { return ValidateWithCustomCa(certificate); });
+            bool hasCustomCa = !string.IsNullOrEmpty(_caCertPath);
+            return AcceptsCertificate(_sslMode, sslPolicyErrors, hasCustomCa, delegate() { return ValidateWithCustomCa(certificate, chain); });
         }
 
-        private bool ValidateWithCustomCa(X509Certificate certificate)
+        private bool ValidateWithCustomCa(X509Certificate certificate, X509Chain serverChain)
         {
-            if (!string.IsNullOrEmpty(_caCertPath) && File.Exists(_caCertPath) && certificate != null)
+            if (string.IsNullOrEmpty(_caCertPath) || !File.Exists(_caCertPath) || certificate == null)
             {
-                List<X509Certificate2> extraCerts = new List<X509Certificate2>();
+                return false;
+            }
+            List<X509Certificate2> pinnedRoots = new List<X509Certificate2>();
+            try
+            {
                 using (X509Certificate2 serverCert = new X509Certificate2(certificate))
+                using (X509Chain customChain = new X509Chain())
                 {
-                    X509Chain customChain = new X509Chain();
-                    try
-                    {
-                        customChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                        customChain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+                    customChain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                    customChain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
 
-                        string pemText = File.ReadAllText(_caCertPath);
-                        MatchCollection matches = Regex.Matches(pemText, "-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", RegexOptions.Singleline);
-                        foreach (Match m in matches)
+                    // Preserve server-supplied intermediate certificates so root-only CA bundles verify.
+                    if (serverChain != null && serverChain.ChainElements != null)
+                    {
+                        for (int i = 1; i < serverChain.ChainElements.Count; i++)
                         {
-                            string b64 = Regex.Replace(m.Groups[1].Value, "\\s+", "");
-                            byte[] certBytes = Convert.FromBase64String(b64);
-                            X509Certificate2 caCert = new X509Certificate2(certBytes);
-                            extraCerts.Add(caCert);
-                            customChain.ChainPolicy.ExtraStore.Add(caCert);
+                            X509Certificate2 inter = serverChain.ChainElements[i].Certificate;
+                            if (inter != null) customChain.ChainPolicy.ExtraStore.Add(inter);
                         }
-                        if (customChain.Build(serverCert) && customChain.ChainElements.Count > 0)
+                    }
+
+                    string pemText = File.ReadAllText(_caCertPath);
+                    MatchCollection matches = Regex.Matches(pemText, "-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", RegexOptions.Singleline);
+                    foreach (Match m in matches)
+                    {
+                        string b64 = Regex.Replace(m.Groups[1].Value, "\\s+", "");
+                        byte[] certBytes = Convert.FromBase64String(b64);
+                        X509Certificate2 caCert = new X509Certificate2(certBytes);
+                        pinnedRoots.Add(caCert);
+                        customChain.ChainPolicy.ExtraStore.Add(caCert);
+                    }
+                    if (pinnedRoots.Count == 0)
+                    {
+                        // Allow single DER-encoded certificate fallback
+                        X509Certificate2 derCert = new X509Certificate2(File.ReadAllBytes(_caCertPath));
+                        pinnedRoots.Add(derCert);
+                        customChain.ChainPolicy.ExtraStore.Add(derCert);
+                    }
+                    if (customChain.Build(serverCert) && customChain.ChainElements.Count > 0)
+                    {
+                        // Verify the terminating root is one of the explicitly pinned CA certificates.
+                        X509Certificate2 root = customChain.ChainElements[customChain.ChainElements.Count - 1].Certificate;
+                        foreach (X509Certificate2 ca in pinnedRoots)
                         {
-                            // Verify root is in provided CA store
-                            X509Certificate2 root = customChain.ChainElements[customChain.ChainElements.Count - 1].Certificate;
-                            foreach (X509Certificate2 ca in extraCerts)
+                            if (string.Equals(ca.Thumbprint, root.Thumbprint, StringComparison.OrdinalIgnoreCase))
                             {
-                                if (string.Equals(ca.Thumbprint, root.Thumbprint, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    return true;
-                                }
+                                return true;
                             }
                         }
-                        return false;
                     }
-                    finally
-                    {
-                        customChain.Reset();
-                        foreach (X509Certificate2 ca in extraCerts)
-                        {
-                            try { ca.Dispose(); } catch { }
-                        }
-                    }
+                    return false;
                 }
             }
-            return false;
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                foreach (X509Certificate2 ca in pinnedRoots)
+                {
+                    try { ca.Dispose(); } catch { }
+                }
+            }
         }
 
         private void HandleAuthLoop(string currentPlugin, string password, byte[] currentNonce)
@@ -1209,7 +2288,7 @@ namespace AuroraAnalyzer
                     currentPlugin = newPlugin;
                     currentNonce = newNonce;
 
-                    byte[] switchedResp = ComputeAuthResponse(currentPlugin, password, currentNonce);
+                    byte[] switchedResp = ComputeAuthResponse(currentPlugin, password, currentNonce, _isSsl);
                     WritePacket(switchedResp);
                     continue;
                 }
@@ -1256,18 +2335,20 @@ namespace AuroraAnalyzer
             throw new AuthenticationException("MySQL authentication exceeded maximum handshake steps.");
         }
 
-        private static byte[] ComputeAuthResponse(string plugin, string password, byte[] nonce)
+        private static byte[] ComputeAuthResponse(string plugin, string password, byte[] nonce, bool isSsl)
         {
             if (string.Equals(plugin, "mysql_clear_password", StringComparison.OrdinalIgnoreCase))
             {
+                if (!isSsl)
+                {
+                    throw new AuthenticationException(
+                        "mysql_clear_password は TLS で暗号化された接続でのみ許可されます（平文接続でのパスワード送信を拒否しました）。");
+                }
                 return Encoding.UTF8.GetBytes(password + "\0");
-            }
-            if (string.IsNullOrEmpty(password))
-            {
-                return new byte[0];
             }
             if (string.Equals(plugin, "caching_sha2_password", StringComparison.OrdinalIgnoreCase))
             {
+                if (string.IsNullOrEmpty(password)) return new byte[0];
                 // XOR(SHA256(password), SHA256(SHA256(SHA256(password)) + nonce))
                 using (SHA256 sha = SHA256.Create())
                 {
@@ -1285,26 +2366,35 @@ namespace AuroraAnalyzer
                     return res;
                 }
             }
-            // mysql_native_password: XOR(SHA1(password), SHA1(nonce + SHA1(SHA1(password))))
-            using (SHA1 sha1 = SHA1.Create())
+            if (string.IsNullOrEmpty(plugin) || string.Equals(plugin, "mysql_native_password", StringComparison.OrdinalIgnoreCase))
             {
-                byte[] s1 = sha1.ComputeHash(Encoding.UTF8.GetBytes(password));
-                byte[] s2 = sha1.ComputeHash(s1);
-                byte[] combined = new byte[nonce.Length + s2.Length];
-                Array.Copy(nonce, 0, combined, 0, nonce.Length);
-                Array.Copy(s2, 0, combined, nonce.Length, s2.Length);
-                byte[] s3 = sha1.ComputeHash(combined);
-                byte[] res = new byte[s1.Length];
-                for (int i = 0; i < s1.Length; i++)
+                if (string.IsNullOrEmpty(password)) return new byte[0];
+                // mysql_native_password: XOR(SHA1(password), SHA1(nonce + SHA1(SHA1(password))))
+                using (SHA1 sha1 = SHA1.Create())
                 {
-                    res[i] = (byte)(s1[i] ^ s3[i]);
+                    byte[] s1 = sha1.ComputeHash(Encoding.UTF8.GetBytes(password));
+                    byte[] s2 = sha1.ComputeHash(s1);
+                    byte[] combined = new byte[nonce.Length + s2.Length];
+                    Array.Copy(nonce, 0, combined, 0, nonce.Length);
+                    Array.Copy(s2, 0, combined, nonce.Length, s2.Length);
+                    byte[] s3 = sha1.ComputeHash(combined);
+                    byte[] res = new byte[s1.Length];
+                    for (int i = 0; i < s1.Length; i++)
+                    {
+                        res[i] = (byte)(s1[i] ^ s3[i]);
+                    }
+                    return res;
                 }
-                return res;
             }
+            throw new AuthenticationException("Unsupported MySQL authentication plugin: " + plugin);
         }
 
         private static byte[] EncryptPasswordWithRsaPem(string password, byte[] nonce, string pem)
         {
+            if (nonce == null || nonce.Length == 0)
+            {
+                throw new AuthenticationException("MySQL server sent an empty authentication nonce for RSA password encryption.");
+            }
             byte[] pw = Encoding.UTF8.GetBytes(password + "\0");
             byte[] xored = new byte[pw.Length];
             for (int i = 0; i < pw.Length; i++)
@@ -1331,20 +2421,26 @@ namespace AuroraAnalyzer
         // Pure .NET 4.8 ASN.1 DER SubjectPublicKeyInfo -> RSAParameters parser
         private static RSAParameters ParseSubjectPublicKeyInfo(byte[] der)
         {
+            if (der == null || der.Length == 0) throw new InvalidDataException("Empty DER RSA public key.");
             int idx = 0;
             ExpectTag(der, ref idx, 0x30); // outer SEQUENCE
-            ReadDerLength(der, ref idx);
+            int outerLen = ReadDerLength(der, ref idx);
+            if (outerLen > der.Length - idx) throw new InvalidDataException("Truncated DER SubjectPublicKeyInfo.");
 
             ExpectTag(der, ref idx, 0x30); // AlgorithmIdentifier SEQUENCE
             int algLen = ReadDerLength(der, ref idx);
+            if (algLen > der.Length - idx) throw new InvalidDataException("Truncated DER AlgorithmIdentifier.");
             idx += algLen;
 
             ExpectTag(der, ref idx, 0x03); // BIT STRING
-            ReadDerLength(der, ref idx);
+            int bitLen = ReadDerLength(der, ref idx);
+            if (bitLen < 1 || bitLen > der.Length - idx) throw new InvalidDataException("Truncated DER BIT STRING.");
+            if (der[idx] != 0x00) throw new InvalidDataException("Unexpected non-zero unused bits in DER BIT STRING.");
             idx += 1; // unused bits byte (0x00)
 
             ExpectTag(der, ref idx, 0x30); // RSAPublicKey SEQUENCE
-            ReadDerLength(der, ref idx);
+            int keySeqLen = ReadDerLength(der, ref idx);
+            if (keySeqLen > der.Length - idx) throw new InvalidDataException("Truncated DER RSAPublicKey.");
 
             ExpectTag(der, ref idx, 0x02); // Modulus INTEGER
             int modLen = ReadDerLength(der, ref idx);
@@ -1371,12 +2467,18 @@ namespace AuroraAnalyzer
 
         private static int ReadDerLength(byte[] buf, ref int idx)
         {
+            if (idx >= buf.Length) throw new InvalidDataException("Truncated DER length.");
             int b = buf[idx++];
             if ((b & 0x80) == 0) return b;
             int count = b & 0x7F;
+            if (count == 0 || count > 4 || count > buf.Length - idx)
+            {
+                throw new InvalidDataException("Invalid DER length encoding.");
+            }
             int len = 0;
             for (int i = 0; i < count; i++)
             {
+                if (len > (int.MaxValue >> 8)) throw new InvalidDataException("DER length overflow.");
                 len = (len << 8) | buf[idx++];
             }
             return len;
@@ -1384,6 +2486,7 @@ namespace AuroraAnalyzer
 
         private static byte[] ReadDerUnsignedInt(byte[] buf, ref int idx, int len)
         {
+            if (len < 1 || len > buf.Length - idx) throw new InvalidDataException("Truncated DER INTEGER.");
             int start = idx;
             idx += len;
             while (len > 1 && buf[start] == 0x00)
@@ -1404,62 +2507,73 @@ namespace AuroraAnalyzer
 
         public MySqlQueryResult ExecuteQuery(string sql)
         {
-            _seqId = 0;
-            byte[] sqlBytes = Encoding.UTF8.GetBytes(sql);
-            byte[] payload = new byte[1 + sqlBytes.Length];
-            payload[0] = 0x03; // COM_QUERY
-            Array.Copy(sqlBytes, 0, payload, 1, sqlBytes.Length);
-            WritePacket(payload);
+            return ExecuteQuery(sql, null);
+        }
 
-            MySqlQueryResult result = new MySqlQueryResult();
-            byte[] first = ReadPacket();
-            if (first.Length == 0) return result;
-            if (first[0] == 0xFF) throw ParseErrorPacket(first);
-            if (first[0] == 0x00) return result; // OK, no rows
-
-            int pos = 0;
-            int colCount = (int)ReadLenEncInt(first, ref pos);
-            for (int i = 0; i < colCount; i++)
+        public MySqlQueryResult ExecuteQuery(string sql, OperationCancelState cancelState)
+        {
+            OperationCancelState effCancel = cancelState ?? _cancelState;
+            IDisposable tempReg = (cancelState != null && !object.ReferenceEquals(cancelState, _cancelState))
+                ? cancelState.RegisterAbort(delegate() { Abort(); }) : null;
+            try
             {
-                byte[] colPkt = ReadPacket();
-                result.Columns.Add(ParseColumnDefinition(colPkt));
-            }
+                if (effCancel != null) effCancel.ThrowIfCancelled();
+                _seqId = 0;
+                byte[] sqlBytes = Encoding.UTF8.GetBytes(sql);
+                byte[] payload = new byte[1 + sqlBytes.Length];
+                payload[0] = 0x03; // COM_QUERY
+                Array.Copy(sqlBytes, 0, payload, 1, sqlBytes.Length);
+                WritePacket(payload, effCancel);
 
-            // Intermediate EOF packet
-            byte[] eof1 = ReadPacket();
-            if (eof1.Length > 0 && eof1[0] == 0xFF) throw ParseErrorPacket(eof1);
+                MySqlQueryResult result = new MySqlQueryResult();
+                byte[] first = ReadPacket(effCancel);
+                if (first.Length == 0) return result;
+                if (first[0] == 0xFF) throw ParseErrorPacket(first);
+                if (first[0] == 0x00) return result; // OK, no rows
 
-            while (true)
-            {
-                byte[] rowPkt = ReadPacket();
-                if (rowPkt.Length == 0) break;
-                if (rowPkt[0] == 0xFF) throw ParseErrorPacket(rowPkt);
-                if (rowPkt[0] == 0xFE && rowPkt.Length < 9) break; // EOF
-
-                string[] row = new string[colCount];
-                int rp = 0;
-                for (int c = 0; c < colCount; c++)
+                int pos = 0;
+                ulong rawColCount = ReadLenEncInt(first, first.Length, ref pos);
+                if (rawColCount > int.MaxValue) throw new InvalidDataException("Invalid MySQL column count.");
+                int colCount = (int)rawColCount;
+                for (int i = 0; i < colCount; i++)
                 {
-                    if (rp >= rowPkt.Length)
-                    {
-                        row[c] = null;
-                        continue;
-                    }
-                    if (rowPkt[rp] == 0xFB)
-                    {
-                        row[c] = null;
-                        rp++;
-                    }
-                    else
-                    {
-                        ulong slen = ReadLenEncInt(rowPkt, ref rp);
-                        row[c] = Encoding.UTF8.GetString(rowPkt, rp, (int)slen);
-                        rp += (int)slen;
-                    }
+                    if (effCancel != null) effCancel.ThrowIfCancelled();
+                    byte[] colPkt = ReadPacket(effCancel);
+                    result.Columns.Add(ParseColumnDefinition(colPkt));
                 }
-                result.Rows.Add(row);
+                bool[] binaryCols = BinaryColumnFlags(result.Columns);
+
+                // Intermediate EOF packet
+                byte[] eof1 = ReadPacket(effCancel);
+                if (eof1.Length > 0 && eof1[0] == 0xFF) throw ParseErrorPacket(eof1);
+
+                while (true)
+                {
+                    if (effCancel != null) effCancel.ThrowIfCancelled();
+                    byte[] rowPkt = ReadPacket(effCancel);
+                    if (rowPkt.Length == 0) break;
+                    if (rowPkt[0] == 0xFF) throw ParseErrorPacket(rowPkt);
+                    if (rowPkt[0] == 0xFE && rowPkt.Length < 9) break; // EOF
+
+                    string[] row = new string[colCount];
+                    int rp = 0;
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        if (rp >= rowPkt.Length)
+                        {
+                            row[c] = null;
+                            continue;
+                        }
+                        row[c] = ReadTextField(rowPkt, rowPkt.Length, ref rp, binaryCols[c]);
+                    }
+                    result.Rows.Add(row);
+                }
+                return result;
             }
-            return result;
+            finally
+            {
+                if (tempReg != null) { try { tempReg.Dispose(); } catch { } }
+            }
         }
 
         public long ExportQueryToCsv(string sql, string csvFilePath, int maxRows, bool writeUtf8Bom)
@@ -1662,14 +2776,24 @@ namespace AuroraAnalyzer
                 int rp = 0;
                 for (int c = 0; c < colCount; c++)
                 {
-                    string val = ReadTextField(_bulkPacket, pktLen, ref rp, binaryCols[c]);
+                    bool isBin = binaryCols[c];
+                    string val = ReadTextField(_bulkPacket, pktLen, ref rp, isBin);
                     rowBuf[c] = val;
                     if (!string.IsNullOrEmpty(val))
                     {
-                        // Measure the text that the CSV writer actually produces, including escaping.
-                        int textBytes = ContentHashHelper.Utf8ByteCount(val);
-                        rawRowBytes += textBytes;
-                        csvLineBytes += textBytes + CsvEscapeOverhead(val);
+                        if (isBin)
+                        {
+                            // Binary columns are formatted as pure ASCII "0x[0-9A-F]*" with no CSV special characters.
+                            rawRowBytes += val.Length;
+                            csvLineBytes += val.Length;
+                        }
+                        else
+                        {
+                            // Measure the text that the CSV writer actually produces, including escaping.
+                            int textBytes = ContentHashHelper.Utf8ByteCount(val);
+                            rawRowBytes += textBytes;
+                            csvLineBytes += textBytes + CsvEscapeOverhead(val);
+                        }
                     }
                 }
 
@@ -1702,18 +2826,27 @@ namespace AuroraAnalyzer
 
         private int ReadBulkPacket()
         {
+            if (_bulkPacket.Length > BulkPacketShrinkThreshold)
+            {
+                _bulkPacket = new byte[BulkPacketResetSize];
+            }
             int total = 0;
             while (true)
             {
                 ReadExact(_packetHeader, 0, 4);
                 int len = _packetHeader[0] | (_packetHeader[1] << 8) | (_packetHeader[2] << 16);
                 CheckSequence(_packetHeader[3]);
+                if (len > int.MaxValue - total)
+                {
+                    throw new InvalidDataException("MySQL row packet exceeds maximum supported size (2 GB).");
+                }
                 int need = total + len;
                 if (need > _bulkPacket.Length)
                 {
-                    int cap = _bulkPacket.Length;
-                    while (cap < need) cap = cap < 1048576 ? cap * 2 : cap + 1048576;
-                    byte[] grown = new byte[cap];
+                    long cap = _bulkPacket.Length;
+                    while (cap < need) cap = cap < 1048576L ? cap * 2L : cap + 1048576L;
+                    if (cap > int.MaxValue) cap = need;
+                    byte[] grown = new byte[(int)cap];
                     if (total > 0) Buffer.BlockCopy(_bulkPacket, 0, grown, 0, total);
                     _bulkPacket = grown;
                 }
@@ -1763,12 +2896,13 @@ namespace AuroraAnalyzer
                 offset++;
                 return null;
             }
-            ulong len = ReadLenEncInt(packet, ref offset);
-            if (len > (ulong)(packetLen - offset)) throw new InvalidDataException("Truncated MySQL row field.");
+            ulong len = ReadLenEncInt(packet, packetLen, ref offset);
+            if (offset > packetLen || len > (ulong)(packetLen - offset)) throw new InvalidDataException("Truncated MySQL row field.");
             if (len == 0) return "";
             string val;
             if (binary)
             {
+                if (len > (ulong)((int.MaxValue - 2) / 2)) throw new InvalidDataException("Binary MySQL field exceeds maximum supported string length.");
                 int n = (int)len;
                 char[] chars = new char[2 + n * 2];
                 chars[0] = '0';
@@ -1793,6 +2927,7 @@ namespace AuroraAnalyzer
 
         private static long CsvEscapeOverhead(string val)
         {
+            if (string.IsNullOrEmpty(val)) return 0;
             int first = val.IndexOfAny(CsvSpecialChars);
             if (first < 0) return 0;
             long extra = 2;
@@ -1802,6 +2937,7 @@ namespace AuroraAnalyzer
 
         internal static long CalcCsvEncodedUtf8Length(string val)
         {
+            if (string.IsNullOrEmpty(val)) return 0;
             return ContentHashHelper.Utf8ByteCount(val) + CsvEscapeOverhead(val);
         }
 
@@ -1850,25 +2986,32 @@ namespace AuroraAnalyzer
 
         private byte[] ReadPacket()
         {
+            return ReadPacket(_cancelState);
+        }
+
+        private byte[] ReadPacket(OperationCancelState cancelState)
+        {
             MemoryStream full = null;
             byte[] header = _packetHeader;
             while (true)
             {
-                ReadExact(header, 0, 4);
+                ReadExact(header, 0, 4, cancelState);
                 int len = header[0] | (header[1] << 8) | (header[2] << 16);
                 CheckSequence(header[3]);
 
                 byte[] chunk = new byte[len];
                 if (len > 0)
                 {
-                    ReadExact(chunk, 0, len);
+                    ReadExact(chunk, 0, len, cancelState);
                 }
 
                 if (len < 0xFFFFFF)
                 {
                     if (full == null) return chunk;
                     full.Write(chunk, 0, len);
-                    return full.ToArray();
+                    byte[] arr = full.ToArray();
+                    full.Dispose();
+                    return arr;
                 }
                 if (full == null) full = new MemoryStream();
                 full.Write(chunk, 0, len);
@@ -1877,8 +3020,14 @@ namespace AuroraAnalyzer
 
         private void WritePacket(byte[] payload)
         {
-            if (_cancelState != null) _cancelState.ThrowIfCancelled();
+            WritePacket(payload, _cancelState);
+        }
+
+        private void WritePacket(byte[] payload, OperationCancelState cancelState)
+        {
+            if (cancelState != null) cancelState.ThrowIfCancelled();
             int offset = 0;
+            byte[] hdr = _writeHeader;
             try
             {
                 // A payload split into 0xFFFFFF-byte packets ends with a shorter packet. When the payload
@@ -1886,7 +3035,6 @@ namespace AuroraAnalyzer
                 while (true)
                 {
                     int chunkLen = Math.Min(0xFFFFFF, payload.Length - offset);
-                    byte[] hdr = new byte[4];
                     hdr[0] = (byte)(chunkLen & 0xFF);
                     hdr[1] = (byte)((chunkLen >> 8) & 0xFF);
                     hdr[2] = (byte)((chunkLen >> 16) & 0xFF);
@@ -1903,17 +3051,22 @@ namespace AuroraAnalyzer
             }
             catch
             {
-                if (_cancelState != null && _cancelState.IsCancelled) _cancelState.ThrowIfCancelled();
+                if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
                 throw;
             }
         }
 
         private void ReadExact(byte[] buffer, int offset, int count)
         {
+            ReadExact(buffer, offset, count, _cancelState);
+        }
+
+        private void ReadExact(byte[] buffer, int offset, int count, OperationCancelState cancelState)
+        {
             int total = 0;
             while (total < count)
             {
-                if (_cancelState != null) _cancelState.ThrowIfCancelled();
+                if (cancelState != null) cancelState.ThrowIfCancelled();
                 int r;
                 try
                 {
@@ -1921,12 +3074,12 @@ namespace AuroraAnalyzer
                 }
                 catch
                 {
-                    if (_cancelState != null && _cancelState.IsCancelled) _cancelState.ThrowIfCancelled();
+                    if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
                     throw;
                 }
                 if (r <= 0)
                 {
-                    if (_cancelState != null && _cancelState.IsCancelled) _cancelState.ThrowIfCancelled();
+                    if (cancelState != null && cancelState.IsCancelled) cancelState.ThrowIfCancelled();
                     throw new EndOfStreamException("Connection closed unexpectedly by MySQL server.");
                 }
                 total += r;
@@ -1968,27 +3121,36 @@ namespace AuroraAnalyzer
 
         private static ulong ReadLenEncInt(byte[] buf, ref int pos)
         {
+            return ReadLenEncInt(buf, buf == null ? 0 : buf.Length, ref pos);
+        }
+
+        private static ulong ReadLenEncInt(byte[] buf, int limit, ref int pos)
+        {
+            if (buf == null || pos < 0 || pos >= limit) throw new InvalidDataException("Truncated MySQL length-encoded integer.");
             byte b = buf[pos++];
             if (b < 0xFB) return b;
             if (b == 0xFC)
             {
+                if (limit - pos < 2) throw new InvalidDataException("Truncated MySQL 2-byte length-encoded integer.");
                 ulong v = (ulong)(buf[pos] | (buf[pos + 1] << 8));
                 pos += 2;
                 return v;
             }
             if (b == 0xFD)
             {
+                if (limit - pos < 3) throw new InvalidDataException("Truncated MySQL 3-byte length-encoded integer.");
                 ulong v = (ulong)(buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16));
                 pos += 3;
                 return v;
             }
             if (b == 0xFE)
             {
+                if (limit - pos < 8) throw new InvalidDataException("Truncated MySQL 8-byte length-encoded integer.");
                 ulong v = BitConverter.ToUInt64(buf, pos);
                 pos += 8;
                 return v;
             }
-            return 0;
+            throw new InvalidDataException(string.Format("Invalid MySQL length-encoded integer prefix: 0x{0:X2}", b));
         }
 
         private static void WriteLenEncInt(Stream s, ulong val)
@@ -2009,7 +3171,8 @@ namespace AuroraAnalyzer
 
         private static string ReadLenEncString(byte[] buf, ref int pos)
         {
-            ulong len = ReadLenEncInt(buf, ref pos);
+            ulong len = ReadLenEncInt(buf, buf == null ? 0 : buf.Length, ref pos);
+            if (len > (ulong)(buf.Length - pos)) throw new InvalidDataException("Truncated MySQL length-encoded string.");
             string s = Encoding.UTF8.GetString(buf, pos, (int)len);
             pos += (int)len;
             return s;
@@ -2017,7 +3180,8 @@ namespace AuroraAnalyzer
 
         private static void SkipLenEncString(byte[] buf, ref int pos)
         {
-            ulong len = ReadLenEncInt(buf, ref pos);
+            ulong len = ReadLenEncInt(buf, buf == null ? 0 : buf.Length, ref pos);
+            if (len > (ulong)(buf.Length - pos)) throw new InvalidDataException("Truncated MySQL length-encoded string.");
             pos += (int)len;
         }
 
@@ -2255,6 +3419,25 @@ namespace AuroraAnalyzer
             return bytes;
         }
 
+        // Raw UTF-16 character 128-bit hash WITHOUT CRLF->LF folding, used for exact frequency/FK key identity.
+        internal static void HashString128Raw(string s, out ulong h1, out ulong h2)
+        {
+            unchecked
+            {
+                ulong a = 0xCBF29CE484222325UL;
+                ulong b = 0x9E3779B97F4A7C15UL;
+                int len = s != null ? s.Length : 0;
+                for (int i = 0; i < len; i++)
+                {
+                    char ch = s[i];
+                    a = (a ^ ch) * 0x100000001B3UL;
+                    b = (b * 0x517CC1B727220A95UL) ^ ((ulong)ch + 0x9E3779B97F4A7C15UL);
+                }
+                h1 = Mix64(a ^ ((ulong)len * 0x9E3779B185EBCA87UL));
+                h2 = Mix64(b ^ ((ulong)len * 0xC2B2AE3D27D4EB4FUL) ^ (h1 >> 17));
+            }
+        }
+
         // Hash matches the previous character walk, including the CRLF normalization.
         // byteLen matches Encoding.UTF8.GetByteCount for the original text.
         internal static void HashString128Utf8(string s, out ulong h1, out ulong h2, out int byteLen)
@@ -2411,34 +3594,49 @@ namespace AuroraAnalyzer
         {
             List<RowSketchEntry> list = new List<RowSketchEntry>();
             if (string.IsNullOrWhiteSpace(base64)) return list;
+            byte[] buf;
             try
             {
-                byte[] buf = Convert.FromBase64String(base64.Trim());
-                int n = buf.Length / 16;
-                list.Capacity = n;
-                for (int i = 0; i < n; i++)
-                {
-                    int o = i * 16;
-                    ulong pk = 0UL;
-                    ulong rh = 0UL;
-                    for (int b = 0; b < 8; b++)
-                    {
-                        pk |= ((ulong)buf[o + b]) << (b * 8);
-                        rh |= ((ulong)buf[o + 8 + b]) << (b * 8);
-                    }
-                    RowSketchEntry entry;
-                    entry.PkHash = pk;
-                    entry.RowHash = rh;
-                    list.Add(entry);
-                }
+                buf = Convert.FromBase64String(base64.Trim());
             }
-            catch { list.Clear(); }
+            catch (FormatException ex)
+            {
+                throw new InvalidDataException("RowSketch の Base64 データが破損しています。", ex);
+            }
+            if ((buf.Length % 16) != 0)
+            {
+                throw new InvalidDataException("RowSketch のバイト長が不正です (" + buf.Length + " bytes)。");
+            }
+            int n = buf.Length / 16;
+            list.Capacity = n;
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 16;
+                ulong pk = 0UL;
+                ulong rh = 0UL;
+                for (int b = 0; b < 8; b++)
+                {
+                    pk |= ((ulong)buf[o + b]) << (b * 8);
+                    rh |= ((ulong)buf[o + 8 + b]) << (b * 8);
+                }
+                RowSketchEntry entry;
+                entry.PkHash = pk;
+                entry.RowHash = rh;
+                list.Add(entry);
+            }
             return list;
         }
 
         internal static int[] SelectSketchKeyColumns(IList<string> headers, IList<string> explicitPkCols, out string keyLabel)
         {
+            bool usedExplicit;
+            return SelectSketchKeyColumns(headers, explicitPkCols, out keyLabel, out usedExplicit);
+        }
+
+        internal static int[] SelectSketchKeyColumns(IList<string> headers, IList<string> explicitPkCols, out string keyLabel, out bool usedExplicitPk)
+        {
             keyLabel = "";
+            usedExplicitPk = false;
             if (headers == null || headers.Count == 0) return null;
 
             if (explicitPkCols != null && explicitPkCols.Count > 0)
@@ -2464,6 +3662,7 @@ namespace AuroraAnalyzer
                 if (allFound && idxs.Count > 0)
                 {
                     keyLabel = string.Join("+", names.ToArray());
+                    usedExplicitPk = true;
                     return idxs.ToArray();
                 }
             }
@@ -2572,6 +3771,14 @@ namespace AuroraAnalyzer
             }
             else if (pkHash < _heap[0].PkHash)
             {
+                // In a max-heap, any duplicate of the evicted maximum must reside at child 1 or 2.
+                ulong evicted = _heap[0].PkHash;
+                if ((_count > 1 && _heap[1].PkHash == evicted) || (_count > 2 && _heap[2].PkHash == evicted))
+                {
+                    _invalidKey = true;
+                    _duplicateKey = true;
+                    return;
+                }
                 RowSketchEntry entry;
                 entry.PkHash = pkHash;
                 entry.RowHash = rowHash;
@@ -2639,11 +3846,11 @@ namespace AuroraAnalyzer
                 return sk;
             }
 
-            // For single-column heuristic key, verify uniqueness on full table when not capped
+            // For single-column heuristic key, verify uniqueness on full table (including online duplicates seen before cap).
             if (!_explicitPk && _keyCols.Length == 1 && finalizedTable != null && _keyCols[0] < finalizedTable.Columns.Count)
             {
                 ColumnAnalysis kc = finalizedTable.Columns[_keyCols[0]];
-                if (kc.NullCount > 0 || (!kc.DistinctCapped && kc.DistinctCount < _totalRows))
+                if (kc.NullCount > 0 || kc.SawDuplicateBeforeCap || (!kc.DistinctCapped && kc.DistinctCount < _totalRows))
                 {
                     sk.IsValid = false;
                     sk.InvalidReason = kc.NullCount > 0 ? "キーにNULL" : "キー重複";
@@ -2702,6 +3909,7 @@ namespace AuroraAnalyzer
         public double NullRate;
         public long DistinctCount;
         public bool DistinctCapped;
+        internal bool SawDuplicateBeforeCap;
         public double CardinalityRate;
         public string SelectivityRating;
         public bool IsCandidatePk;
@@ -3260,17 +4468,29 @@ namespace AuroraAnalyzer
         // Exact distinct count, or the cap (a lower bound) once the column overflowed.
         internal long DistinctTracked { get { return _heavy != null ? MAX_DISTINCT_TRACK : Freq.Count; } }
 
-        internal static string MakeLongValueKey(string raw, ulong h1, ulong h2)
+        private static string SafeTruncate(string s, int maxChars)
         {
-            return raw.Substring(0, LONG_KEY_DISPLAY) + "..." + LONG_KEY_MARK + ContentHashHelper.Format128(h1, h2);
+            if (string.IsNullOrEmpty(s) || s.Length <= maxChars) return s ?? "";
+            if (maxChars <= 0) return "";
+            if (char.IsHighSurrogate(s[maxChars - 1])) maxChars--;
+            return s.Substring(0, maxChars);
         }
 
-        // Display text of a frequency key: long values keep the 117-char prefix and "...".
+        internal static string MakeLongValueKey(string raw, ulong rawH1, ulong rawH2)
+        {
+            return SafeTruncate(raw, LONG_KEY_DISPLAY) + "..." + LONG_KEY_MARK + ContentHashHelper.Format128(rawH1, rawH2);
+        }
+
+        // Display text of a frequency key: long values keep the truncated prefix and "...".
         internal static string DisplayKey(string key)
         {
-            if (key != null && key.Length == LONG_KEY_LENGTH && key[LONG_KEY_DISPLAY + 3] == LONG_KEY_MARK)
+            if (key != null && key.Length > 33)
             {
-                return key.Substring(0, LONG_KEY_DISPLAY + 3);
+                int markIdx = key.Length - 33;
+                if (key[markIdx] == LONG_KEY_MARK)
+                {
+                    return key.Substring(0, markIdx);
+                }
             }
             return key ?? "";
         }
@@ -3345,9 +4565,19 @@ namespace AuroraAnalyzer
             if (raw.IndexOf('\n') >= 0 || raw.IndexOf('\r') >= 0) MultilineCount++;
             if (byteLen > charLen) NonAsciiCount++;
 
-            // Frequency tracking. Long values are keyed by prefix + content hash, so values that share
-            // their first 120 characters are never merged. Beyond the distinct cap only heavy hitters remain.
-            string fkey = raw.Length <= LONG_KEY_LIMIT ? raw : MakeLongValueKey(raw, hash1, hash2);
+            // Frequency tracking. Long values are keyed by prefix + raw 128-bit hash (without CRLF folding),
+            // so values that share their first 120 chars or differ only by CRLF vs LF are never merged.
+            string fkey;
+            if (raw.Length <= LONG_KEY_LIMIT)
+            {
+                fkey = raw;
+            }
+            else
+            {
+                ulong rh1, rh2;
+                ContentHashHelper.HashString128Raw(raw, out rh1, out rh2);
+                fkey = MakeLongValueKey(raw, rh1, rh2);
+            }
             if (_heavy != null)
             {
                 _heavy.Add(fkey);
@@ -3388,8 +4618,9 @@ namespace AuroraAnalyzer
                 BoolCount++;
             }
 
-            // Check Numeric (avoid leading-zero code strings like "00123")
-            bool looksLikeLeadingZeroCode = (trimmed.Length > 1 && trimmed[0] == '0' && trimmed[1] != '.');
+            // Check Numeric (avoid leading-zero code strings like "00123", but allow "0e0" scientific notation)
+            bool looksLikeLeadingZeroCode = (trimmed.Length > 1 && trimmed[0] == '0' && trimmed[1] != '.' && trimmed[1] != 'e' && trimmed[1] != 'E');
+            bool matchedNumeric = false;
             if (!looksLikeLeadingZeroCode)
             {
                 long intVal;
@@ -3397,18 +4628,42 @@ namespace AuroraAnalyzer
                 if (TryParseInt64Strict(trimmed, out intVal))
                 {
                     IntCount++;
+                    matchedNumeric = true;
                     AddNumeric((double)intVal);
                     if (intVal > MAX_SAFE_INTEGER || intVal < -MAX_SAFE_INTEGER) UnsafeInteger = true;
                     AddExact((decimal)intVal);
+                }
+                else if (IsStrictIntegerText(trimmed))
+                {
+                    // Pure integer beyond signed Int64 range (e.g., MySQL BIGINT UNSIGNED up to 2^64-1)
+                    IntCount++;
+                    matchedNumeric = true;
+                    UnsafeInteger = true;
+                    decimal decInt;
+                    if (decimal.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out decInt))
+                    {
+                        AddNumeric((double)decInt);
+                        AddExact(decInt);
+                    }
+                    else
+                    {
+                        DecExact = false;
+                        if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out dblVal) &&
+                            !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
+                        {
+                            AddNumeric(dblVal);
+                        }
+                    }
                 }
                 else if (ShouldTryFloat(trimmed) &&
                          double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out dblVal) &&
                          !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
                 {
                     FloatCount++;
+                    matchedNumeric = true;
                     AddNumeric(dblVal);
                     decimal dec;
-                    if (TryParseDecimal(trimmed, out dec)) AddExact(dec);
+                    if (TryParseDecimalExact(trimmed, dblVal, out dec)) AddExact(dec);
                     else DecExact = false;
                 }
             }
@@ -3416,28 +4671,38 @@ namespace AuroraAnalyzer
             {
                 // BINARY / BLOB / BIT values are exported as 0x + hexadecimal.
                 HexBinaryCount++;
+                matchedNumeric = true;
             }
 
-            // Check Date/DateTime (fast pre-filter: starts with 4 digits and length >= 8)
-            if (trimmed.Length >= 8 && trimmed.Length <= 32 &&
+            // Check Date/DateTime (fast pre-filter: starts with 4 digits and length >= 8; skip already-parsed numbers)
+            bool matchedDate = false;
+            if (!matchedNumeric && trimmed.Length >= 8 && trimmed.Length <= 32 &&
                 char.IsDigit(trimmed[0]) && char.IsDigit(trimmed[1]) &&
                 char.IsDigit(trimmed[2]) && char.IsDigit(trimmed[3]) &&
                 (trimmed[4] == '-' || trimmed[4] == '/'))
             {
-                DateTime dt;
-                bool hasTimePart;
-                bool parsed = TryParsePaddedDate(trimmed, out dt, out hasTimePart);
-                if (!parsed && DateTime.TryParseExact(trimmed, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out dt))
+                // Fast reject zero-dates (0000-00-00 ...) without falling through 19 TryParseExact formats.
+                if (trimmed[0] == '0' && trimmed[1] == '0' && trimmed[2] == '0' && trimmed[3] == '0')
                 {
-                    parsed = true;
-                    hasTimePart = (trimmed.Length > 10 && trimmed.IndexOf(':') >= 0);
+                    matchedDate = false;
                 }
-                // Every date that DateTime can represent counts (birth dates, sentinel 9999-12-31).
-                // Zero dates such as 0000-00-00 do not parse.
-                if (parsed) NoteDate(dt, hasTimePart);
+                else
+                {
+                    DateTime dt;
+                    bool hasTimePart;
+                    bool parsed = TryParsePaddedDate(trimmed, out dt, out hasTimePart);
+                    if (!parsed && DateTime.TryParseExact(trimmed, DateFormats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out dt))
+                    {
+                        parsed = true;
+                        hasTimePart = (trimmed.Length > 10 && trimmed.IndexOf(':') >= 0);
+                    }
+                    // Every date that DateTime can represent counts (birth dates, sentinel 9999-12-31).
+                    if (parsed) { NoteDate(dt, hasTimePart); matchedDate = true; }
+                }
             }
 
-            // Check UUID / JSON / Email
+            // Check UUID / JSON / Email (skip already-parsed pure numeric / date values)
+            if (matchedNumeric || matchedDate) return;
             if (IsUuid(trimmed))
             {
                 UuidCount++;
@@ -3545,6 +4810,7 @@ namespace AuroraAnalyzer
                 i++;
                 if (i >= s.Length) return false;
             }
+            if (s.Length - i > 1 && s[i] == '0') return false;
             ulong acc = 0UL;
             ulong limit = neg ? 9223372036854775808UL : 9223372036854775807UL;
             for (; i < s.Length; i++)
@@ -3603,19 +4869,61 @@ namespace AuroraAnalyzer
             return (s[i] - '0') * 10 + (s[i + 1] - '0');
         }
 
+        private static bool IsStrictIntegerText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            int i = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+            if (i >= s.Length) return false;
+            // Reject signed leading-zero code like "-00123"
+            if (s.Length - i > 1 && s[i] == '0') return false;
+            for (; i < s.Length; i++)
+            {
+                if (s[i] < '0' || s[i] > '9') return false;
+            }
+            return true;
+        }
+
+        private static bool TryParseDecimalExact(string s, double dblVal, out decimal value)
+        {
+            if (!TryParseDecimal(s, out value)) return false;
+            // Reject silent decimal underflow (e.g. "1e-30" parsing to 0m)
+            if (value == 0m && dblVal != 0.0) return false;
+            // Reject silent rounding when plain text carries > 28 significant non-zero digits
+            int sigDigits = 0;
+            bool started = false;
+            int trailingZeros = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == 'e' || ch == 'E') break;
+                if (ch >= '0' && ch <= '9')
+                {
+                    if (!started)
+                    {
+                        if (ch == '0') continue;
+                        started = true;
+                    }
+                    if (ch == '0') trailingZeros++;
+                    else { sigDigits += trailingZeros + 1; trailingZeros = 0; }
+                }
+            }
+            if (sigDigits > 28) return false;
+            return true;
+        }
+
         private static bool TryMakeUtc(int year, int month, int day, int hour, int minute, int second, long fractionTicks, out DateTime dt)
         {
             dt = default(DateTime);
-            try
+            if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) return false;
+            if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
+            if (day > DateTime.DaysInMonth(year, month)) return false;
+            dt = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc);
+            if (fractionTicks != 0L)
             {
-                dt = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc);
-                if (fractionTicks != 0L) dt = dt.AddTicks(fractionTicks);
-                return true;
+                if (fractionTicks < 0L || dt.Ticks > DateTime.MaxValue.Ticks - fractionTicks) return false;
+                dt = dt.AddTicks(fractionTicks);
             }
-            catch (ArgumentOutOfRangeException)
-            {
-                return false;
-            }
+            return true;
         }
 
         // Zero-padded MySQL / ISO forms only. Every other shape falls back to TryParseExact.
@@ -3741,16 +5049,35 @@ namespace AuroraAnalyzer
             if (v == 0.0) ZeroCount++;
             if (v < 0.0) NegativeCount++;
 
-            // Welford online mean & variance + Neumaier compensated sum
+            // Welford online mean & variance + Neumaier compensated sum (guarded against ±1e308 overflow -> NaN)
             double sumT = NumSum + v;
-            if (Math.Abs(NumSum) >= Math.Abs(v)) NumSumComp += (NumSum - sumT) + v;
-            else NumSumComp += (v - sumT) + NumSum;
-            NumSum = sumT;
+            if (!double.IsInfinity(sumT) && !double.IsNaN(sumT))
+            {
+                if (Math.Abs(NumSum) >= Math.Abs(v)) NumSumComp += (NumSum - sumT) + v;
+                else NumSumComp += (v - sumT) + NumSum;
+                NumSum = sumT;
+            }
+            else
+            {
+                NumSum = sumT;
+                NumSumComp = 0.0;
+            }
 
             double delta = v - NumMean;
-            NumMean += delta / NumCount;
-            double delta2 = v - NumMean;
-            NumM2 += delta * delta2;
+            if (!double.IsInfinity(delta) && !double.IsNaN(delta))
+            {
+                NumMean += delta / NumCount;
+                double delta2 = v - NumMean;
+                double inc = delta * delta2;
+                if (!double.IsNaN(inc)) NumM2 += inc;
+            }
+            else
+            {
+                // Rescaled update when v and NumMean sit near opposite ends of double.MaxValue
+                double halfDelta = (v * 0.5) - (NumMean * 0.5);
+                NumMean += (halfDelta / NumCount) * 2.0;
+                NumM2 = double.PositiveInfinity;
+            }
 
             if (NumSample.Count < MAX_RESERVOIR)
             {
@@ -3783,9 +5110,8 @@ namespace AuroraAnalyzer
 
         internal TableKeyHints HintsFor(DbTableMetadata meta, string tableName)
         {
-            HashSet<string> refs;
             string name = (meta != null && !string.IsNullOrEmpty(meta.TableName)) ? meta.TableName : tableName;
-            ReferencedKeyColumns.TryGetValue(name ?? "", out refs);
+            HashSet<string> refs = TableKeyHints.FindReferencedColumns(ReferencedKeyColumns, name);
             return TableKeyHints.Create(meta, null, refs);
         }
     }
@@ -3796,6 +5122,18 @@ namespace AuroraAnalyzer
     {
         internal readonly HashSet<string> SingleColumnKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         internal readonly HashSet<string> KeepMapColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static HashSet<string> FindReferencedColumns(Dictionary<string, HashSet<string>> source, string tableName)
+        {
+            if (source == null || string.IsNullOrEmpty(tableName)) return null;
+            HashSet<string> cols;
+            if (source.TryGetValue(tableName, out cols)) return cols;
+            foreach (KeyValuePair<string, HashSet<string>> kv in source)
+            {
+                if (string.Equals(kv.Key, tableName, StringComparison.OrdinalIgnoreCase)) return kv.Value;
+            }
+            return null;
+        }
 
         internal static void AddReferencedColumns(Dictionary<string, HashSet<string>> target, DbTableMetadata meta)
         {
@@ -3864,7 +5202,7 @@ namespace AuroraAnalyzer
         internal static KeyHash128 Of(string key)
         {
             KeyHash128 k;
-            ContentHashHelper.HashString128(key, out k.H1, out k.H2);
+            ContentHashHelper.HashString128Raw(key, out k.H1, out k.H2);
             return k;
         }
 
@@ -3898,7 +5236,12 @@ namespace AuroraAnalyzer
                 return new KeyColumnMap(new Dictionary<KeyHash128, long>(), new Dictionary<KeyHash128, string>(), false, acc.NonNullCount);
             }
             Dictionary<KeyHash128, long> counts = new Dictionary<KeyHash128, long>(acc.Freq.Count);
-            foreach (KeyValuePair<string, long> kv in acc.Freq) counts[KeyHash128.Of(kv.Key)] = kv.Value;
+            foreach (KeyValuePair<string, long> kv in acc.Freq)
+            {
+                KeyHash128 kh = KeyHash128.Of(kv.Key);
+                long prev;
+                counts[kh] = counts.TryGetValue(kh, out prev) ? (prev + kv.Value) : kv.Value;
+            }
             Dictionary<KeyHash128, string> labels = new Dictionary<KeyHash128, string>();
             foreach (KeyValuePair<string, long> kv in CsvAnalysisEngine.SelectTopFrequencies(acc.Freq, LABEL_LIMIT))
             {
@@ -4208,7 +5551,12 @@ namespace AuroraAnalyzer
             int read = 0;
             using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.SequentialScan))
             {
-                read = fs.Read(buf, 0, buf.Length);
+                while (read < buf.Length)
+                {
+                    int n = fs.Read(buf, read, buf.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
             }
             List<DecodePlan> plans = new List<DecodePlan>(3);
             if (read >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF)
@@ -4217,14 +5565,28 @@ namespace AuroraAnalyzer
                 plans.Add(new DecodePlan(new UTF8Encoding(true, false), "UTF-8 (BOM・不正バイトを置換)", true));
                 return plans;
             }
+            if (read >= 4 && buf[0] == 0xFF && buf[1] == 0xFE && buf[2] == 0x00 && buf[3] == 0x00)
+            {
+                plans.Add(new DecodePlan(new UTF32Encoding(false, true, true), "UTF-32 LE", false));
+                plans.Add(new DecodePlan(new UTF32Encoding(false, true, false), "UTF-32 LE (不正バイトを置換)", true));
+                return plans;
+            }
+            if (read >= 4 && buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0xFE && buf[3] == 0xFF)
+            {
+                plans.Add(new DecodePlan(new UTF32Encoding(true, true, true), "UTF-32 BE", false));
+                plans.Add(new DecodePlan(new UTF32Encoding(true, true, false), "UTF-32 BE (不正バイトを置換)", true));
+                return plans;
+            }
             if (read >= 2 && buf[0] == 0xFF && buf[1] == 0xFE)
             {
-                plans.Add(new DecodePlan(Encoding.Unicode, "UTF-16 LE", false));
+                plans.Add(new DecodePlan(new UnicodeEncoding(false, true, true), "UTF-16 LE", false));
+                plans.Add(new DecodePlan(new UnicodeEncoding(false, true, false), "UTF-16 LE (不正バイトを置換)", true));
                 return plans;
             }
             if (read >= 2 && buf[0] == 0xFE && buf[1] == 0xFF)
             {
-                plans.Add(new DecodePlan(Encoding.BigEndianUnicode, "UTF-16 BE", false));
+                plans.Add(new DecodePlan(new UnicodeEncoding(true, true, true), "UTF-16 BE", false));
+                plans.Add(new DecodePlan(new UnicodeEncoding(true, true, false), "UTF-16 BE (不正バイトを置換)", true));
                 return plans;
             }
 
@@ -4239,13 +5601,30 @@ namespace AuroraAnalyzer
             {
                 try
                 {
-                    // Trim a multi-byte sequence split at the end of the 64KB sample.
                     int validLen = read;
-                    while (validLen > 0 && validLen > read - 4 && (buf[validLen - 1] & 0xC0) == 0x80)
+                    if (read == buf.Length)
                     {
-                        validLen--;
+                        // Trim only an incomplete trailing multi-byte UTF-8 sequence split at the 64KB boundary
+                        // (including a lone lead byte >= 0xC0 sitting directly at byte 65535).
+                        int cont = 0;
+                        int scan = read;
+                        while (scan > 0 && cont < 3 && (buf[scan - 1] & 0xC0) == 0x80)
+                        {
+                            scan--;
+                            cont++;
+                        }
+                        if (scan > 0 && buf[scan - 1] >= 0xC0)
+                        {
+                            byte lead = buf[scan - 1];
+                            int expected = (lead & 0xE0) == 0xC0 ? 2
+                                : ((lead & 0xF0) == 0xE0 ? 3
+                                : ((lead & 0xF8) == 0xF0 ? 4 : 0));
+                            if (expected > 0 && (cont + 1) < expected)
+                            {
+                                validLen = scan - 1;
+                            }
+                        }
                     }
-                    if (validLen > 0 && validLen < read && buf[validLen - 1] >= 0xC0) validLen--;
                     new UTF8Encoding(false, true).GetString(buf, 0, validLen);
                 }
                 catch (DecoderFallbackException)
@@ -4514,7 +5893,7 @@ namespace AuroraAnalyzer
                 int tc;
                 typeCounts[shortType] = typeCounts.TryGetValue(shortType, out tc) ? (tc + 1) : 1;
 
-                if (ca.TotalRows > 0 && ca.NullRate >= 0.999) allNullCnt++;
+                if (ca.TotalRows > 0 && ca.NullCount >= ca.TotalRows) allNullCnt++;
                 if (ca.SelectivityRating.StartsWith("定数")) constCnt++;
                 if (ca.SkewRisk.StartsWith("高リスク")) highSkewCnt++;
                 if (ca.MaxByteLen >= 4000) largeColCnt++;
@@ -4535,14 +5914,18 @@ namespace AuroraAnalyzer
                 }
                 if (ca.IsCategorical) catCols.Add(ca.ColumnName);
 
-                // Key-like columns keep compact value counts for FK / fan-out checks. Columns beyond the
-                // distinct cap keep an incomplete marker so relationships can report missing counts.
-                bool keepMap = ca.IsCandidatePk || LooksLikeKeyName(ca.ColumnName) ||
-                               (hints != null && hints.KeepMapColumns.Contains(ca.ColumnName));
-                if (keepMap && acc.NonNullCount > 0 && tableKeyMaps != null)
+                // Key-like columns keep compact value counts for FK / fan-out checks. Declared FK
+                // endpoints also keep an empty map when NonNullCount == 0 so a 0-row parent reports
+                // exact 100% orphan rows instead of "件数未算出". Release raw Freq/samples promptly.
+                bool explicitlyHinted = hints != null && hints.KeepMapColumns.Contains(ca.ColumnName);
+                bool keepMap = ca.IsCandidatePk || LooksLikeKeyName(ca.ColumnName) || explicitlyHinted;
+                if (keepMap && (acc.NonNullCount > 0 || explicitlyHinted) && tableKeyMaps != null)
                 {
                     tableKeyMaps[ca.ColumnName] = KeyColumnMap.Create(acc);
                 }
+                acc.Freq = null;
+                acc.ByteLenSample = null;
+                acc.NumSample = null;
             }
 
             ta.AvgNullRate = ta.ColumnCount > 0 ? (nullRateSum / ta.ColumnCount) : 0.0;
@@ -4674,8 +6057,22 @@ namespace AuroraAnalyzer
         {
             if (string.IsNullOrEmpty(raw)) return "";
             string s = raw.Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Trim();
-            if (s.Length > maxLen && maxLen > 3) s = s.Substring(0, maxLen - 3) + "...";
+            if (s.Length > maxLen && maxLen > 3)
+            {
+                int cut = maxLen - 3;
+                if (cut > 0 && char.IsHighSurrogate(s[cut - 1])) cut--;
+                s = s.Substring(0, cut) + "...";
+            }
             return s;
+        }
+
+        private static string FormatSub100NullRate(double rate)
+        {
+            double pct = rate * 100.0;
+            if (pct >= 99.999) return "99.999%";
+            string s = pct.ToString("0.0##", CultureInfo.InvariantCulture);
+            if (s == "100.0" || s == "100") return "99.999%";
+            return s + "%";
         }
 
         // Highest counts first, ties by ordinal key, without sorting the whole dictionary.
@@ -4717,6 +6114,7 @@ namespace AuroraAnalyzer
             bool capped = acc.DistinctCapped;
             ca.DistinctCount = distinct;
             ca.DistinctCapped = capped;
+            ca.SawDuplicateBeforeCap = acc.SawDuplicateBeforeCap;
             ca.FrequencyCapped = capped;
             ca.TopValuesApproximate = capped;
             ca.CardinalityRate = acc.NonNullCount > 0 ? ((double)distinct / acc.NonNullCount) : 0.0;
@@ -4743,12 +6141,12 @@ namespace AuroraAnalyzer
                 }
                 else
                 {
-                    // Display keys keep the hash identical to earlier versions for values up to 120 chars.
+                    // Hash full frequency key (identical to raw for values <= 120 chars; distinguishes long values > 120 chars).
                     ulong ds1 = 0UL, ds2 = 0UL;
                     foreach (string fk in acc.Freq.Keys)
                     {
                         ulong kh1, kh2;
-                        ContentHashHelper.HashString128(ColumnAccumulator.DisplayKey(fk), out kh1, out kh2);
+                        ContentHashHelper.HashString128(fk, out kh1, out kh2);
                         unchecked { ds1 += kh1; ds2 ^= kh2; }
                     }
                     ca.DistinctSetHash = ContentHashHelper.Format128(ds1, ds2);
@@ -5003,14 +6401,14 @@ namespace AuroraAnalyzer
                 if (acc.DecSumValid) ca.NumSumText = acc.DecSum.ToString(CultureInfo.InvariantCulture);
             }
             ca.NumericPrecisionLimited = acc.UnsafeInteger;
-            ca.NumStdDev = acc.NumCount > 1 ? Math.Sqrt(acc.NumM2 / (acc.NumCount - 1)) : 0.0;
+            ca.NumStdDev = (acc.NumCount > 1 && acc.NumM2 >= 0 && !double.IsNaN(acc.NumM2)) ? Math.Sqrt(acc.NumM2 / (acc.NumCount - 1)) : 0.0;
             ca.ZeroCount = acc.ZeroCount;
             ca.ZeroRate = (double)acc.ZeroCount / acc.NumCount;
             ca.NegativeCount = acc.NegativeCount;
             ca.NegativeRate = (double)acc.NegativeCount / acc.NumCount;
-            ca.NumericPercentilesSampled = acc.NumCount > acc.NumSample.Count;
+            ca.NumericPercentilesSampled = !ca.NumericPrecisionLimited && acc.NumCount > acc.NumSample.Count;
 
-            if (acc.NumSample.Count == 0) return;
+            if (ca.NumericPrecisionLimited || acc.NumSample.Count == 0) return;
             acc.NumSample.Sort();
             ca.NumP05 = Percentile(acc.NumSample, 0.05);
             ca.NumP10 = Percentile(acc.NumSample, 0.10);
@@ -5058,7 +6456,14 @@ namespace AuroraAnalyzer
             if (!ca.NumericPrecisionLimited && ca.NumMax > ca.NumMin && !ca.IsCandidatePk && distinct >= 3)
             {
                 const int bins = 10;
-                double step = (ca.NumMax - ca.NumMin) / bins;
+                double span = ca.NumMax - ca.NumMin;
+                double step = span / bins;
+                if (step <= 0.0 || double.IsInfinity(step) || double.IsNaN(step))
+                {
+                    step = (ca.NumMax / bins) - (ca.NumMin / bins);
+                }
+                if (step > 0.0 && !double.IsInfinity(step) && !double.IsNaN(step))
+                {
                 long[] counts = new long[bins];
                 for (int i = 0; i < acc.NumSample.Count; i++)
                 {
@@ -5107,6 +6512,7 @@ namespace AuroraAnalyzer
                     hb.Share = share;
                     hb.CumulativeShare = Math.Min(1.0, hCum);
                     ca.Histogram.Add(hb);
+                }
                 }
             }
         }
@@ -5173,7 +6579,10 @@ namespace AuroraAnalyzer
             List<string> alerts = new List<string>();
             if (ca.NullRate >= 0.50)
             {
-                alerts.Add(string.Format("高NULL率({0:P1})", ca.NullRate));
+                string nrTxt = ca.NullCount >= ca.TotalRows
+                    ? "100.0%"
+                    : (ca.NullRate >= 0.999 ? FormatSub100NullRate(ca.NullRate) : string.Format(CultureInfo.InvariantCulture, "{0:0.0%}", ca.NullRate));
+                alerts.Add("高NULL率(" + nrTxt + ")");
             }
             if (distinct == 1 && !capped && acc.NonNullCount >= 10)
             {
@@ -5181,11 +6590,11 @@ namespace AuroraAnalyzer
             }
             if (ca.MaxByteLen >= 4000)
             {
-                alerts.Add(string.Format("大容量ペイロード(最大{0:#,##0}B)", ca.MaxByteLen));
+                alerts.Add(string.Format(CultureInfo.InvariantCulture, "大容量ペイロード(最大{0:#,##0}B)", ca.MaxByteLen));
             }
 
             bool isBinaryFlag = (distinct <= 2 && (ca.InferredType.IndexOf("フラグ") >= 0 || nameLooksFlag));
-            double concentrationRatio = (distinct > 0) ? (ca.Top1Share * distinct) : 1.0;
+            double concentrationRatio = (!capped && distinct > 0) ? (ca.Top1Share * distinct) : 0.0;
             ca.ConcentrationRatio = concentrationRatio;
             bool isWhaleHotKey = (distinct >= 5 && ca.Top1Share >= 0.20 && concentrationRatio >= 10.0);
             // A two-valued column always has a top value of at least 50%; only 95% or more is skewed.
@@ -5237,10 +6646,15 @@ namespace AuroraAnalyzer
                     ca.MinValueText = acc.DecMin.ToString("#,##0", CultureInfo.InvariantCulture);
                     ca.MaxValueText = acc.DecMax.ToString("#,##0", CultureInfo.InvariantCulture);
                 }
+                else if (acc.DecExact && acc.HasDec)
+                {
+                    ca.MinValueText = acc.DecMin.ToString("#,##0.######", CultureInfo.InvariantCulture);
+                    ca.MaxValueText = acc.DecMax.ToString("#,##0.######", CultureInfo.InvariantCulture);
+                }
                 else
                 {
-                    ca.MinValueText = ca.NumMin.ToString("#,##0.##", CultureInfo.InvariantCulture);
-                    ca.MaxValueText = ca.NumMax.ToString("#,##0.##", CultureInfo.InvariantCulture);
+                    ca.MinValueText = ca.NumMin.ToString("#,##0.######", CultureInfo.InvariantCulture);
+                    ca.MaxValueText = ca.NumMax.ToString("#,##0.######", CultureInfo.InvariantCulture);
                 }
             }
             else if (ca.IsDateTime && ca.MinDate.HasValue && ca.MaxDate.HasValue)
@@ -5273,7 +6687,14 @@ namespace AuroraAnalyzer
                             SanitizeCompactLabel(tv.Value, 24), tv.Count, tv.Share));
                     }
                     ca.TopValuesSummary = string.Join(" / ", topParts.ToArray());
-                    if (ca.TopValuesApproximate) ca.TopValuesSummary = "近似(上位1,024件追跡) " + ca.TopValuesSummary;
+                    if (ca.TopValuesApproximate)
+                    {
+                        long top1Err = (acc.HeavyHitters != null && topParts.Count > 0 && ca.TopValues.Count > 0)
+                            ? acc.HeavyHitters.ErrorOf(acc.HeavyHitters.Top(1)[0].Key) : 0L;
+                        string errNote = top1Err > 0
+                            ? string.Format(CultureInfo.InvariantCulture, ", Top1誤差上限{0:#,##0}", top1Err) : "";
+                        ca.TopValuesSummary = "近似(上位1,024件追跡" + errNote + ") " + ca.TopValuesSummary;
+                    }
                 }
             }
 
@@ -5331,7 +6752,7 @@ namespace AuroraAnalyzer
                 ca.DetailStatsSummary += string.Format(CultureInfo.InvariantCulture,
                     " / パーセンタイル・外れ値率は{0:#,##0}件の無作為抽出による推定", acc.NumSample.Count);
             }
-            if (ca.OutlierExtremeOutsideFence)
+            if (ca.OutlierExtremeOutsideFence && !ca.NumericPrecisionLimited)
             {
                 ca.DetailStatsSummary += " / 全件の最小または最大がフェンス外（抽出に含まれない値。外れ値率は下限の推定）";
             }
@@ -5491,17 +6912,22 @@ namespace AuroraAnalyzer
                     foreach (ParentKeyCandidate p in parents)
                     {
                         if (cancelState != null) cancelState.ThrowIfCancelled();
-                        if (ReferenceEquals(p.Table, child) || string.Equals(p.Table.TableName, child.TableName, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (ReferenceEquals(p.Table, child) || string.Equals(p.Table.TableName, child.TableName, StringComparison.Ordinal)) continue;
 
                         string pTableLower = p.Table.TableName.ToLowerInvariant();
                         string pSing = Singularize(p.Table.TableName);
                         string pColLower = p.Column.ColumnName.ToLowerInvariant();
 
-                        bool strongName = cColLower == pSing + "_id" || cColLower == pTableLower + "_id";
+                        bool pColMatchesId = pColLower == "id" || pColLower == cColLower ||
+                                             pColLower == pSing + "_id" || pColLower == pTableLower + "_id";
+                        bool strongName = pColMatchesId && (cColLower == pSing + "_id" || cColLower == pTableLower + "_id");
+                        bool pColMatchesCd = pColLower == "cd" || pColLower == cColLower || pColLower == pSing + "_cd" || pColLower == pTableLower + "_cd";
+                        bool pColMatchesCode = pColLower == "code" || pColLower == cColLower || pColLower == pSing + "_code" || pColLower == pTableLower + "_code";
+                        bool pColMatchesNo = pColLower == "no" || pColLower == cColLower || pColLower == pSing + "_no" || pColLower == pTableLower + "_no";
                         bool nameMatch = strongName ||
-                            cColLower == pSing + "_cd" ||
-                            cColLower == pSing + "_code" ||
-                            cColLower == pSing + "_no" ||
+                            (pColMatchesCd && cColLower == pSing + "_cd") ||
+                            (pColMatchesCode && cColLower == pSing + "_code") ||
+                            (pColMatchesNo && cColLower == pSing + "_no") ||
                             (pColLower != "id" && cColLower == pColLower);
                         if (!nameMatch) continue;
 
@@ -5545,14 +6971,17 @@ namespace AuroraAnalyzer
             result.Relationships = result.Relationships
                 .OrderByDescending(r => r.FanOutMax)
                 .ThenByDescending(r => r.OrphanRows)
+                .ThenBy(r => r.ParentTable, StringComparer.Ordinal)
+                .ThenBy(r => r.ChildTable, StringComparer.Ordinal)
+                .ThenBy(r => r.ChildColumn, StringComparer.Ordinal)
                 .ToList();
 
-            // Attach concise relation summaries to tables and columns
-            Dictionary<string, TableAnalysis> tblMap = new Dictionary<string, TableAnalysis>(StringComparer.OrdinalIgnoreCase);
+            // Attach concise relation summaries to tables and columns (Ordinal preserves case-distinct Linux tables)
+            Dictionary<string, TableAnalysis> tblMap = new Dictionary<string, TableAnalysis>(StringComparer.Ordinal);
             foreach (TableAnalysis ta in result.Tables) tblMap[ta.TableName] = ta;
 
-            Dictionary<string, List<string>> tblRelNotes = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            Dictionary<string, List<string>> parentColRefs = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, List<string>> tblRelNotes = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            Dictionary<string, List<string>> parentColRefs = new Dictionary<string, List<string>>(StringComparer.Ordinal);
 
             foreach (RelationshipAnalysis rel in result.Relationships)
             {
@@ -5578,11 +7007,16 @@ namespace AuroraAnalyzer
                     {
                         if (!cCol.IsCandidatePk) cCol.KeyRole = rel.Basis == "宣言" ? "FK (宣言)" : "FK候補";
                         string head = rel.Basis == "宣言" ? "参照先(宣言FK)" : "参照先";
-                        cCol.RelationSummary = rel.StatsAvailable
+                        string relTxt = rel.StatsAvailable
                             ? string.Format(CultureInfo.InvariantCulture,
                                 "{6}: {0}.{1} (一致{2:0.0%}, 平均{3:0.0}/最大{4:#,##0}件/親{5})",
                                 rel.ParentTable, rel.ParentColumn, rel.MatchRate, rel.FanOutAvg, rel.FanOutMax, orphanTxt, head)
-                            : string.Format(CultureInfo.InvariantCulture, "{2}: {0}.{1} (一致率・孤立行は件数未算出)", rel.ParentTable, rel.ParentColumn, head);
+                            : (rel.FanOutAvailable
+                                ? string.Format(CultureInfo.InvariantCulture, "{2}: {0}.{1} (一致率・孤立行は件数未算出, 子全体平均{3:0.0}/最大{4:#,##0})", rel.ParentTable, rel.ParentColumn, head, rel.FanOutAvg, rel.FanOutMax)
+                                : string.Format(CultureInfo.InvariantCulture, "{2}: {0}.{1} (一致率・孤立行は件数未算出)", rel.ParentTable, rel.ParentColumn, head));
+                        cCol.RelationSummary = (string.IsNullOrEmpty(cCol.RelationSummary) || cCol.RelationSummary == "-")
+                            ? relTxt
+                            : (cCol.RelationSummary + " / " + relTxt);
                     }
                 }
 
@@ -5787,29 +7221,24 @@ namespace AuroraAnalyzer
         {
             foreach (TableAnalysis ta in result.Tables)
             {
-                List<string> tWarns = new List<string>();
-
                 if (ta.RowCount == 0)
                 {
                     AddWarning(result, "高", "データ不足", ta.TableName, "-", "0件",
                         "空テーブルでは性能試験で実運用相当のINDEX探索・JOIN負荷が再現不可",
                         "性能試験前に本番想定件数相当のダミーデータを投入してください");
-                    tWarns.Add("空テーブル");
                 }
                 else if (ta.RowCount < 10 && ta.InferredRole != "マスタ系")
                 {
-                    AddWarning(result, "中", "データ規模過小", ta.TableName, "-", ta.RowCount + "件",
+                    AddWarning(result, "中", "データ規模過小", ta.TableName, "-", ta.RowCount.ToString(CultureInfo.InvariantCulture) + "件",
                         "極小データではInnoDB Buffer Pool全キャッシュヒットとなり実I/O負荷が計測不可",
                         "本番同等スケールまでデータ拡充を検討してください");
-                    tWarns.Add("件数過小");
                 }
 
                 if (ta.RaggedRowCount > 0)
                 {
-                    AddWarning(result, "中", "CSV書式異常", ta.TableName, "-", ta.RaggedRowCount + "行",
+                    AddWarning(result, "中", "CSV書式異常", ta.TableName, "-", ta.RaggedRowCount.ToString(CultureInfo.InvariantCulture) + "行",
                         "ヘッダーと列数が一致しない行が存在（改行・区切り文字のエスケープ崩れ可能性）",
                         "エクスポート設定のクォート・改行コード設定を確認してください");
-                    tWarns.Add("列数不一致行あり");
                 }
 
                 if (ta.EncodingReplaced)
@@ -5817,7 +7246,6 @@ namespace AuroraAnalyzer
                     AddWarning(result, "高", "文字コード", ta.TableName, "-", ta.EncodingName,
                         "UTF-8とCP932のどちらでも解釈できないバイトを置換文字で読み込んだため、値・バイト長・ハッシュが実データと一致しない",
                         "CSVの文字コードを確認し、UTF-8またはCP932で出力し直してください");
-                    tWarns.Add("文字コード要確認");
                 }
 
                 foreach (ColumnAnalysis ca in ta.Columns)
@@ -5826,20 +7254,19 @@ namespace AuroraAnalyzer
 
                     if (ca.NullRate >= 0.999)
                     {
-                        // 100% only when every row is NULL; 99.9% or more is written with its actual counts.
+                        // 100% only when every row is NULL; 99.9%..99.999%+ stays distinct with actual counts.
                         bool allNull = ca.NullCount >= ca.TotalRows;
                         string nullMetric = allNull
                             ? "NULL率 100.0%"
-                            : string.Format(CultureInfo.InvariantCulture, "NULL率 {0:0.0##%} ({1:#,##0}/{2:#,##0}件)", ca.NullRate, ca.NullCount, ca.TotalRows);
-                        AddWarning(result, "中", "全NULLカラム", ta.TableName, ca.ColumnName, nullMetric,
+                            : string.Format(CultureInfo.InvariantCulture, "NULL率 {0} ({1:#,##0}/{2:#,##0}件)", FormatSub100NullRate(ca.NullRate), ca.NullCount, ca.TotalRows);
+                        AddWarning(result, "中", allNull ? "全NULLカラム" : "ほぼ全NULLカラム", ta.TableName, ca.ColumnName, nullMetric,
                             allNull ? "全行NULLのため該当カラム条件のWHERE検索・結合テストが機能しない可能性"
                                     : "ほぼ全行NULLのため該当カラム条件のWHERE検索・結合テストが機能しない可能性",
                             "テストデータ生成時に本番相当の非NULL率を設定してください");
-                        tWarns.Add(ca.ColumnName + (allNull ? ":全NULL" : ":ほぼ全NULL"));
                     }
                     else if (ca.NullRate >= 0.50)
                     {
-                        AddWarning(result, "低", "高NULL率", ta.TableName, ca.ColumnName, string.Format("NULL率 {0:P1}", ca.NullRate),
+                        AddWarning(result, "低", "高NULL率", ta.TableName, ca.ColumnName, string.Format(CultureInfo.InvariantCulture, "NULL率 {0:0.0%}", ca.NullRate),
                             "高NULL率カラムに対するIS NOT NULL検索やINDEX選択性の偏りに注意",
                             "本番データ分布と乖離がないか確認してください");
                     }
@@ -5847,25 +7274,24 @@ namespace AuroraAnalyzer
                     if (ca.SkewRisk.StartsWith("高リスク"))
                     {
                         AddWarning(result, "高", "ホットキー・偏り", ta.TableName, ca.ColumnName,
-                            string.Format("Top1={0:P1} / Gini={1:0.00} (値:{2})", ca.Top1Share, ca.GiniCoefficient, ca.Top1Value),
+                            string.Format(CultureInfo.InvariantCulture, "Top1={0:0.0%} / Gini={1:0.00} (値:{2})", ca.Top1Share, ca.GiniCoefficient, ca.Top1Value),
                             "Aurora InnoDBの特定行・ページへのロック競合(Lock Wait)やホットスポット起因のレイテンシ悪化リスク",
                             "JMeterパラメータ分布に実データの重み付けを反映し、同時更新競合を必ず検証してください");
-                        tWarns.Add(ca.ColumnName + ":偏り大");
                     }
 
                     if (ca.MaxByteLen >= 4000)
                     {
+                        string p95Note = ca.P95ByteLenSampled ? " 抽出推定" : "";
                         AddWarning(result, "中", "大容量ペイロード", ta.TableName, ca.ColumnName,
-                            string.Format("最大 {0:#,##0} Bytes (P95: {1:#,##0} B)", ca.MaxByteLen, ca.P95ByteLen),
+                            string.Format(CultureInfo.InvariantCulture, "最大 {0:#,##0} Bytes (P95: {1:#,##0} B{2})", ca.MaxByteLen, ca.P95ByteLen, p95Note),
                             "InnoDB Off-Page格納による追加I/O、Auroraネットワーク帯域圧迫、ACUスケール要因",
                             "SELECT * を避け必要列のみ取得するクエリ設計・ペイロード上限を確認してください");
-                        tWarns.Add(ca.ColumnName + ":大容量");
                     }
 
                     if (ca.IsDateTime && ca.PeakBurstRatio >= 3.0 && ca.PeakDayCount >= 20)
                     {
                         AddWarning(result, "中", "時系列バースト", ta.TableName, ca.ColumnName,
-                            string.Format("ピーク倍率 {0:0.0}倍 ({1}: {2:#,##0}件)", ca.PeakBurstRatio, ca.PeakDay, ca.PeakDayCount),
+                            string.Format(CultureInfo.InvariantCulture, "ピーク倍率 {0:0.0}倍 ({1}: {2:#,##0}件)", ca.PeakBurstRatio, ca.PeakDay, ca.PeakDayCount),
                             "通常日の数倍以上の突発トラフィック発生履歴あり。Aurora Serverless v2のACUスケール追従遅延リスク",
                             "バースト負荷シナリオを追加し、Min ACU・ウォームアップ時間を検証してください");
                     }
@@ -5897,9 +7323,6 @@ namespace AuroraAnalyzer
                         result.JMeterCandidates.Add(jc);
                     }
                 }
-
-                ta.WarningCount = tWarns.Count;
-                ta.WarningSummary = string.Join(", ", tWarns.Take(4).ToArray());
             }
 
             // Relationship warnings (unknown counts never produce an orphan or fan-out warning)
@@ -5923,7 +7346,9 @@ namespace AuroraAnalyzer
 
             result.Warnings = result.Warnings
                 .OrderBy(w => w.Severity == "高" ? 0 : (w.Severity == "中" ? 1 : 2))
-                .ThenBy(w => w.TableName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(w => w.TableName, StringComparer.Ordinal)
+                .ThenBy(w => w.ColumnName, StringComparer.Ordinal)
+                .ThenBy(w => w.Category, StringComparer.Ordinal)
                 .ToList();
 
             result.TotalWarningCount = result.Warnings.Count;
@@ -5933,14 +7358,14 @@ namespace AuroraAnalyzer
             result.JMeterCandidates = result.JMeterCandidates.OrderByDescending(j => j.UniqueCount).ToList();
 
             // Reconcile per-table warning counts (including relationship warnings) and JMeter readiness
-            Dictionary<string, List<WarningItem>> warnByTable = new Dictionary<string, List<WarningItem>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, List<WarningItem>> warnByTable = new Dictionary<string, List<WarningItem>>(StringComparer.Ordinal);
             foreach (WarningItem w in result.Warnings)
             {
                 List<WarningItem> wl;
                 if (!warnByTable.TryGetValue(w.TableName, out wl)) { wl = new List<WarningItem>(); warnByTable[w.TableName] = wl; }
                 wl.Add(w);
             }
-            Dictionary<string, JMeterCandidateItem> bestJmByTable = new Dictionary<string, JMeterCandidateItem>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, JMeterCandidateItem> bestJmByTable = new Dictionary<string, JMeterCandidateItem>(StringComparer.Ordinal);
             foreach (JMeterCandidateItem jc in result.JMeterCandidates)
             {
                 if (!bestJmByTable.ContainsKey(jc.TableName)) bestJmByTable[jc.TableName] = jc;
@@ -6014,7 +7439,22 @@ namespace AuroraAnalyzer
                 }
                 else
                 {
-                    ta.JMeterReadiness = "PK候補なし";
+                    ColumnAnalysis cappedDbPk = ta.Columns.FirstOrDefault(x =>
+                        x.LikelyUniqueBeyondCap && x.DbMeta != null &&
+                        string.Equals(x.DbMeta.ColumnKey, "PRI", StringComparison.OrdinalIgnoreCase));
+                    ColumnAnalysis cappedLikely = cappedDbPk ?? ta.Columns.FirstOrDefault(x => x.LikelyUniqueBeyondCap);
+                    if (cappedDbPk != null)
+                    {
+                        ta.JMeterReadiness = string.Format(CultureInfo.InvariantCulture, "最適 (DB主キー・{0}: 20万件超)", cappedDbPk.ColumnName);
+                    }
+                    else if (cappedLikely != null)
+                    {
+                        ta.JMeterReadiness = string.Format(CultureInfo.InvariantCulture, "要確認 ({0}: 20万種類超・重複未検出)", cappedLikely.ColumnName);
+                    }
+                    else
+                    {
+                        ta.JMeterReadiness = "PK候補なし";
+                    }
                 }
             }
 
@@ -6246,6 +7686,7 @@ namespace AuroraAnalyzer
                 case "データ規模過小": return "件数過小";
                 case "CSV書式異常": return "列数不一致行あり";
                 case "全NULLカラム": return col + (w.MetricValue == "NULL率 100.0%" ? "全NULL" : "ほぼ全NULL");
+                case "ほぼ全NULLカラム": return col + "ほぼ全NULL";
                 case "高NULL率": return col + "高NULL率";
                 case "ホットキー・偏り": return col + "偏り大";
                 case "大容量ペイロード": return col + "大容量";
@@ -6396,8 +7837,9 @@ namespace AuroraAnalyzer
                         ? explicitPkCols
                         : (wirePriCols.Count > 0 ? wirePriCols : null);
                     string keyLabel;
-                    int[] keyCols = ContentHashHelper.SelectSketchKeyColumns(normHeaders, pkSrc, out keyLabel);
-                    sketchBuilder = new RowChurnSketchBuilder(keyCols, keyLabel, pkSrc != null && pkSrc.Count > 0, RowChurnSketchBuilder.DefaultCap);
+                    bool usedExplicitPk;
+                    int[] keyCols = ContentHashHelper.SelectSketchKeyColumns(normHeaders, pkSrc, out keyLabel, out usedExplicitPk);
+                    sketchBuilder = new RowChurnSketchBuilder(keyCols, keyLabel, usedExplicitPk, RowChurnSketchBuilder.DefaultCap);
                     hash1 = new ulong[colCount];
                     hash2 = new ulong[colCount];
                     hashed = new bool[colCount];
@@ -6426,8 +7868,7 @@ namespace AuroraAnalyzer
             long effectiveMinRowBytes = rowCount > 0 && minRowBytes != long.MaxValue ? minRowBytes : 0L;
             DbTableMetadata hintMeta;
             _tableMetaMap.TryGetValue(tableName, out hintMeta);
-            HashSet<string> referenced;
-            _referencedKeys.TryGetValue(tableName, out referenced);
+            HashSet<string> referenced = TableKeyHints.FindReferencedColumns(_referencedKeys, tableName);
             TableKeyHints hints = TableKeyHints.Create(hintMeta, tblColMeta, referenced);
             CsvAnalysisEngine.FinalizeTableAnalysis(ta, accs, rowCount, 0L, sumRowBytes, effectiveMinRowBytes, maxRowBytes, tableKeyMaps, hints);
 
@@ -6805,6 +8246,8 @@ namespace AuroraAnalyzer
         public bool IsDirectDb;
         public string DbLabel;
         public bool HasEmbeddedSnapshot;
+        public bool HasRelationshipsSheet;
+        public bool HasWarningsSheet;
         public int SnapshotVersion;
         // Analysis rule revision (0 for older snapshots and sheet-parsed workbooks).
         public int EngineRevision;
@@ -6883,7 +8326,7 @@ namespace AuroraAnalyzer
         private static string FmtD(double v)
         {
             if (double.IsNaN(v) || double.IsInfinity(v)) return "0";
-            return v.ToString("R", CultureInfo.InvariantCulture);
+            return v.ToString("G17", CultureInfo.InvariantCulture);
         }
 
         private static string FmtL(long v)
@@ -7381,9 +8824,83 @@ namespace AuroraAnalyzer
             return arr;
         }
 
+        private static string XrAttr(XmlReader xr, string name)
+        {
+            string v = xr.GetAttribute(name);
+            return v ?? "";
+        }
+
+        private static long XrAttrL(XmlReader xr, string name)
+        {
+            string s = xr.GetAttribute(name);
+            long v;
+            return !string.IsNullOrEmpty(s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : 0L;
+        }
+
+        private static ulong XrAttrUL(XmlReader xr, string name)
+        {
+            string s = xr.GetAttribute(name);
+            ulong v;
+            return !string.IsNullOrEmpty(s) && ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : 0UL;
+        }
+
+        private static double XrAttrD(XmlReader xr, string name)
+        {
+            string s = xr.GetAttribute(name);
+            double v;
+            return !string.IsNullOrEmpty(s) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : 0.0;
+        }
+
+        private static HashSet<string> FindSnapshotItemsByProps(ZipArchive zip)
+        {
+            HashSet<string> matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ZipArchiveEntry e in zip.Entries)
+            {
+                string norm = e.FullName.Replace('\\', '/').TrimStart('/');
+                if (!norm.StartsWith("customXml/itemProps", StringComparison.OrdinalIgnoreCase) ||
+                    !norm.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    if (EntryMentionsText(e, SnapshotNamespace))
+                    {
+                        string suffix = norm.Substring("customXml/itemProps".Length);
+                        matched.Add("customXml/item" + suffix);
+                    }
+                }
+                catch { }
+            }
+            return matched;
+        }
+
+        private static bool EntryMentionsText(ZipArchiveEntry entry, string needle)
+        {
+            byte[] head = new byte[8192];
+            int read = 0;
+            using (Stream s = entry.Open())
+            {
+                int r;
+                while (read < head.Length && (r = s.Read(head, read, head.Length - read)) > 0) read += r;
+            }
+            if (read == 0) return false;
+            Encoding enc = Encoding.UTF8;
+            bool detectBom = true;
+            if (read >= 4 && !(head[0] == 0xFF && head[1] == 0xFE) && !(head[0] == 0xFE && head[1] == 0xFF))
+            {
+                // Detect BOM-less UTF-16 LE/BE XML headers such as "<\0?\0" or "\0<\0?"
+                if (head[0] == '<' && head[1] == 0) { enc = Encoding.Unicode; detectBom = false; }
+                else if (head[0] == 0 && head[1] == '<') { enc = Encoding.BigEndianUnicode; detectBom = false; }
+            }
+            using (StreamReader sr = new StreamReader(new MemoryStream(head, 0, read), enc, detectBom))
+            {
+                string text = sr.ReadToEnd();
+                return text.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+        }
+
         public static bool TryLoadFromZip(ZipArchive zip, AnalysisWorkbookSnapshot snap)
         {
             if (zip == null || snap == null) return false;
+            HashSet<string> propsMatched = FindSnapshotItemsByProps(zip);
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
                 string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
@@ -7393,27 +8910,35 @@ namespace AuroraAnalyzer
                 {
                     continue;
                 }
-                // Unrelated customXml parts are skipped. A part that is this tool's snapshot must load
-                // completely; a damaged snapshot is an error, not a silent fallback to the visible sheets.
-                if (!LooksLikeSnapshotPart(entry)) continue;
+                // Unrelated customXml parts are skipped. A part that is this tool's snapshot (identified either
+                // by itemProps schemaRef or by header inspection) must load completely; a damaged/empty snapshot
+                // is an error, not a silent fallback to visible sheets.
+                bool isOurs = propsMatched.Contains(norm);
+                if (!isOurs)
+                {
+                    try { isOurs = LooksLikeSnapshotPart(entry); }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidDataException(string.Format(CultureInfo.InvariantCulture,
+                            "分析ファイル内のCustomXMLスナップショット ({0}) を読み込めません: {1}",
+                            entry.FullName, ex.Message), ex);
+                    }
+                }
+                if (!isOurs) continue;
                 try
                 {
-                    XmlDocument doc = new XmlDocument();
-                    doc.XmlResolver = null;
                     XmlReaderSettings rs = new XmlReaderSettings();
                     rs.DtdProcessing = DtdProcessing.Prohibit;
+                    rs.XmlResolver = null;
                     rs.CheckCharacters = false;
+                    rs.IgnoreComments = true;
+                    rs.IgnoreProcessingInstructions = true;
+                    rs.MaxCharactersInDocument = 512L * 1024L * 1024L;
                     using (Stream s = entry.Open())
                     using (XmlReader xr = XmlReader.Create(s, rs))
                     {
-                        doc.Load(xr);
+                        ReadSnapshotStreaming(xr, snap);
                     }
-                    XmlElement root = doc.DocumentElement;
-                    if (root == null || root.LocalName != "AuroraAnalysisSnapshot")
-                    {
-                        throw new InvalidDataException("root element is not AuroraAnalysisSnapshot");
-                    }
-                    PopulateSnapshotFromXml(root, snap);
                     return true;
                 }
                 catch (Exception ex)
@@ -7428,452 +8953,464 @@ namespace AuroraAnalyzer
 
         private static bool LooksLikeSnapshotPart(ZipArchiveEntry entry)
         {
-            byte[] head = new byte[8192];
-            int read = 0;
-            using (Stream s = entry.Open())
-            {
-                int r;
-                while (read < head.Length && (r = s.Read(head, read, head.Length - read)) > 0) read += r;
-            }
-            // Excel may store the part as UTF-16; the byte-order mark decides the decoding.
-            string text;
-            using (StreamReader sr = new StreamReader(new MemoryStream(head, 0, read), Encoding.UTF8, true))
-            {
-                text = sr.ReadToEnd();
-            }
-            // The element name is matched without case so a truncated part is still recognized as ours.
-            return text.IndexOf("AuroraAnalysisSnapshot", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   text.IndexOf(SnapshotNamespace, StringComparison.OrdinalIgnoreCase) >= 0;
+            return EntryMentionsText(entry, "AuroraAnalysisSnapshot") || EntryMentionsText(entry, SnapshotNamespace);
         }
 
-        private static void PopulateSnapshotFromXml(XmlElement root, AnalysisWorkbookSnapshot snap)
+        private static void ReadSnapshotStreaming(XmlReader xr, AnalysisWorkbookSnapshot snap)
         {
+            while (xr.Read() && xr.NodeType != XmlNodeType.Element) { }
+            if (xr.NodeType != XmlNodeType.Element || xr.LocalName != "AuroraAnalysisSnapshot")
+            {
+                throw new InvalidDataException("root element is not AuroraAnalysisSnapshot");
+            }
+
             snap.HasEmbeddedSnapshot = true;
-            snap.SnapshotVersion = (int)AttrL(root, "version");
-            snap.EngineRevision = (int)AttrL(root, "engine");
-            snap.SourceMode = Attr(root, "sourceMode");
-            snap.IsDirectDb = Attr(root, "isDirectDb") == "1";
-            snap.DbLabel = Attr(root, "dbLabel");
-            string inp = Attr(root, "inputFolder");
+            snap.HasRelationshipsSheet = true;
+            snap.HasWarningsSheet = true;
+            snap.SnapshotVersion = (int)XrAttrL(xr, "version");
+            snap.EngineRevision = (int)XrAttrL(xr, "engine");
+            snap.SourceMode = XrAttr(xr, "sourceMode");
+            snap.IsDirectDb = XrAttr(xr, "isDirectDb") == "1";
+            snap.DbLabel = XrAttr(xr, "dbLabel");
+            string inp = XrAttr(xr, "inputFolder");
             if (!string.IsNullOrEmpty(inp)) snap.InputFolder = inp;
-            string dispAt = Attr(root, "analyzedAtDisplay");
+            string dispAt = XrAttr(xr, "analyzedAtDisplay");
             if (!string.IsNullOrEmpty(dispAt)) snap.AnalyzedAtText = dispAt;
-            string isoAt = Attr(root, "analyzedAt");
+            string isoAt = XrAttr(xr, "analyzedAt");
             DateTime parsedDt;
             if (!string.IsNullOrEmpty(isoAt) && DateTime.TryParseExact(isoAt, new string[] { "yyyy-MM-ddTHH:mm:ss.fff", "yyyy-MM-ddTHH:mm:ss" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedDt))
             {
                 snap.AnalyzedAt = parsedDt;
             }
-            snap.TotalEstInnoDbPages = AttrL(root, "totalEstInnoDbPages");
-            snap.TotalOrphanRows = AttrL(root, "totalOrphanRows");
-            snap.EstMinAcuCurrent = AttrD(root, "estMinAcuCurrent");
-            snap.EstMinAcu10x = AttrD(root, "estMinAcu10x");
+            snap.TotalEstInnoDbPages = XrAttrL(xr, "totalEstInnoDbPages");
+            snap.TotalOrphanRows = XrAttrL(xr, "totalOrphanRows");
+            snap.EstMinAcuCurrent = XrAttrD(xr, "estMinAcuCurrent");
+            snap.EstMinAcu10x = XrAttrD(xr, "estMinAcu10x");
             snap.HasAcuEstimate = snap.EstMinAcuCurrent > 0.0;
-            snap.PrimaryTimeSeriesSource = Attr(root, "primaryTsSource");
+            snap.PrimaryTimeSeriesSource = XrAttr(xr, "primaryTsSource");
 
-            foreach (XmlNode child in root.ChildNodes)
+            if (xr.IsEmptyElement) return;
+
+            string topSection = "";
+            string srvSection = "";
+            DbServerMetadata curSrv = null;
+            SnapshotTable curTbl = null;
+            DbTableMetadata curDbMeta = null;
+            string dbMetaSection = "";
+            SnapshotColumn curCol = null;
+            Dictionary<string, SnapshotCategoryItem> curDist = null;
+            int curTopIdx = 0;
+            SnapshotDateTimeStats curDt = null;
+            string dtMapSection = "";
+
+            bool advance = true;
+            while (true)
             {
-                if (child.NodeType != XmlNodeType.Element) continue;
-                if (child.LocalName == "DbServer")
+                if (advance && !xr.Read()) break;
+                advance = true;
+
+                if (xr.NodeType == XmlNodeType.Element)
                 {
-                    DbServerMetadata srv = new DbServerMetadata();
-                    foreach (XmlNode sub in child.ChildNodes)
+                    string name = xr.LocalName;
+                    bool empty = xr.IsEmptyElement;
+                    int depth = xr.Depth;
+
+                    if (depth == 1)
                     {
-                        if (sub.NodeType != XmlNodeType.Element) continue;
-                        if (sub.LocalName == "Variables")
+                        topSection = empty ? "" : name;
+                        if (name == "DbServer")
                         {
-                            foreach (XmlNode vn in sub.ChildNodes)
-                            {
-                                if (vn.NodeType != XmlNodeType.Element) continue;
-                                string k = Attr(vn, "k");
-                                if (!string.IsNullOrEmpty(k)) srv.Variables[k] = Attr(vn, "v");
-                            }
-                            if (srv.Variables.Count > 0) srv.HasVariables = true;
+                            curSrv = new DbServerMetadata();
+                            snap.DbServer = curSrv;
+                            if (empty) curSrv = null;
                         }
-                        else if (sub.LocalName == "Status")
+                        continue;
+                    }
+
+                    if (topSection == "DbServer" && curSrv != null)
+                    {
+                        if (depth == 2 && (name == "Variables" || name == "Status"))
                         {
-                            foreach (XmlNode sn in sub.ChildNodes)
+                            srvSection = empty ? "" : name;
+                        }
+                        else if (depth == 3)
+                        {
+                            string k = XrAttr(xr, "k");
+                            if (!string.IsNullOrEmpty(k))
                             {
-                                if (sn.NodeType != XmlNodeType.Element) continue;
-                                string k = Attr(sn, "k");
-                                if (!string.IsNullOrEmpty(k)) srv.StatusCounters[k] = AttrL(sn, "v");
+                                if (srvSection == "Variables") { curSrv.Variables[k] = XrAttr(xr, "v"); curSrv.HasVariables = true; }
+                                else if (srvSection == "Status") { curSrv.StatusCounters[k] = XrAttrL(xr, "v"); curSrv.HasStatus = true; }
                             }
-                            if (srv.StatusCounters.Count > 0) srv.HasStatus = true;
                         }
                     }
-                    snap.DbServer = srv;
-                }
-                else if (child.LocalName == "Tables")
-                {
-                    foreach (XmlNode tn in child.ChildNodes)
+                    else if (topSection == "Tables")
                     {
-                        if (tn.NodeType != XmlNodeType.Element || tn.LocalName != "Table") continue;
-                        SnapshotTable st = new SnapshotTable();
-                        st.TableName = Attr(tn, "name");
-                        st.FileName = Attr(tn, "file");
-                        st.EncodingName = Attr(tn, "enc");
-                        st.InferredRole = Attr(tn, "role");
-                        st.RowCount = AttrL(tn, "rows");
-                        st.RowShare = AttrD(tn, "rowShare");
-                        st.ColumnCount = (int)AttrL(tn, "cols");
-                        st.FileSizeKB = AttrD(tn, "sizeKB");
-                        st.SizeShare = AttrD(tn, "sizeShare");
-                        st.MinRowBytes = AttrL(tn, "minRowB");
-                        st.AvgRowBytes = AttrD(tn, "avgRowB");
-                        st.MaxRowBytes = AttrL(tn, "maxRowB");
-                        st.EstInnoDbKB = AttrD(tn, "innoKB");
-                        st.EstInnoDbPages = AttrL(tn, "innoPages");
-                        st.RowsPerInnoDbPage = AttrD(tn, "rowsPerPg");
-                        st.AvgNullRate = AttrD(tn, "avgNull");
-                        st.AvgCardinalityRate = AttrD(tn, "avgCard");
-                        st.ColumnTypeBreakdown = Attr(tn, "typeBrk");
-                        st.QualityRiskBreakdown = Attr(tn, "qRisk");
-                        st.RaggedRowCount = AttrL(tn, "ragged");
-                        st.CandidatePks = Attr(tn, "pks");
-                        st.CategoricalColumns = Attr(tn, "catCols");
-                        st.DateColumns = Attr(tn, "dtCols");
-                        st.PrimaryDateRange = Attr(tn, "dtRange");
-                        st.RelationSummary = Attr(tn, "relSum");
-                        st.JMeterReadiness = Attr(tn, "jmReady");
-                        st.WarningCount = (int)AttrL(tn, "warnCnt");
-                        st.HighWarningCount = (int)AttrL(tn, "hiWarnCnt");
-                        st.WarningSummary = Attr(tn, "warnSum");
-                        st.RowMultisetHash = Attr(tn, "rowHash");
-                        st.SourceNote = Attr(tn, "srcNote");
-                        st.EncodingReplaced = Attr(tn, "encRepl") == "1";
-                        st.SketchInvalidReason = Attr(tn, "sketchInvalid");
-
-                        foreach (XmlNode tSub in tn.ChildNodes)
+                        if (depth == 2 && name == "Table")
                         {
-                            if (tSub.NodeType != XmlNodeType.Element) continue;
-                            if (tSub.LocalName == "DbMeta")
+                            SnapshotTable st = new SnapshotTable();
+                            st.TableName = XrAttr(xr, "name");
+                            st.FileName = XrAttr(xr, "file");
+                            st.EncodingName = XrAttr(xr, "enc");
+                            st.InferredRole = XrAttr(xr, "role");
+                            st.RowCount = XrAttrL(xr, "rows");
+                            st.RowShare = XrAttrD(xr, "rowShare");
+                            st.ColumnCount = (int)XrAttrL(xr, "cols");
+                            st.FileSizeKB = XrAttrD(xr, "sizeKB");
+                            st.SizeShare = XrAttrD(xr, "sizeShare");
+                            st.MinRowBytes = XrAttrL(xr, "minRowB");
+                            st.AvgRowBytes = XrAttrD(xr, "avgRowB");
+                            st.MaxRowBytes = XrAttrL(xr, "maxRowB");
+                            st.EstInnoDbKB = XrAttrD(xr, "innoKB");
+                            st.EstInnoDbPages = XrAttrL(xr, "innoPages");
+                            st.RowsPerInnoDbPage = XrAttrD(xr, "rowsPerPg");
+                            st.AvgNullRate = XrAttrD(xr, "avgNull");
+                            st.AvgCardinalityRate = XrAttrD(xr, "avgCard");
+                            st.ColumnTypeBreakdown = XrAttr(xr, "typeBrk");
+                            st.QualityRiskBreakdown = XrAttr(xr, "qRisk");
+                            st.RaggedRowCount = XrAttrL(xr, "ragged");
+                            st.CandidatePks = XrAttr(xr, "pks");
+                            st.CategoricalColumns = XrAttr(xr, "catCols");
+                            st.DateColumns = XrAttr(xr, "dtCols");
+                            st.PrimaryDateRange = XrAttr(xr, "dtRange");
+                            st.RelationSummary = XrAttr(xr, "relSum");
+                            st.JMeterReadiness = XrAttr(xr, "jmReady");
+                            st.WarningCount = (int)XrAttrL(xr, "warnCnt");
+                            st.HighWarningCount = (int)XrAttrL(xr, "hiWarnCnt");
+                            st.WarningSummary = XrAttr(xr, "warnSum");
+                            st.RowMultisetHash = XrAttr(xr, "rowHash");
+                            st.SourceNote = XrAttr(xr, "srcNote");
+                            st.EncodingReplaced = XrAttr(xr, "encRepl") == "1";
+                            st.SketchInvalidReason = XrAttr(xr, "sketchInvalid");
+                            if (!string.IsNullOrEmpty(st.TableName) && !snap.Tables.ContainsKey(st.TableName))
+                            {
+                                snap.Tables[st.TableName] = st;
+                                snap.TableList.Add(st);
+                            }
+                            curTbl = empty ? null : st;
+                        }
+                        else if (curTbl != null)
+                        {
+                            if (depth == 3 && name == "DbMeta")
                             {
                                 DbTableMetadata dm = new DbTableMetadata();
-                                dm.HasMetadata = Attr(tSub, "hasMeta") == "1";
+                                dm.HasMetadata = XrAttr(xr, "hasMeta") == "1";
                                 // Older snapshots did not record whether the index query succeeded.
-                                dm.HasIndexMetadata = Attr(tSub, "indexesRead") != "0";
-                                dm.TableName = Attr(tSub, "tableName");
-                                dm.StatsPersistent = Attr(tSub, "statsPersistent");
-                                dm.StatsAutoRecalc = Attr(tSub, "statsAutoRecalc");
-                                dm.StatsSamplePages = Attr(tSub, "statsSamplePages");
-                                dm.Engine = Attr(tSub, "engine");
-                                dm.RowFormat = Attr(tSub, "rowFmt");
-                                dm.EstTableRows = AttrL(tSub, "estRows");
-                                dm.AvgRowLength = AttrL(tSub, "avgLen");
-                                dm.DataLength = AttrL(tSub, "dataLen");
-                                dm.IndexLength = AttrL(tSub, "idxLen");
-                                dm.DataFree = AttrL(tSub, "dataFree");
-                                dm.HasAutoIncrement = Attr(tSub, "hasAi") == "1";
-                                dm.AutoIncrement = AttrL(tSub, "ai");
-                                dm.CreateTime = Attr(tSub, "ctime");
-                                dm.UpdateTime = Attr(tSub, "utime");
-                                dm.TableCollation = Attr(tSub, "collation");
-                                dm.TableComment = Attr(tSub, "comment");
-                                foreach (XmlNode dSub in tSub.ChildNodes)
-                                {
-                                    if (dSub.NodeType != XmlNodeType.Element) continue;
-                                    if (dSub.LocalName == "Indexes")
-                                    {
-                                        foreach (XmlNode ix in dSub.ChildNodes)
-                                        {
-                                            if (ix.NodeType != XmlNodeType.Element) continue;
-                                            DbIndexMetadata im = new DbIndexMetadata();
-                                            im.IndexName = Attr(ix, "name");
-                                            im.NonUnique = Attr(ix, "nonUniq") == "1";
-                                            im.IndexType = Attr(ix, "type");
-                                            im.Columns = Attr(ix, "cols");
-                                            im.KeyParts = Attr(ix, "parts");
-                                            im.IsVisible = Attr(ix, "visible");
-                                            string cardRaw = Attr(ix, "card");
-                                            im.Cardinality = AttrL(ix, "card");
-                                            // Before revision 3 an unknown (NULL) cardinality was stored as 0.
-                                            im.HasCardinality = !string.IsNullOrEmpty(cardRaw) && (snap.EngineRevision >= 3 || im.Cardinality != 0);
-                                            im.PartCount = (int)AttrL(ix, "pc");
-                                            dm.Indexes.Add(im);
-                                        }
-                                    }
-                                    else if (dSub.LocalName == "Fks")
-                                    {
-                                        foreach (XmlNode fn in dSub.ChildNodes)
-                                        {
-                                            if (fn.NodeType != XmlNodeType.Element) continue;
-                                            DbForeignKeyMetadata fk = new DbForeignKeyMetadata();
-                                            fk.ConstraintName = Attr(fn, "name");
-                                            fk.ColumnName = Attr(fn, "col");
-                                            fk.ReferencedTableName = Attr(fn, "refT");
-                                            fk.ReferencedColumnName = Attr(fn, "refC");
-                                            dm.DeclaredFks.Add(fk);
-                                        }
-                                    }
-                                }
-                                st.DbMeta = dm;
+                                dm.HasIndexMetadata = XrAttr(xr, "indexesRead") != "0";
+                                dm.TableName = XrAttr(xr, "tableName");
+                                dm.StatsPersistent = XrAttr(xr, "statsPersistent");
+                                dm.StatsAutoRecalc = XrAttr(xr, "statsAutoRecalc");
+                                dm.StatsSamplePages = XrAttr(xr, "statsSamplePages");
+                                dm.Engine = XrAttr(xr, "engine");
+                                dm.RowFormat = XrAttr(xr, "rowFmt");
+                                dm.EstTableRows = XrAttrL(xr, "estRows");
+                                dm.AvgRowLength = XrAttrL(xr, "avgLen");
+                                dm.DataLength = XrAttrL(xr, "dataLen");
+                                dm.IndexLength = XrAttrL(xr, "idxLen");
+                                dm.DataFree = XrAttrL(xr, "dataFree");
+                                dm.HasAutoIncrement = XrAttr(xr, "hasAi") == "1";
+                                dm.AutoIncrement = XrAttrL(xr, "ai");
+                                dm.CreateTime = XrAttr(xr, "ctime");
+                                dm.UpdateTime = XrAttr(xr, "utime");
+                                dm.TableCollation = XrAttr(xr, "collation");
+                                dm.TableComment = XrAttr(xr, "comment");
+                                curTbl.DbMeta = dm;
+                                curDbMeta = empty ? null : dm;
+                                dbMetaSection = "";
                             }
-                            else if (tSub.LocalName == "RowSketch")
+                            else if (depth == 3 && name == "RowSketch")
                             {
                                 RowChurnSketch sk = new RowChurnSketch();
-                                sk.KeyColumns = Attr(tSub, "keys");
-                                sk.IsExact = Attr(tSub, "exact") == "1";
-                                sk.TotalRows = AttrL(tSub, "total");
-                                sk.MaxKeptPkHash = AttrUL(tSub, "maxPk");
-                                sk.Entries = ContentHashHelper.DecodeSketchEntries(tSub.InnerText);
+                                sk.KeyColumns = XrAttr(xr, "keys");
+                                sk.IsExact = XrAttr(xr, "exact") == "1";
+                                sk.TotalRows = XrAttrL(xr, "total");
+                                sk.MaxKeptPkHash = XrAttrUL(xr, "maxPk");
+                                string b64 = xr.ReadElementContentAsString();
+                                advance = false;
+                                sk.Entries = ContentHashHelper.DecodeSketchEntries(b64);
                                 sk.IsValid = sk.Entries.Count > 0 && !string.IsNullOrEmpty(sk.KeyColumns);
-                                st.RowSketch = sk;
+                                curTbl.RowSketch = sk;
                             }
-                            else if (tSub.LocalName == "Columns")
+                            else if (curDbMeta != null)
                             {
-                                foreach (XmlNode cn in tSub.ChildNodes)
+                                if (depth == 4 && (name == "Indexes" || name == "Fks"))
                                 {
-                                    if (cn.NodeType != XmlNodeType.Element || cn.LocalName != "Col") continue;
-                                    SnapshotColumn sc = new SnapshotColumn();
-                                    sc.TableName = st.TableName;
-                                    sc.ColumnIndex = (int)AttrL(cn, "idx");
-                                    sc.ColumnName = Attr(cn, "name");
-                                    sc.InferredType = Attr(cn, "type");
-                                    sc.KeyRole = Attr(cn, "role");
-                                    sc.TotalRows = AttrL(cn, "rows");
-                                    sc.NonNullCount = AttrL(cn, "nn");
-                                    sc.NullCount = AttrL(cn, "nulls");
-                                    sc.NullRate = AttrD(cn, "nullR");
-                                    sc.DistinctCount = AttrL(cn, "dist");
-                                    sc.DistinctCapped = Attr(cn, "distCap") == "1";
-                                    sc.P95ByteLenSampled = Attr(cn, "p95S") == "1";
-                                    sc.CardinalityRate = AttrD(cn, "cardR");
-                                    sc.SelectivityRating = Attr(cn, "sel");
-                                    sc.IsCandidatePk = Attr(cn, "isPk") == "1";
-                                    sc.MinCharLen = (int)AttrL(cn, "minC");
-                                    sc.AvgCharLen = AttrD(cn, "avgC");
-                                    sc.MaxCharLen = (int)AttrL(cn, "maxC");
-                                    sc.MinByteLen = AttrL(cn, "minB");
-                                    sc.AvgByteLen = AttrD(cn, "avgB");
-                                    sc.P95ByteLen = AttrL(cn, "p95B");
-                                    sc.MaxByteLen = AttrL(cn, "maxB");
-                                    sc.Top1Value = Attr(cn, "top1");
-                                    sc.Top1Count = AttrL(cn, "top1C");
-                                    sc.Top1Share = AttrD(cn, "top1S");
-                                    sc.Top3Share = AttrD(cn, "top3S");
-                                    sc.Top5Share = AttrD(cn, "top5S");
-                                    sc.Top10Share = AttrD(cn, "top10S");
-                                    sc.GiniCoefficient = AttrD(cn, "gini");
-                                    sc.NormalizedEntropy = AttrD(cn, "ent");
-                                    sc.HasNormalizedEntropy = true;
-                                    sc.SkewRisk = Attr(cn, "skew");
-                                    sc.IsCategorical = Attr(cn, "isCat") == "1";
-                                    sc.WhitespaceOnlyCount = AttrL(cn, "ws");
-                                    sc.MultilineCount = AttrL(cn, "ml");
-                                    sc.NonAsciiCount = AttrL(cn, "na");
-                                    sc.NonAsciiRate = AttrD(cn, "naR");
-                                    sc.HasCharQualityCounts = true;
-                                    sc.MinValueText = Attr(cn, "minV");
-                                    sc.MaxValueText = Attr(cn, "maxV");
-                                    sc.DetailStatsSummary = Attr(cn, "detSum");
-                                    sc.RelationSummary = Attr(cn, "relSum");
-                                    sc.AlertNote = Attr(cn, "alert");
-                                    sc.ContentHash = Attr(cn, "cHash");
-                                    sc.DistinctSetHash = Attr(cn, "dHash");
-
-                                    foreach (XmlNode cSub in cn.ChildNodes)
+                                    dbMetaSection = empty ? "" : name;
+                                }
+                                else if (depth == 5 && dbMetaSection == "Indexes")
+                                {
+                                    DbIndexMetadata im = new DbIndexMetadata();
+                                    im.IndexName = XrAttr(xr, "name");
+                                    im.NonUnique = XrAttr(xr, "nonUniq") == "1";
+                                    im.IndexType = XrAttr(xr, "type");
+                                    im.Columns = XrAttr(xr, "cols");
+                                    im.KeyParts = XrAttr(xr, "parts");
+                                    im.IsVisible = XrAttr(xr, "visible");
+                                    string cardRaw = XrAttr(xr, "card");
+                                    im.Cardinality = XrAttrL(xr, "card");
+                                    // Before revision 3 an unknown (NULL) cardinality was stored as 0.
+                                    im.HasCardinality = !string.IsNullOrEmpty(cardRaw) && (snap.EngineRevision >= 3 || im.Cardinality != 0);
+                                    im.PartCount = (int)XrAttrL(xr, "pc");
+                                    curDbMeta.Indexes.Add(im);
+                                }
+                                else if (depth == 5 && dbMetaSection == "Fks")
+                                {
+                                    DbForeignKeyMetadata fk = new DbForeignKeyMetadata();
+                                    fk.ConstraintName = XrAttr(xr, "name");
+                                    fk.ColumnName = XrAttr(xr, "col");
+                                    fk.ReferencedTableName = XrAttr(xr, "refT");
+                                    fk.ReferencedColumnName = XrAttr(xr, "refC");
+                                    curDbMeta.DeclaredFks.Add(fk);
+                                }
+                            }
+                            else if (depth == 4 && name == "Col")
+                            {
+                                SnapshotColumn sc = new SnapshotColumn();
+                                sc.TableName = curTbl.TableName;
+                                sc.ColumnIndex = (int)XrAttrL(xr, "idx");
+                                sc.ColumnName = XrAttr(xr, "name");
+                                sc.InferredType = XrAttr(xr, "type");
+                                sc.KeyRole = XrAttr(xr, "role");
+                                sc.TotalRows = XrAttrL(xr, "rows");
+                                sc.NonNullCount = XrAttrL(xr, "nn");
+                                sc.NullCount = XrAttrL(xr, "nulls");
+                                sc.NullRate = XrAttrD(xr, "nullR");
+                                sc.DistinctCount = XrAttrL(xr, "dist");
+                                sc.DistinctCapped = XrAttr(xr, "distCap") == "1";
+                                sc.P95ByteLenSampled = XrAttr(xr, "p95S") == "1";
+                                sc.CardinalityRate = XrAttrD(xr, "cardR");
+                                sc.SelectivityRating = XrAttr(xr, "sel");
+                                sc.IsCandidatePk = XrAttr(xr, "isPk") == "1";
+                                sc.MinCharLen = (int)XrAttrL(xr, "minC");
+                                sc.AvgCharLen = XrAttrD(xr, "avgC");
+                                sc.MaxCharLen = (int)XrAttrL(xr, "maxC");
+                                sc.MinByteLen = XrAttrL(xr, "minB");
+                                sc.AvgByteLen = XrAttrD(xr, "avgB");
+                                sc.P95ByteLen = XrAttrL(xr, "p95B");
+                                sc.MaxByteLen = XrAttrL(xr, "maxB");
+                                sc.Top1Value = XrAttr(xr, "top1");
+                                sc.Top1Count = XrAttrL(xr, "top1C");
+                                sc.Top1Share = XrAttrD(xr, "top1S");
+                                sc.Top3Share = XrAttrD(xr, "top3S");
+                                sc.Top5Share = XrAttrD(xr, "top5S");
+                                sc.Top10Share = XrAttrD(xr, "top10S");
+                                sc.GiniCoefficient = XrAttrD(xr, "gini");
+                                sc.NormalizedEntropy = XrAttrD(xr, "ent");
+                                sc.HasFreqStats = !sc.DistinctCapped && sc.NonNullCount > 0;
+                                sc.HasNormalizedEntropy = !sc.DistinctCapped && sc.NonNullCount > 0;
+                                sc.SkewRisk = XrAttr(xr, "skew");
+                                sc.IsCategorical = XrAttr(xr, "isCat") == "1";
+                                sc.WhitespaceOnlyCount = XrAttrL(xr, "ws");
+                                sc.MultilineCount = XrAttrL(xr, "ml");
+                                sc.NonAsciiCount = XrAttrL(xr, "na");
+                                sc.NonAsciiRate = XrAttrD(xr, "naR");
+                                sc.HasCharQualityCounts = true;
+                                sc.MinValueText = XrAttr(xr, "minV");
+                                sc.MaxValueText = XrAttr(xr, "maxV");
+                                sc.DetailStatsSummary = XrAttr(xr, "detSum");
+                                sc.RelationSummary = XrAttr(xr, "relSum");
+                                sc.AlertNote = XrAttr(xr, "alert");
+                                sc.ContentHash = XrAttr(xr, "cHash");
+                                sc.DistinctSetHash = XrAttr(xr, "dHash");
+                                curTbl.Columns[sc.ColumnName] = sc;
+                                curTbl.ColumnList.Add(sc);
+                                curCol = empty ? null : sc;
+                                curDist = null;
+                                curTopIdx = 0;
+                                curDt = null;
+                                dtMapSection = "";
+                            }
+                            else if (curCol != null)
+                            {
+                                if (depth == 5 && name == "DbCol")
+                                {
+                                    DbColumnMetadata cm = new DbColumnMetadata();
+                                    cm.ColumnName = curCol.ColumnName;
+                                    cm.OrdinalPosition = (int)XrAttrL(xr, "pos");
+                                    cm.ColumnType = XrAttr(xr, "ddl");
+                                    cm.IsNullable = XrAttr(xr, "null");
+                                    cm.ColumnKey = XrAttr(xr, "key");
+                                    cm.ColumnDefault = XrAttr(xr, "def");
+                                    cm.Extra = XrAttr(xr, "extra");
+                                    cm.CharacterSetName = XrAttr(xr, "cs");
+                                    cm.CollationName = XrAttr(xr, "coll");
+                                    cm.ColumnComment = XrAttr(xr, "cmt");
+                                    curCol.DbMeta = cm;
+                                }
+                                else if (depth == 5 && name == "Top")
+                                {
+                                    curDist = empty ? null : new Dictionary<string, SnapshotCategoryItem>(StringComparer.Ordinal);
+                                    curTopIdx = 0;
+                                }
+                                else if (depth == 6 && curDist != null)
+                                {
+                                    SnapshotCategoryItem ci = new SnapshotCategoryItem();
+                                    ci.Value = XrAttr(xr, "v");
+                                    ci.Count = XrAttrL(xr, "c");
+                                    ci.Share = XrAttrD(xr, "s");
+                                    ci.CumulativeShare = XrAttrD(xr, "cs");
+                                    if (!curDist.ContainsKey(ci.Value)) curDist[ci.Value] = ci;
+                                    if (curTopIdx < 5 && !(curCol.NonNullCount > 0 && curCol.DistinctCount == curCol.NonNullCount && curCol.DistinctCount > 10))
                                     {
-                                        if (cSub.NodeType != XmlNodeType.Element) continue;
-                                        if (cSub.LocalName == "DbCol")
+                                        string compactKey = (ci.Value ?? "").Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Trim();
+                                        if (compactKey.Length > 24) compactKey = compactKey.Substring(0, 21) + "...";
+                                        if (!string.IsNullOrEmpty(compactKey) && !curCol.TopDistCounts.ContainsKey(compactKey))
                                         {
-                                            DbColumnMetadata cm = new DbColumnMetadata();
-                                            cm.ColumnName = sc.ColumnName;
-                                            cm.OrdinalPosition = (int)AttrL(cSub, "pos");
-                                            cm.ColumnType = Attr(cSub, "ddl");
-                                            cm.IsNullable = Attr(cSub, "null");
-                                            cm.ColumnKey = Attr(cSub, "key");
-                                            cm.ColumnDefault = Attr(cSub, "def");
-                                            cm.Extra = Attr(cSub, "extra");
-                                            cm.CharacterSetName = Attr(cSub, "cs");
-                                            cm.CollationName = Attr(cSub, "coll");
-                                            cm.ColumnComment = Attr(cSub, "cmt");
-                                            sc.DbMeta = cm;
-                                        }
-                                        else if (cSub.LocalName == "Top")
-                                        {
-                                            Dictionary<string, SnapshotCategoryItem> dist = new Dictionary<string, SnapshotCategoryItem>(StringComparer.Ordinal);
-                                            int topIdx = 0;
-                                            foreach (XmlNode itemN in cSub.ChildNodes)
-                                            {
-                                                if (itemN.NodeType != XmlNodeType.Element) continue;
-                                                SnapshotCategoryItem ci = new SnapshotCategoryItem();
-                                                ci.Value = Attr(itemN, "v");
-                                                ci.Count = AttrL(itemN, "c");
-                                                ci.Share = AttrD(itemN, "s");
-                                                ci.CumulativeShare = AttrD(itemN, "cs");
-                                                if (!dist.ContainsKey(ci.Value)) dist[ci.Value] = ci;
-                                                if (topIdx < 5 && !(sc.NonNullCount > 0 && sc.DistinctCount == sc.NonNullCount && sc.DistinctCount > 10))
-                                                {
-                                                    string compactKey = (ci.Value ?? "").Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Trim();
-                                                    if (compactKey.Length > 24) compactKey = compactKey.Substring(0, 21) + "...";
-                                                    if (!string.IsNullOrEmpty(compactKey) && !sc.TopDistCounts.ContainsKey(compactKey))
-                                                    {
-                                                        sc.TopDistCounts[compactKey] = ci.Count;
-                                                    }
-                                                }
-                                                topIdx++;
-                                            }
-                                            if (sc.IsCategorical && dist.Count > 0)
-                                            {
-                                                st.Distributions[sc.ColumnName] = dist;
-                                            }
-                                        }
-                                        else if (cSub.LocalName == "Num")
-                                        {
-                                            SnapshotNumericStats ns = new SnapshotNumericStats();
-                                            ns.ColumnName = sc.ColumnName;
-                                            ns.NonNullCount = AttrL(cSub, "nn");
-                                            ns.Min = AttrD(cSub, "min");
-                                            ns.HasP05 = true; ns.P05 = AttrD(cSub, "p05");
-                                            ns.HasP10 = true; ns.P10 = AttrD(cSub, "p10");
-                                            ns.P25 = AttrD(cSub, "p25");
-                                            ns.Median = AttrD(cSub, "med");
-                                            ns.Mean = AttrD(cSub, "mean");
-                                            ns.P75 = AttrD(cSub, "p75");
-                                            ns.HasP90 = true; ns.P90 = AttrD(cSub, "p90");
-                                            ns.P95 = AttrD(cSub, "p95");
-                                            ns.P99 = AttrD(cSub, "p99");
-                                            ns.Max = AttrD(cSub, "max");
-                                            ns.StdDev = AttrD(cSub, "std");
-                                            ns.HasSum = true; ns.Sum = AttrD(cSub, "sum");
-                                            ns.HasZeroRate = true; ns.ZeroRate = AttrD(cSub, "zR");
-                                            ns.HasNegativeRate = true; ns.NegativeRate = AttrD(cSub, "nR");
-                                            ns.OutlierRate = AttrD(cSub, "oR");
-                                            ns.Sampled = Attr(cSub, "smp") == "1";
-                                            ns.PrecisionLimited = Attr(cSub, "prec") == "1";
-                                            ns.ExtremeOutsideFence = Attr(cSub, "oExt") == "1";
-                                            ns.MinText = Attr(cSub, "minX");
-                                            ns.MaxText = Attr(cSub, "maxX");
-                                            ns.SumText = Attr(cSub, "sumX");
-                                            st.NumericStats[sc.ColumnName] = ns;
-                                        }
-                                        else if (cSub.LocalName == "Dt")
-                                        {
-                                            SnapshotDateTimeStats ds = new SnapshotDateTimeStats();
-                                            ds.ColumnName = sc.ColumnName;
-                                            ds.NonNullCount = AttrL(cSub, "nn");
-                                            ds.HasTimeComponent = Attr(cSub, "hasT") == "1";
-                                            ds.MinDate = Attr(cSub, "min");
-                                            ds.MaxDate = Attr(cSub, "max");
-                                            ds.DateSpanDays = AttrD(cSub, "span");
-                                            ds.AvgPerDay = AttrD(cSub, "avg");
-                                            ds.PeakDay = Attr(cSub, "pkD");
-                                            ds.PeakDayCount = AttrL(cSub, "pkC");
-                                            ds.PeakBurstRatio = AttrD(cSub, "pkR");
-                                            foreach (XmlNode dtSub in cSub.ChildNodes)
-                                            {
-                                                if (dtSub.NodeType != XmlNodeType.Element) continue;
-                                                if (dtSub.LocalName == "M")
-                                                {
-                                                    foreach (XmlNode en in dtSub.ChildNodes)
-                                                    {
-                                                        if (en.NodeType != XmlNodeType.Element) continue;
-                                                        string k = Attr(en, "k");
-                                                        if (!string.IsNullOrEmpty(k)) ds.MonthlyCounts[k] = AttrL(en, "v");
-                                                    }
-                                                    ds.HasTimeSeriesDist = true;
-                                                }
-                                                else if (dtSub.LocalName == "D")
-                                                {
-                                                    foreach (XmlNode en in dtSub.ChildNodes)
-                                                    {
-                                                        if (en.NodeType != XmlNodeType.Element) continue;
-                                                        string k = Attr(en, "k");
-                                                        if (!string.IsNullOrEmpty(k)) ds.RecentDailyCounts[k] = AttrL(en, "v");
-                                                    }
-                                                    ds.HasTimeSeriesDist = true;
-                                                }
-                                                else if (dtSub.LocalName == "Dow")
-                                                {
-                                                    ds.DayOfWeekCounts = ParseCsvLongs(dtSub.InnerText, 7);
-                                                    ds.HasTimeSeriesDist = true;
-                                                }
-                                                else if (dtSub.LocalName == "Hr")
-                                                {
-                                                    ds.HourlyCounts = ParseCsvLongs(dtSub.InnerText, 24);
-                                                    ds.HasTimeSeriesDist = true;
-                                                }
-                                            }
-                                            st.DateTimeStats[sc.ColumnName] = ds;
+                                            curCol.TopDistCounts[compactKey] = ci.Count;
                                         }
                                     }
-
-                                    st.Columns[sc.ColumnName] = sc;
-                                    st.ColumnList.Add(sc);
+                                    curTopIdx++;
+                                }
+                                else if (depth == 5 && name == "Num")
+                                {
+                                    SnapshotNumericStats ns = new SnapshotNumericStats();
+                                    ns.ColumnName = curCol.ColumnName;
+                                    ns.NonNullCount = XrAttrL(xr, "nn");
+                                    ns.Min = XrAttrD(xr, "min");
+                                    ns.HasP05 = xr.GetAttribute("p05") != null; ns.P05 = XrAttrD(xr, "p05");
+                                    ns.HasP10 = xr.GetAttribute("p10") != null; ns.P10 = XrAttrD(xr, "p10");
+                                    ns.P25 = XrAttrD(xr, "p25");
+                                    ns.Median = XrAttrD(xr, "med");
+                                    ns.Mean = XrAttrD(xr, "mean");
+                                    ns.P75 = XrAttrD(xr, "p75");
+                                    ns.HasP90 = xr.GetAttribute("p90") != null; ns.P90 = XrAttrD(xr, "p90");
+                                    ns.P95 = XrAttrD(xr, "p95");
+                                    ns.P99 = XrAttrD(xr, "p99");
+                                    ns.Max = XrAttrD(xr, "max");
+                                    ns.StdDev = XrAttrD(xr, "std");
+                                    ns.HasSum = xr.GetAttribute("sum") != null || xr.GetAttribute("sumX") != null; ns.Sum = XrAttrD(xr, "sum");
+                                    ns.HasZeroRate = xr.GetAttribute("zR") != null; ns.ZeroRate = XrAttrD(xr, "zR");
+                                    ns.HasNegativeRate = xr.GetAttribute("nR") != null; ns.NegativeRate = XrAttrD(xr, "nR");
+                                    ns.OutlierRate = XrAttrD(xr, "oR");
+                                    ns.Sampled = XrAttr(xr, "smp") == "1";
+                                    ns.PrecisionLimited = XrAttr(xr, "prec") == "1";
+                                    ns.ExtremeOutsideFence = XrAttr(xr, "oExt") == "1";
+                                    ns.MinText = XrAttr(xr, "minX");
+                                    ns.MaxText = XrAttr(xr, "maxX");
+                                    ns.SumText = XrAttr(xr, "sumX");
+                                    curTbl.NumericStats[curCol.ColumnName] = ns;
+                                }
+                                else if (depth == 5 && name == "Dt")
+                                {
+                                    SnapshotDateTimeStats ds = new SnapshotDateTimeStats();
+                                    ds.ColumnName = curCol.ColumnName;
+                                    ds.NonNullCount = XrAttrL(xr, "nn");
+                                    ds.HasTimeComponent = XrAttr(xr, "hasT") == "1";
+                                    ds.MinDate = XrAttr(xr, "min");
+                                    ds.MaxDate = XrAttr(xr, "max");
+                                    ds.DateSpanDays = XrAttrD(xr, "span");
+                                    ds.AvgPerDay = XrAttrD(xr, "avg");
+                                    ds.PeakDay = XrAttr(xr, "pkD");
+                                    ds.PeakDayCount = XrAttrL(xr, "pkC");
+                                    ds.PeakBurstRatio = XrAttrD(xr, "pkR");
+                                    curTbl.DateTimeStats[curCol.ColumnName] = ds;
+                                    curDt = empty ? null : ds;
+                                    dtMapSection = "";
+                                }
+                                else if (curDt != null)
+                                {
+                                    if (depth == 6 && (name == "M" || name == "D"))
+                                    {
+                                        dtMapSection = empty ? "" : name;
+                                        curDt.HasTimeSeriesDist = true;
+                                    }
+                                    else if (depth == 6 && name == "Dow")
+                                    {
+                                        curDt.DayOfWeekCounts = ParseCsvLongs(xr.ReadElementContentAsString(), 7);
+                                        curDt.HasTimeSeriesDist = true;
+                                        advance = false;
+                                    }
+                                    else if (depth == 6 && name == "Hr")
+                                    {
+                                        curDt.HourlyCounts = ParseCsvLongs(xr.ReadElementContentAsString(), 24);
+                                        curDt.HasTimeSeriesDist = true;
+                                        advance = false;
+                                    }
+                                    else if (depth == 7)
+                                    {
+                                        string k = XrAttr(xr, "k");
+                                        if (!string.IsNullOrEmpty(k))
+                                        {
+                                            if (dtMapSection == "M") curDt.MonthlyCounts[k] = XrAttrL(xr, "v");
+                                            else if (dtMapSection == "D") curDt.RecentDailyCounts[k] = XrAttrL(xr, "v");
+                                        }
+                                    }
                                 }
                             }
                         }
-
-                        if (!string.IsNullOrEmpty(st.TableName) && !snap.Tables.ContainsKey(st.TableName))
-                        {
-                            snap.Tables[st.TableName] = st;
-                            snap.TableList.Add(st);
-                        }
                     }
-                }
-                else if (child.LocalName == "Relationships")
-                {
-                    foreach (XmlNode rn in child.ChildNodes)
+                    else if (topSection == "Relationships" && depth == 2)
                     {
-                        if (rn.NodeType != XmlNodeType.Element) continue;
                         SnapshotRelationship sr = new SnapshotRelationship();
-                        sr.ParentTable = Attr(rn, "pT");
-                        sr.ParentColumn = Attr(rn, "pC");
-                        sr.ChildTable = Attr(rn, "cT");
-                        sr.ChildColumn = Attr(rn, "cC");
-                        sr.ParentDistinctCount = AttrL(rn, "pD");
-                        sr.ChildNonNullRows = AttrL(rn, "cN");
-                        sr.ChildDistinctKeys = AttrL(rn, "cD");
-                        sr.MatchedRows = AttrL(rn, "mR");
-                        sr.OrphanRows = AttrL(rn, "oR");
-                        sr.MatchRate = AttrD(rn, "rate");
-                        sr.FanOutMin = AttrL(rn, "fMin");
-                        sr.FanOutAvg = AttrD(rn, "fAvg");
-                        sr.FanOutP50 = AttrD(rn, "fP50");
-                        sr.FanOutP95 = AttrD(rn, "fP95");
-                        sr.FanOutP99 = AttrD(rn, "fP99");
-                        sr.FanOutMax = AttrL(rn, "fMax");
-                        sr.MaxFanOutKey = Attr(rn, "maxK");
-                        sr.RiskLevel = Attr(rn, "risk");
-                        sr.Note = Attr(rn, "note");
-                        string basis = Attr(rn, "basis");
+                        sr.ParentTable = XrAttr(xr, "pT");
+                        sr.ParentColumn = XrAttr(xr, "pC");
+                        sr.ChildTable = XrAttr(xr, "cT");
+                        sr.ChildColumn = XrAttr(xr, "cC");
+                        sr.ParentDistinctCount = XrAttrL(xr, "pD");
+                        sr.ChildNonNullRows = XrAttrL(xr, "cN");
+                        sr.ChildDistinctKeys = XrAttrL(xr, "cD");
+                        sr.MatchedRows = XrAttrL(xr, "mR");
+                        sr.OrphanRows = XrAttrL(xr, "oR");
+                        sr.MatchRate = XrAttrD(xr, "rate");
+                        sr.FanOutMin = XrAttrL(xr, "fMin");
+                        sr.FanOutAvg = XrAttrD(xr, "fAvg");
+                        sr.FanOutP50 = XrAttrD(xr, "fP50");
+                        sr.FanOutP95 = XrAttrD(xr, "fP95");
+                        sr.FanOutP99 = XrAttrD(xr, "fP99");
+                        sr.FanOutMax = XrAttrL(xr, "fMax");
+                        sr.MaxFanOutKey = XrAttr(xr, "maxK");
+                        sr.RiskLevel = XrAttr(xr, "risk");
+                        sr.Note = XrAttr(xr, "note");
+                        string basis = XrAttr(xr, "basis");
                         if (!string.IsNullOrEmpty(basis)) sr.Basis = basis;
-                        sr.StatsAvailable = Attr(rn, "stats") != "0";
-                        sr.FanOutAvailable = Attr(rn, "fo") != "0";
+                        sr.StatsAvailable = XrAttr(xr, "stats") != "0";
+                        sr.FanOutAvailable = XrAttr(xr, "fo") != "0";
                         snap.Relationships.Add(sr);
                     }
-                }
-                else if (child.LocalName == "Warnings")
-                {
-                    foreach (XmlNode wn in child.ChildNodes)
+                    else if (topSection == "Warnings" && depth == 2)
                     {
-                        if (wn.NodeType != XmlNodeType.Element) continue;
                         SnapshotWarning sw = new SnapshotWarning();
-                        sw.Severity = Attr(wn, "sev");
-                        sw.Category = Attr(wn, "cat");
-                        sw.TableName = Attr(wn, "tbl");
-                        sw.ColumnName = Attr(wn, "col");
-                        sw.MetricValue = Attr(wn, "met");
-                        sw.PerfImpact = Attr(wn, "imp");
-                        sw.Recommendation = Attr(wn, "rec");
+                        sw.Severity = XrAttr(xr, "sev");
+                        sw.Category = XrAttr(xr, "cat");
+                        sw.TableName = XrAttr(xr, "tbl");
+                        sw.ColumnName = XrAttr(xr, "col");
+                        sw.MetricValue = XrAttr(xr, "met");
+                        sw.PerfImpact = XrAttr(xr, "imp");
+                        sw.Recommendation = XrAttr(xr, "rec");
                         snap.Warnings.Add(sw);
                     }
-                }
-                else if (child.LocalName == "JMeter")
-                {
-                    foreach (XmlNode jn in child.ChildNodes)
+                    else if (topSection == "JMeter" && depth == 2)
                     {
-                        if (jn.NodeType != XmlNodeType.Element) continue;
                         SnapshotJMeterCandidate sj = new SnapshotJMeterCandidate();
-                        sj.TableName = Attr(jn, "tbl");
-                        sj.KeyColumn = Attr(jn, "col");
-                        sj.UniqueCount = AttrL(jn, "uniq");
-                        sj.TotalRows = AttrL(jn, "tot");
-                        sj.DataType = Attr(jn, "type");
-                        sj.Suitability = Attr(jn, "suit");
-                        sj.RecommendedUsage = Attr(jn, "use");
+                        sj.TableName = XrAttr(xr, "tbl");
+                        sj.KeyColumn = XrAttr(xr, "col");
+                        sj.UniqueCount = XrAttrL(xr, "uniq");
+                        sj.TotalRows = XrAttrL(xr, "tot");
+                        sj.DataType = XrAttr(xr, "type");
+                        sj.Suitability = XrAttr(xr, "suit");
+                        sj.RecommendedUsage = XrAttr(xr, "use");
                         snap.JMeterCandidates.Add(sj);
                     }
+                }
+                else if (xr.NodeType == XmlNodeType.EndElement)
+                {
+                    string name = xr.LocalName;
+                    int depth = xr.Depth;
+                    if (depth == 1) { topSection = ""; curSrv = null; srvSection = ""; }
+                    else if (depth == 2 && topSection == "DbServer") { srvSection = ""; }
+                    else if (depth == 2 && name == "Table") { curTbl = null; curDbMeta = null; curCol = null; }
+                    else if (depth == 3 && name == "DbMeta") { curDbMeta = null; dbMetaSection = ""; }
+                    else if (depth == 4 && curDbMeta != null && (name == "Indexes" || name == "Fks")) { dbMetaSection = ""; }
+                    else if (depth == 4 && name == "Col") { curCol = null; curDist = null; curDt = null; }
+                    else if (depth == 5 && name == "Top")
+                    {
+                        if (curTbl != null && curCol != null && curCol.IsCategorical && curDist != null && curDist.Count > 0)
+                        {
+                            curTbl.Distributions[curCol.ColumnName] = curDist;
+                        }
+                        curDist = null;
+                    }
+                    else if (depth == 5 && name == "Dt") { curDt = null; dtMapSection = ""; }
+                    else if (depth == 6 && curDt != null && (name == "M" || name == "D")) { dtMapSection = ""; }
                 }
             }
         }
@@ -8427,7 +9964,6 @@ namespace AuroraAnalyzer
                 using (FileStream fs = new FileStream(xlsxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
                 {
-                    List<string> sharedStrings = ReadSharedStrings(zip);
                     Dictionary<string, string> sheetParts = ReadSheetPartMap(zip);
 
                     string tblPart;
@@ -8436,7 +9972,33 @@ namespace AuroraAnalyzer
                         throw new InvalidDataException("指定されたExcelファイルに '02_テーブル一覧' シートが見つかりません。本ツールで出力した分析ファイル (.xlsx) を指定してください: " + xlsxPath);
                     }
 
-                    // Extract metadata subtitle from 01_サマリー (keeps display metadata consistent)
+                    // Prefer lossless OOXML CustomXML snapshot BEFORE reading sharedStrings.xml or worksheet cells.
+                    // The visible sheets are parsed only for older workbooks that never had a snapshot.
+                    if (AnalysisSnapshotCodec.TryLoadFromZip(zip, snap))
+                    {
+                        if (snap.TableList.Count == 0)
+                        {
+                            throw new InvalidDataException("分析ファイル内のCustomXMLスナップショットにテーブルがありません。分析ファイルを出力し直してください: " + xlsxPath);
+                        }
+                        if (string.IsNullOrWhiteSpace(snap.AnalyzedAtText))
+                        {
+                            string sumPartOpt;
+                            if (sheetParts.TryGetValue("01_サマリー", out sumPartOpt))
+                            {
+                                List<string> optSs = ReadSharedStrings(zip);
+                                List<Dictionary<int, string>> sumRowsOpt = ReadSheetRows(zip, sumPartOpt, optSs, 4);
+                                if (sumRowsOpt.Count >= 2)
+                                {
+                                    string sub = GetCell(sumRowsOpt[1], 1);
+                                    if (!string.IsNullOrWhiteSpace(sub)) ParseSubtitleMeta(snap, sub);
+                                }
+                            }
+                        }
+                        return snap;
+                    }
+
+                    // Fallback: parse visible worksheets (legacy .xlsx compatibility)
+                    List<string> sharedStrings = ReadSharedStrings(zip);
                     string sumPart;
                     if (sheetParts.TryGetValue("01_サマリー", out sumPart))
                     {
@@ -8448,18 +10010,6 @@ namespace AuroraAnalyzer
                         }
                     }
 
-                    // Prefer lossless OOXML CustomXML snapshot if present (available in DirectDB & CSV, standard & detailed).
-                    // The visible sheets are parsed only for older workbooks that never had a snapshot.
-                    if (AnalysisSnapshotCodec.TryLoadFromZip(zip, snap))
-                    {
-                        if (snap.TableList.Count == 0)
-                        {
-                            throw new InvalidDataException("分析ファイル内のCustomXMLスナップショットにテーブルがありません。分析ファイルを出力し直してください: " + xlsxPath);
-                        }
-                        return snap;
-                    }
-
-                    // Fallback: parse visible worksheets (legacy .xlsx compatibility)
                     List<Dictionary<int, string>> tblRows = ReadSheetRows(zip, tblPart, sharedStrings, 0);
                     if (string.IsNullOrWhiteSpace(snap.Subtitle) && tblRows.Count >= 2)
                     {
@@ -8499,6 +10049,7 @@ namespace AuroraAnalyzer
                     string relPart;
                     if (sheetParts.TryGetValue("07_リレーション・ファンアウト", out relPart))
                     {
+                        snap.HasRelationshipsSheet = true;
                         List<Dictionary<int, string>> relRows = ReadSheetRows(zip, relPart, sharedStrings, 0);
                         ParseRelationshipsSheet(snap, relRows);
                     }
@@ -8506,6 +10057,7 @@ namespace AuroraAnalyzer
                     string warnPart;
                     if (sheetParts.TryGetValue("08_性能試験ガイド・警告", out warnPart))
                     {
+                        snap.HasWarningsSheet = true;
                         List<Dictionary<int, string>> warnRows = ReadSheetRows(zip, warnPart, sharedStrings, 0);
                         ParseWarningsSheet(snap, warnRows);
                     }
@@ -8958,7 +10510,7 @@ namespace AuroraAnalyzer
             {
                 long wBefore = wUnc + wUpd + wDel;
                 long wAfter = wUnc + wUpd + wIns;
-                double scale = (wBefore + wAfter) > 0 ? ((double)(bt.RowCount + at.RowCount) / (double)(wBefore + wAfter)) : 1.0;
+                double scale = (wBefore + wAfter) > 0 ? (((double)bt.RowCount + (double)at.RowCount) / (double)(wBefore + wAfter)) : 1.0;
                 long estUpd = (long)Math.Round(wUpd * scale);
                 long estDel = (long)Math.Round(wDel * scale);
                 // Deletions cannot exceed the rows before, insertions the rows after; inserts - deletes = row delta.
@@ -9119,7 +10671,7 @@ namespace AuroraAnalyzer
                     cc.Top1Display = string.IsNullOrEmpty(ac.Top1Value) ? "-" : ac.Top1Value;
                     cc.ContentHashStatus = !string.IsNullOrEmpty(ac.ContentHash) ? "追加" : "未取得(旧形式)";
                     cc.DiffCount = 1;
-                    cc.ChangeSummary = string.Format("新規テーブルのカラム ({0}, ユニーク {1:#,##0})", ac.InferredType, ac.DistinctCount);
+                    cc.ChangeSummary = string.Format(CultureInfo.InvariantCulture, "新規テーブルのカラム ({0}, ユニーク {1})", ac.InferredType, FormatDistinctForCompare(ac));
                     cc.Severity = "注意";
                     item.ColumnComparisons.Add(cc);
                 }
@@ -9311,13 +10863,23 @@ namespace AuroraAnalyzer
             }
             bool tableHashEqual = bothHaveRowHash && !item.ContentHashChanged;
 
+            Dictionary<string, List<ColumnDiffItem>> diffsByCol = new Dictionary<string, List<ColumnDiffItem>>(StringComparer.OrdinalIgnoreCase);
+
             ComputeRowChurnFromSketches(bt, at, item);
-            if (item.HasRowChurn && (item.UpdatedRows > 0 || (item.RowDelta >= 0 && item.DeletedRows > 0)))
+            if (tableHashEqual && item.HasRowChurn && !item.RowChurnExact &&
+                item.InsertedRows == 0 && item.UpdatedRows == 0 && item.DeletedRows == 0)
+            {
+                // Identical multiset row hash proves zero churn even above the 2,048-row Bottom-K cap.
+                item.RowChurnExact = true;
+                item.UnchangedRows = at.RowCount;
+                item.ChurnSummary = string.Format(CultureInfo.InvariantCulture, "無変更 {0:#,##0}件", at.RowCount);
+            }
+            if (item.HasRowChurn && (item.UpdatedRows > 0 || (item.RowDelta >= 0 && item.DeletedRows > 0) || (item.RowDelta < 0 && item.InsertedRows > 0)))
             {
                 hasIntrinsicTableChange = true;
                 hasInPlaceMutation = true;
                 AddDiff(item, "-", "内容ハッシュ", "行レベル変動内訳(" + (item.RowChurnExact ? "完全計測" : "Bottom-K推定") + ")",
-                    bt.RowCount.ToString("#,##0") + "件", at.RowCount.ToString("#,##0") + "件",
+                    bt.RowCount.ToString("#,##0", CultureInfo.InvariantCulture) + "件", at.RowCount.ToString("#,##0", CultureInfo.InvariantCulture) + "件",
                     item.ChurnSummary, (item.DeletedRows > 0 && item.RowDelta >= 0) ? "注意" : "通常");
             }
 
@@ -9392,8 +10954,9 @@ namespace AuroraAnalyzer
                     else hasIntrinsicTableChange = true;
                     bool newWarn = (aw != "正常");
                     string delta = (newWarn ? "警告内容変化" : "警告解消") + (tableHashEqual ? "（データ内容は一致・関連表または判定の変化）" : "");
-                    AddDiff(item, "-", "テーブル指標", "警告・注意点", bw, aw, delta, newWarn ? "注意" : "通常");
-                    if (newWarn && bw == "正常")
+                    string wSev = tableHashEqual ? "通常" : (newWarn ? "注意" : "通常");
+                    AddDiff(item, "-", "テーブル指標", "警告・注意点", bw, aw, delta, wSev);
+                    if (!tableHashEqual && newWarn && bw == "正常")
                     {
                         alertParts.Add("新規警告発生(" + aw + ")");
                     }
@@ -9474,6 +11037,11 @@ namespace AuroraAnalyzer
                     }
                 }
 
+                else if (bt.DbMeta.HasAutoIncrement != at.DbMeta.HasAutoIncrement)
+                {
+                    AddUnverified(unverified, null, "-", "AUTO_INCREMENT");
+                }
+
                 if (!string.Equals(bt.DbMeta.Engine, at.DbMeta.Engine, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(bt.DbMeta.RowFormat, at.DbMeta.RowFormat, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(bt.DbMeta.TableCollation, at.DbMeta.TableCollation, StringComparison.OrdinalIgnoreCase))
@@ -9488,7 +11056,12 @@ namespace AuroraAnalyzer
                 }
 
                 // Compare Declared Foreign Keys (only when full DB metadata is present on both sides)
-                CompareTableDeclaredFks(bt.DbMeta, at.DbMeta, item, parentRes, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+                CompareTableDeclaredFks(bt.DbMeta, at.DbMeta, item, parentRes, diffsByCol, changedColSet, schemaChangedColSet, inPlaceColSet,
+                    ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation);
+            }
+            else if ((bt.DbMeta != null && bt.DbMeta.HasMetadata) != (at.DbMeta != null && at.DbMeta.HasMetadata))
+            {
+                AddUnverified(unverified, null, "-", "実DB物理容量・DDL");
             }
 
             // 3.1C Index definitions, storage engine & InnoDB statistics settings (DirectDB and ExportAndAnalyze)
@@ -9510,6 +11083,10 @@ namespace AuroraAnalyzer
                     CompareTableIndexes(bt.DbMeta, at.DbMeta, item, parentRes, ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation,
                         ref physicalOrStatsChange, unverified);
                 }
+                else if (bt.DbMeta.HasIndexMetadata != at.DbMeta.HasIndexMetadata)
+                {
+                    AddUnverified(unverified, null, "-", "インデックス定義");
+                }
 
                 CompareTableStatsSettings(bt.DbMeta, at.DbMeta, beforeServer, afterServer, item, parentRes,
                     ref hasIntrinsicTableChange, ref hasSchemaChange, ref hasInPlaceMutation, unverified);
@@ -9520,8 +11097,6 @@ namespace AuroraAnalyzer
             HashSet<string> seenCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (SnapshotColumn ac in GetOrderedColumns(at)) { if (seenCols.Add(ac.ColumnName)) orderedColNames.Add(ac.ColumnName); }
             foreach (SnapshotColumn bc in GetOrderedColumns(bt)) { if (seenCols.Add(bc.ColumnName)) orderedColNames.Add(bc.ColumnName); }
-
-            Dictionary<string, List<ColumnDiffItem>> diffsByCol = new Dictionary<string, List<ColumnDiffItem>>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string colName in orderedColNames)
             {
@@ -9590,6 +11165,22 @@ namespace AuroraAnalyzer
                         string aFull = aDdl + (string.IsNullOrEmpty(ac.DbMeta.ColumnDefault) ? "" : (" DEFAULT=" + ac.DbMeta.ColumnDefault));
                         AddDiff(item, ac.ColumnName, "DDLスキーマ", "MySQLカラム定義", bFull, aFull, "DDL変更", "警告");
                         AddDbSchemaDiff(parentRes, item.TableName, "カラムDDL", ac.ColumnName, "変更", bFull, aFull, "警告", "型・NULL制約・キー・デフォルト変更");
+                    }
+                    bool bHasColl = !string.IsNullOrEmpty(bc.DbMeta.CollationName) || !string.IsNullOrEmpty(bc.DbMeta.CharacterSetName);
+                    bool aHasColl = !string.IsNullOrEmpty(ac.DbMeta.CollationName) || !string.IsNullOrEmpty(ac.DbMeta.CharacterSetName);
+                    if (bHasColl && aHasColl &&
+                        (!string.Equals(bc.DbMeta.CharacterSetName ?? "", ac.DbMeta.CharacterSetName ?? "", StringComparison.OrdinalIgnoreCase) ||
+                         !string.Equals(bc.DbMeta.CollationName ?? "", ac.DbMeta.CollationName ?? "", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        colChanged = true;
+                        colSchemaChanged = true;
+                        colInPlace = true;
+                        hasSchemaChange = true;
+                        hasInPlaceMutation = true;
+                        string bCs = (bc.DbMeta.CharacterSetName ?? "") + "/" + (bc.DbMeta.CollationName ?? "");
+                        string aCs = (ac.DbMeta.CharacterSetName ?? "") + "/" + (ac.DbMeta.CollationName ?? "");
+                        AddDiff(item, ac.ColumnName, "DDLスキーマ", "文字コード/照合順序", bCs, aCs, "照合順序変更", "注意");
+                        AddDbSchemaDiff(parentRes, item.TableName, "カラムDDL", ac.ColumnName, "変更", bCs, aCs, "注意", "文字コード・照合順序変更 (INDEX/JOIN計画に影響)");
                     }
                 }
 
@@ -9700,7 +11291,7 @@ namespace AuroraAnalyzer
                             FormatSignedDouble(ac.NormalizedEntropy - bc.NormalizedEntropy, "0.000"), "通常");
                     }
                 }
-                else if (!eitherCapped && (bc.HasFreqStats != ac.HasFreqStats))
+                else if (!eitherCapped && (bc.NonNullCount > 0 || ac.NonNullCount > 0) && (bc.HasFreqStats != ac.HasFreqStats))
                 {
                     AddUnverified(unverified, unverifiedByCol, ac.ColumnName, "偏り指標");
                 }
@@ -9763,14 +11354,33 @@ namespace AuroraAnalyzer
                     bool isDtCol = ac.InferredType.IndexOf("日時", StringComparison.Ordinal) >= 0 || ac.InferredType.IndexOf("日付", StringComparison.Ordinal) >= 0;
                     if (isNumCol)
                     {
+                        decimal bMinDec, aMinDec, bMaxDec, aMaxDec;
                         double bMin, aMin, bMax, aMax;
-                        if (TryParseFormattedNumber(bc.MinValueText, out bMin) && TryParseFormattedNumber(ac.MinValueText, out aMin) && !NumbersNearlyEqual(bMin, aMin, 0.005))
+                        if (TryParseExactDecimal(bc.MinValueText, out bMinDec) && TryParseExactDecimal(ac.MinValueText, out aMinDec))
+                        {
+                            if (bMinDec != aMinDec)
+                            {
+                                colChanged = true;
+                                if (item.RowDelta > 0 && aMinDec > bMinDec) { colInPlace = true; hasInPlaceMutation = true; }
+                                AddDiff(item, ac.ColumnName, "数値統計", "最小値", bc.MinValueText, ac.MinValueText, FormatSignedExactDecimalDiff(aMinDec, bMinDec), "通常");
+                            }
+                        }
+                        else if (TryParseFormattedNumber(bc.MinValueText, out bMin) && TryParseFormattedNumber(ac.MinValueText, out aMin) && !NumbersNearlyEqual(bMin, aMin, 0.005))
                         {
                             colChanged = true;
                             if (item.RowDelta > 0 && aMin > bMin + 0.005) { colInPlace = true; hasInPlaceMutation = true; }
                             AddDiff(item, ac.ColumnName, "数値統計", "最小値", bc.MinValueText, ac.MinValueText, FormatSignedDouble(aMin - bMin, "0.##"), "通常");
                         }
-                        if (TryParseFormattedNumber(bc.MaxValueText, out bMax) && TryParseFormattedNumber(ac.MaxValueText, out aMax) && !NumbersNearlyEqual(bMax, aMax, 0.005))
+                        if (TryParseExactDecimal(bc.MaxValueText, out bMaxDec) && TryParseExactDecimal(ac.MaxValueText, out aMaxDec))
+                        {
+                            if (bMaxDec != aMaxDec)
+                            {
+                                colChanged = true;
+                                if (item.RowDelta > 0 && aMaxDec < bMaxDec) { colInPlace = true; hasInPlaceMutation = true; }
+                                AddDiff(item, ac.ColumnName, "数値統計", "最大値", bc.MaxValueText, ac.MaxValueText, FormatSignedExactDecimalDiff(aMaxDec, bMaxDec), "通常");
+                            }
+                        }
+                        else if (TryParseFormattedNumber(bc.MaxValueText, out bMax) && TryParseFormattedNumber(ac.MaxValueText, out aMax) && !NumbersNearlyEqual(bMax, aMax, 0.005))
                         {
                             colChanged = true;
                             if (item.RowDelta > 0 && aMax < bMax - 0.005) { colInPlace = true; hasInPlaceMutation = true; }
@@ -9805,7 +11415,7 @@ namespace AuroraAnalyzer
                     if (!statAlreadyDetected && item.RowDelta == 0)
                     {
                         AddDiff(item, ac.ColumnName, "内容ハッシュ", "カラム値マルチセットハッシュ",
-                            bc.ContentHash.Substring(0, 12) + "...", ac.ContentHash.Substring(0, 12) + "...",
+                            ShortHash(bc.ContentHash), ShortHash(ac.ContentHash),
                             "統計指標不変のデータ更新検出 (同一長/同一件数の値書換)", "注意");
                     }
                 }
@@ -9817,8 +11427,8 @@ namespace AuroraAnalyzer
                     colInPlace = true;
                     hasInPlaceMutation = true;
                     AddDiff(item, ac.ColumnName, "内容ハッシュ", "ユニーク値集合ハッシュ",
-                        bc.DistinctSetHash.Substring(0, 12) + "...", ac.DistinctSetHash.Substring(0, 12) + "...",
-                        string.Format("ユニーク数同一({0:#,##0}種類)だが構成値が変化", ac.DistinctCount), "注意");
+                        ShortHash(bc.DistinctSetHash), ShortHash(ac.DistinctSetHash),
+                        string.Format(CultureInfo.InvariantCulture, "ユニーク数同一({0:#,##0}種類)だが構成値が変化", ac.DistinctCount), "注意");
                 }
 
                 for (int di = prevDiffCount; di < item.ColumnDiffs.Count; di++)
@@ -9910,12 +11520,23 @@ namespace AuroraAnalyzer
                 SnapshotColumn nbc = null, nac = null;
                 bt.Columns.TryGetValue(colName, out nbc);
                 at.Columns.TryGetValue(colName, out nac);
-                bool numHashEqual = nbc != null && nac != null && !string.IsNullOrEmpty(nbc.ContentHash) &&
-                                    string.Equals(nbc.ContentHash, nac.ContentHash, StringComparison.Ordinal);
+                bool bothNumColHash = nbc != null && nac != null &&
+                                      !string.IsNullOrEmpty(nbc.ContentHash) && !string.IsNullOrEmpty(nac.ContentHash);
+                bool numHashEqual = bothNumColHash && string.Equals(nbc.ContentHash, nac.ContentHash, StringComparison.Ordinal);
+                bool pctSampled = bn.Sampled || an.Sampled;
+                if (bn.PrecisionLimited != an.PrecisionLimited)
+                {
+                    AddUnverified(unverified, unverifiedByCol, colName, "数値パーセンタイル(±2^53超過)");
+                }
                 // Percentiles and the outlier rate come from a reservoir sample above 50,000 values, so they
-                // depend on row order. With identical column content they are not differences.
-                bool comparePercentiles = !numHashEqual && !bn.PrecisionLimited && !an.PrecisionLimited;
-                string sampleNote = (bn.Sampled || an.Sampled) ? "（5万件抽出推定）" : "";
+                // depend on row order. With identical column content they are not differences; without column
+                // hashes sampled estimates cannot decide a change on their own.
+                bool comparePercentiles = !numHashEqual && !bn.PrecisionLimited && !an.PrecisionLimited && (!pctSampled || bothNumColHash);
+                if (!numHashEqual && !bn.PrecisionLimited && !an.PrecisionLimited && pctSampled && !bothNumColHash)
+                {
+                    AddUnverified(unverified, unverifiedByCol, colName, "数値パーセンタイル・外れ値率(5万件抽出推定)");
+                }
+                string sampleNote = pctSampled ? "（5万件抽出推定）" : "";
 
                 bool numChanged = false;
                 int prevCnt = item.ColumnDiffs.Count;
@@ -9928,13 +11549,17 @@ namespace AuroraAnalyzer
                     if (bSumX != aSumX)
                     {
                         numChanged = true;
-                        AddDiff(item, colName, "数値統計", "合計値(SUM)", FormatExactDecimal(bSumX), FormatExactDecimal(aSumX), FormatSignedExactDecimal(aSumX - bSumX), "通常");
+                        AddDiff(item, colName, "数値統計", "合計値(SUM)", FormatExactDecimal(bSumX), FormatExactDecimal(aSumX), FormatSignedExactDecimalDiff(aSumX, bSumX), "通常");
                     }
                 }
                 else if (bn.HasSum && an.HasSum && !NumbersNearlyEqual(bn.Sum, an.Sum, 0.005))
                 {
                     numChanged = true;
-                    AddDiff(item, colName, "数値統計", "合計値(SUM)", bn.Sum.ToString("#,##0.##"), an.Sum.ToString("#,##0.##"), FormatSignedDouble(an.Sum - bn.Sum, "0.##"), "通常");
+                    AddDiff(item, colName, "数値統計", "合計値(SUM)", bn.Sum.ToString("#,##0.##", CultureInfo.InvariantCulture), an.Sum.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.Sum - bn.Sum, "0.##"), "通常");
+                }
+                else if (bn.HasSum != an.HasSum)
+                {
+                    AddUnverified(unverified, unverifiedByCol, colName, "合計値(SUM)");
                 }
                 decimal bMinX, aMinX, bMaxX, aMaxX;
                 bool bMinOk = TryParseExactDecimal(bn.MinText, out bMinX);
@@ -9947,14 +11572,14 @@ namespace AuroraAnalyzer
                     {
                         numChanged = true;
                         if (item.RowDelta > 0 && aMinX > bMinX) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
-                        AddDiff(item, colName, "数値統計", "最小値", FormatExactDecimal(bMinX), FormatExactDecimal(aMinX), FormatSignedExactDecimal(aMinX - bMinX), "通常");
+                        AddDiff(item, colName, "数値統計", "最小値", FormatExactDecimal(bMinX), FormatExactDecimal(aMinX), FormatSignedExactDecimalDiff(aMinX, bMinX), "通常");
                     }
                 }
                 else if (!NumbersNearlyEqual(bn.Min, an.Min, 0.005))
                 {
                     numChanged = true;
                     if (item.RowDelta > 0 && an.Min > bn.Min + 0.005) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
-                    AddDiff(item, colName, "数値統計", "最小値", bn.Min.ToString("#,##0.##"), an.Min.ToString("#,##0.##"), FormatSignedDouble(an.Min - bn.Min, "0.##"), "通常");
+                    AddDiff(item, colName, "数値統計", "最小値", bn.Min.ToString("#,##0.##", CultureInfo.InvariantCulture), an.Min.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.Min - bn.Min, "0.##"), "通常");
                 }
                 if (bMaxOk && aMaxOk)
                 {
@@ -9962,74 +11587,79 @@ namespace AuroraAnalyzer
                     {
                         numChanged = true;
                         if (item.RowDelta > 0 && aMaxX < bMaxX) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
-                        AddDiff(item, colName, "数値統計", "最大値", FormatExactDecimal(bMaxX), FormatExactDecimal(aMaxX), FormatSignedExactDecimal(aMaxX - bMaxX), "通常");
+                        AddDiff(item, colName, "数値統計", "最大値", FormatExactDecimal(bMaxX), FormatExactDecimal(aMaxX), FormatSignedExactDecimalDiff(aMaxX, bMaxX), "通常");
                     }
                 }
                 else if (!NumbersNearlyEqual(bn.Max, an.Max, 0.005))
                 {
                     numChanged = true;
                     if (item.RowDelta > 0 && an.Max < bn.Max - 0.005) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
-                    AddDiff(item, colName, "数値統計", "最大値", bn.Max.ToString("#,##0.##"), an.Max.ToString("#,##0.##"), FormatSignedDouble(an.Max - bn.Max, "0.##"), "通常");
+                    AddDiff(item, colName, "数値統計", "最大値", bn.Max.ToString("#,##0.##", CultureInfo.InvariantCulture), an.Max.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.Max - bn.Max, "0.##"), "通常");
                 }
                 if (!NumbersNearlyEqual(bn.Mean, an.Mean, 0.005))
                 {
                     numChanged = true;
-                    AddDiff(item, colName, "数値統計", "平均値", bn.Mean.ToString("#,##0.##"), an.Mean.ToString("#,##0.##"), FormatSignedDouble(an.Mean - bn.Mean, "0.##"), "通常");
+                    AddDiff(item, colName, "数値統計", "平均値", bn.Mean.ToString("#,##0.##", CultureInfo.InvariantCulture), an.Mean.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.Mean - bn.Mean, "0.##"), "通常");
                 }
                 if (comparePercentiles)
                 {
                     if (!NumbersNearlyEqual(bn.Median, an.Median, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "中央値(P50)", bn.Median.ToString("#,##0.##"), an.Median.ToString("#,##0.##"), FormatSignedDouble(an.Median - bn.Median, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "中央値(P50)", bn.Median.ToString("#,##0.##", CultureInfo.InvariantCulture), an.Median.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.Median - bn.Median, "0.##") + sampleNote, "通常");
                     }
                     if (!NumbersNearlyEqual(bn.P25, an.P25, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "P25", bn.P25.ToString("#,##0.##"), an.P25.ToString("#,##0.##"), FormatSignedDouble(an.P25 - bn.P25, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "P25", bn.P25.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P25.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P25 - bn.P25, "0.##") + sampleNote, "通常");
                     }
                     if (!NumbersNearlyEqual(bn.P75, an.P75, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "P75", bn.P75.ToString("#,##0.##"), an.P75.ToString("#,##0.##"), FormatSignedDouble(an.P75 - bn.P75, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "P75", bn.P75.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P75.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P75 - bn.P75, "0.##") + sampleNote, "通常");
                     }
                     if (bn.HasP90 && an.HasP90 && !NumbersNearlyEqual(bn.P90, an.P90, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "P90", bn.P90.ToString("#,##0.##"), an.P90.ToString("#,##0.##"), FormatSignedDouble(an.P90 - bn.P90, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "P90", bn.P90.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P90.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P90 - bn.P90, "0.##") + sampleNote, "通常");
+                    }
+                    else if (bn.HasP90 != an.HasP90)
+                    {
+                        AddUnverified(unverified, unverifiedByCol, colName, "P90");
                     }
                     if (!NumbersNearlyEqual(bn.P95, an.P95, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "P95", bn.P95.ToString("#,##0.##"), an.P95.ToString("#,##0.##"), FormatSignedDouble(an.P95 - bn.P95, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "P95", bn.P95.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P95.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P95 - bn.P95, "0.##") + sampleNote, "通常");
                     }
                     if (!NumbersNearlyEqual(bn.P99, an.P99, 0.005))
                     {
-                        numChanged = true;
-                        AddDiff(item, colName, "数値統計", "P99", bn.P99.ToString("#,##0.##"), an.P99.ToString("#,##0.##"), FormatSignedDouble(an.P99 - bn.P99, "0.##") + sampleNote, "通常");
+                        if (!pctSampled) numChanged = true;
+                        AddDiff(item, colName, "数値統計", "P99", bn.P99.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P99.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P99 - bn.P99, "0.##") + sampleNote, "通常");
                     }
                 }
                 if (!NumbersNearlyEqual(bn.StdDev, an.StdDev, 0.005))
                 {
                     numChanged = true;
-                    AddDiff(item, colName, "数値統計", "標準偏差", bn.StdDev.ToString("#,##0.##"), an.StdDev.ToString("#,##0.##"), FormatSignedDouble(an.StdDev - bn.StdDev, "0.##"), "通常");
+                    AddDiff(item, colName, "数値統計", "標準偏差", bn.StdDev.ToString("#,##0.##", CultureInfo.InvariantCulture), an.StdDev.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.StdDev - bn.StdDev, "0.##"), "通常");
                 }
                 if (bn.HasZeroRate && an.HasZeroRate && !NumbersNearlyEqual(bn.ZeroRate, an.ZeroRate, 1e-6))
                 {
                     numChanged = true;
-                    AddDiff(item, colName, "数値統計", "ゼロ率", bn.ZeroRate.ToString("0.0%"), an.ZeroRate.ToString("0.0%"), FormatSignedPercent(an.ZeroRate - bn.ZeroRate), "通常");
+                    AddDiff(item, colName, "数値統計", "ゼロ率", bn.ZeroRate.ToString("0.0%", CultureInfo.InvariantCulture), an.ZeroRate.ToString("0.0%", CultureInfo.InvariantCulture), FormatSignedPercent(an.ZeroRate - bn.ZeroRate), "通常");
                 }
                 if (bn.HasNegativeRate && an.HasNegativeRate && !NumbersNearlyEqual(bn.NegativeRate, an.NegativeRate, 1e-6))
                 {
                     numChanged = true;
                     string nSev = (an.NegativeRate > bn.NegativeRate + 0.01) ? "注意" : "通常";
-                    AddDiff(item, colName, "数値統計", "負値率", bn.NegativeRate.ToString("0.0%"), an.NegativeRate.ToString("0.0%"), FormatSignedPercent(an.NegativeRate - bn.NegativeRate), nSev);
+                    AddDiff(item, colName, "数値統計", "負値率", bn.NegativeRate.ToString("0.0%", CultureInfo.InvariantCulture), an.NegativeRate.ToString("0.0%", CultureInfo.InvariantCulture), FormatSignedPercent(an.NegativeRate - bn.NegativeRate), nSev);
                 }
                 if (comparePercentiles && !NumbersNearlyEqual(bn.OutlierRate, an.OutlierRate, 1e-6))
                 {
-                    numChanged = true;
-                    string oSev = (an.OutlierRate >= 0.05 && an.OutlierRate > bn.OutlierRate + 0.01) ? "注意" : "通常";
-                    AddDiff(item, colName, "数値統計", "外れ値率", bn.OutlierRate.ToString("0.0%"), an.OutlierRate.ToString("0.0%"), FormatSignedPercent(an.OutlierRate - bn.OutlierRate) + sampleNote, oSev);
+                    if (!pctSampled) numChanged = true;
+                    // Per README: sampled outlier rate deltas are not elevated to the same severity as exact diffs.
+                    string oSev = (!pctSampled && an.OutlierRate >= 0.05 && an.OutlierRate > bn.OutlierRate + 0.01) ? "注意" : "通常";
+                    AddDiff(item, colName, "数値統計", "外れ値率", bn.OutlierRate.ToString("0.0%", CultureInfo.InvariantCulture), an.OutlierRate.ToString("0.0%", CultureInfo.InvariantCulture), FormatSignedPercent(an.OutlierRate - bn.OutlierRate) + sampleNote, oSev);
                 }
 
                 for (int di = prevCnt; di < item.ColumnDiffs.Count; di++) TrackColDiff(diffsByCol, colName, item.ColumnDiffs[di]);
@@ -10092,7 +11722,7 @@ namespace AuroraAnalyzer
             {
                 hasInPlaceMutation = true;
                 AddDiff(item, "-", "内容ハッシュ", "行マルチセットハッシュ",
-                    bt.RowMultisetHash.Substring(0, 12) + "...", at.RowMultisetHash.Substring(0, 12) + "...",
+                    ShortHash(bt.RowMultisetHash), ShortHash(at.RowMultisetHash),
                     "各列の集計は一致するが、行単位の列値組合せが変化 (行間値入替を検出)", "注意");
             }
 
@@ -10393,7 +12023,7 @@ namespace AuroraAnalyzer
                         bool aSxOk = TryParseExactDecimal(anStat.SumText, out aSx);
                         if (bSxOk && aSxOk)
                         {
-                            cc.NumericSumDeltaDisplay = bSx == aSx ? "0" : FormatSignedExactDecimal(aSx - bSx);
+                            cc.NumericSumDeltaDisplay = bSx == aSx ? "0" : FormatSignedExactDecimalDiff(aSx, bSx);
                         }
                         else
                         {
@@ -10437,6 +12067,10 @@ namespace AuroraAnalyzer
                         {
                             cc.ChangeSummary = (bothH ? "値ハッシュ・照合できた統計は一致" : "照合できた統計に変化なし") +
                                 " / 未照合（片側のみ取得）: " + string.Join("、", colUnverified.ToArray());
+                        }
+                        else if (!sameEngine && !string.Equals(bc.InferredType, ac.InferredType, StringComparison.Ordinal))
+                        {
+                            cc.ChangeSummary = bothH ? "統計・値ハッシュは一致（分析版差により型推定は未比較）" : "統計に変化なし（分析版差により型推定は未比較）";
                         }
                         else
                         {
@@ -10574,8 +12208,12 @@ namespace AuroraAnalyzer
                         hasIntrinsicTableChange = true;
                         physicalOrStatsChange = true;
                         AddDiff(item, "-", "インデックス", "INDEXカーディナリティ: " + ai.IndexName,
-                            bi.Cardinality.ToString("#,##0"), ai.Cardinality.ToString("#,##0"),
+                            bi.Cardinality.ToString("#,##0", CultureInfo.InvariantCulture), ai.Cardinality.ToString("#,##0", CultureInfo.InvariantCulture),
                             FormatSignedInt(ai.Cardinality - bi.Cardinality), "通常");
+                    }
+                    else if (unverified != null && bi.HasCardinality != ai.HasCardinality)
+                    {
+                        AddUnverified(unverified, null, "-", "INDEX " + ai.IndexName + " のカーディナリティ");
                     }
                 }
             }
@@ -10686,6 +12324,7 @@ namespace AuroraAnalyzer
         }
 
         private static void CompareTableDeclaredFks(DbTableMetadata bm, DbTableMetadata am, TableComparisonItem item, AnalysisComparisonResult res,
+            Dictionary<string, List<ColumnDiffItem>> diffsByCol, HashSet<string> changedColSet, HashSet<string> schemaChangedColSet, HashSet<string> inPlaceColSet,
             ref bool hasIntrinsicTableChange, ref bool hasSchemaChange, ref bool hasInPlaceMutation)
         {
             Dictionary<string, DbForeignKeyMetadata> bFk = new Dictionary<string, DbForeignKeyMetadata>(StringComparer.OrdinalIgnoreCase);
@@ -10705,16 +12344,32 @@ namespace AuroraAnalyzer
                 if (bf == null && af != null)
                 {
                     hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
-                    string def = string.Format("{0} → {1}.{2}", af.ColumnName, af.ReferencedTableName, af.ReferencedColumnName);
-                    AddDiff(item, af.ColumnName, "外部キー", "FK制約追加: " + af.ConstraintName, "なし", def, "外部キー追加", "注意");
+                    string def = string.Format(CultureInfo.InvariantCulture, "{0} → {1}.{2}", af.ColumnName, af.ReferencedTableName, af.ReferencedColumnName);
+                    ColumnDiffItem df = AddDiff(item, af.ColumnName, "外部キー", "FK制約追加: " + af.ConstraintName, "なし", def, "外部キー追加", "注意");
+                    TrackColDiff(diffsByCol, af.ColumnName, df);
+                    changedColSet.Add(af.ColumnName); schemaChangedColSet.Add(af.ColumnName); inPlaceColSet.Add(af.ColumnName);
                     AddDbSchemaDiff(res, item.TableName, "外部キー制約", af.ConstraintName, "追加", "-", def, "注意", "外部キー制約追加");
                 }
                 else if (bf != null && af == null)
                 {
                     hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
-                    string def = string.Format("{0} → {1}.{2}", bf.ColumnName, bf.ReferencedTableName, bf.ReferencedColumnName);
-                    AddDiff(item, bf.ColumnName, "外部キー", "FK制約削除: " + bf.ConstraintName, def, "なし", "外部キー削除", "警告");
+                    string def = string.Format(CultureInfo.InvariantCulture, "{0} → {1}.{2}", bf.ColumnName, bf.ReferencedTableName, bf.ReferencedColumnName);
+                    ColumnDiffItem df = AddDiff(item, bf.ColumnName, "外部キー", "FK制約削除: " + bf.ConstraintName, def, "なし", "外部キー削除", "警告");
+                    TrackColDiff(diffsByCol, bf.ColumnName, df);
+                    changedColSet.Add(bf.ColumnName); schemaChangedColSet.Add(bf.ColumnName); inPlaceColSet.Add(bf.ColumnName);
                     AddDbSchemaDiff(res, item.TableName, "外部キー制約", bf.ConstraintName, "削除", def, "-", "警告", "外部キー制約削除");
+                }
+                else if (bf != null && af != null &&
+                         (!string.Equals(bf.ReferencedTableName ?? "", af.ReferencedTableName ?? "", StringComparison.Ordinal) ||
+                          !string.Equals(bf.ReferencedColumnName ?? "", af.ReferencedColumnName ?? "", StringComparison.OrdinalIgnoreCase)))
+                {
+                    hasIntrinsicTableChange = true; hasSchemaChange = true; hasInPlaceMutation = true;
+                    string bDef = string.Format(CultureInfo.InvariantCulture, "{0} → {1}.{2}", bf.ColumnName, bf.ReferencedTableName, bf.ReferencedColumnName);
+                    string aDef = string.Format(CultureInfo.InvariantCulture, "{0} → {1}.{2}", af.ColumnName, af.ReferencedTableName, af.ReferencedColumnName);
+                    ColumnDiffItem df = AddDiff(item, af.ColumnName, "外部キー", "FK制約変更: " + af.ConstraintName, bDef, aDef, "参照先変更", "警告");
+                    TrackColDiff(diffsByCol, af.ColumnName, df);
+                    changedColSet.Add(af.ColumnName); schemaChangedColSet.Add(af.ColumnName); inPlaceColSet.Add(af.ColumnName);
+                    AddDbSchemaDiff(res, item.TableName, "外部キー制約", af.ConstraintName, "変更", bDef, aDef, "警告", "外部キー参照先変更");
                 }
             }
         }
@@ -10730,12 +12385,26 @@ namespace AuroraAnalyzer
         private static void CompareWarnings(AnalysisWorkbookSnapshot before, AnalysisWorkbookSnapshot after, AnalysisComparisonResult res)
         {
             if (before.Warnings.Count == 0 && after.Warnings.Count == 0) return;
-            if (before.HasEmbeddedSnapshot != after.HasEmbeddedSnapshot && (before.Warnings.Count == 0 || after.Warnings.Count == 0)) return;
+            if (!before.HasWarningsSheet || !after.HasWarningsSheet) return;
 
             Dictionary<string, SnapshotWarning> bMap = new Dictionary<string, SnapshotWarning>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, SnapshotWarning> aMap = new Dictionary<string, SnapshotWarning>(StringComparer.OrdinalIgnoreCase);
-            foreach (SnapshotWarning w in before.Warnings) bMap[w.Category + "|" + w.TableName + "|" + w.ColumnName] = w;
-            foreach (SnapshotWarning w in after.Warnings) aMap[w.Category + "|" + w.TableName + "|" + w.ColumnName] = w;
+            foreach (SnapshotWarning w in before.Warnings)
+            {
+                string baseKey = w.Category + "|" + w.TableName + "|" + w.ColumnName;
+                string key = baseKey;
+                int dup = 2;
+                while (bMap.ContainsKey(key)) { key = baseKey + "#" + dup.ToString(CultureInfo.InvariantCulture); dup++; }
+                bMap[key] = w;
+            }
+            foreach (SnapshotWarning w in after.Warnings)
+            {
+                string baseKey = w.Category + "|" + w.TableName + "|" + w.ColumnName;
+                string key = baseKey;
+                int dup = 2;
+                while (aMap.ContainsKey(key)) { key = baseKey + "#" + dup.ToString(CultureInfo.InvariantCulture); dup++; }
+                aMap[key] = w;
+            }
 
             HashSet<string> keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string k in aMap.Keys) keys.Add(k);
@@ -10823,7 +12492,7 @@ namespace AuroraAnalyzer
         private static void CompareRelationships(AnalysisWorkbookSnapshot before, AnalysisWorkbookSnapshot after, AnalysisComparisonResult res)
         {
             if (before.Relationships.Count == 0 && after.Relationships.Count == 0) return;
-            if (before.HasEmbeddedSnapshot != after.HasEmbeddedSnapshot && (before.Relationships.Count == 0 || after.Relationships.Count == 0)) return;
+            if (!before.HasRelationshipsSheet || !after.HasRelationshipsSheet) return;
 
             Dictionary<string, SnapshotRelationship> bMap = new Dictionary<string, SnapshotRelationship>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, SnapshotRelationship> aMap = new Dictionary<string, SnapshotRelationship>(StringComparer.OrdinalIgnoreCase);
@@ -10900,15 +12569,16 @@ namespace AuroraAnalyzer
                     item.BeforeFanOutMax = br.FanOutMax; item.AfterFanOutMax = ar.FanOutMax; item.FanOutMaxDelta = fanKnown ? ar.FanOutMax - br.FanOutMax : 0L;
                     item.BeforeRisk = br.RiskLevel; item.AfterRisk = ar.RiskLevel;
 
-                    // Unknown counts are never compared as numbers.
+                    // Unknown counts are never compared as numbers. Rule-derived RiskLevel is compared only within the same engine revision.
+                    bool compareRisk = !res.EngineRevisionDiffers;
                     bool worsened = item.OrphanDelta > 0 ||
                                     item.MatchRateDelta < -0.005 ||
-                                    (ar.RiskLevel.StartsWith("高リスク") && !br.RiskLevel.StartsWith("高リスク")) ||
+                                    (compareRisk && ar.RiskLevel.StartsWith("高リスク") && !br.RiskLevel.StartsWith("高リスク")) ||
                                     (fanKnown && item.FanOutMaxDelta >= Math.Max(50L, br.FanOutMax));
-                    bool improved = item.OrphanDelta < 0 || (!ar.RiskLevel.StartsWith("高リスク") && br.RiskLevel.StartsWith("高リスク"));
+                    bool improved = item.OrphanDelta < 0 || (compareRisk && !ar.RiskLevel.StartsWith("高リスク") && br.RiskLevel.StartsWith("高リスク"));
                     bool anyDiff = item.OrphanDelta != 0 || (countsKnown && !NumbersNearlyEqual(br.MatchRate, ar.MatchRate, 1e-4)) ||
                                    item.FanOutMaxDelta != 0 || (fanKnown && !NumbersNearlyEqual(br.FanOutAvg, ar.FanOutAvg, 0.05)) ||
-                                   !string.Equals(br.RiskLevel, ar.RiskLevel, StringComparison.Ordinal);
+                                   (compareRisk && !string.Equals(br.RiskLevel, ar.RiskLevel, StringComparison.Ordinal));
 
                     if (worsened)
                     {
@@ -10932,7 +12602,7 @@ namespace AuroraAnalyzer
                     if (item.OrphanDelta > 0) nParts.Add(string.Format("孤立FK +{0:#,##0}件増加 (参照整合性破壊注意)", item.OrphanDelta));
                     else if (item.OrphanDelta < 0) nParts.Add(string.Format("孤立FK {0:#,##0}件減少", item.OrphanDelta));
                     if (item.FanOutMaxDelta != 0) nParts.Add(string.Format("最大ファンアウト {0:#,##0}→{1:#,##0} ({2})", br.FanOutMax, ar.FanOutMax, FormatSignedInt(item.FanOutMaxDelta)));
-                    if (!string.IsNullOrEmpty(ar.MaxFanOutKey) && ar.MaxFanOutKey != br.MaxFanOutKey) nParts.Add("最大親キー変化:" + ar.MaxFanOutKey);
+                    if (fanKnown && !string.IsNullOrEmpty(ar.MaxFanOutKey) && ar.MaxFanOutKey != br.MaxFanOutKey) nParts.Add("最大親キー変化:" + ar.MaxFanOutKey);
                     item.Note = nParts.Count > 0 ? string.Join(" / ", nParts.ToArray()) : (string.IsNullOrEmpty(ar.Note) ? "変化なし" : ar.Note);
                 }
                 res.RelationshipComparisons.Add(item);
@@ -10998,8 +12668,8 @@ namespace AuroraAnalyzer
                     ji.RecommendedUsage = aj.RecommendedUsage;
                     int bRank = JMeterSuitRank(bj.Suitability);
                     int aRank = JMeterSuitRank(aj.Suitability);
-                    if (aRank < bRank) { ji.Status = "悪化（要注意）"; ji.HasAlert = true; }
-                    else if (aRank > bRank) { ji.Status = "改善"; }
+                    if (!res.EngineRevisionDiffers && aRank < bRank) { ji.Status = "悪化（要注意）"; ji.HasAlert = true; }
+                    else if (!res.EngineRevisionDiffers && aRank > bRank) { ji.Status = "改善"; }
                     else if (ji.UniqueDelta > 0) { ji.Status = "キー増加"; }
                     else if (ji.UniqueDelta < 0) { ji.Status = "キー減少"; ji.HasAlert = true; }
                     else { ji.Status = "変化なし"; }
@@ -11045,14 +12715,27 @@ namespace AuroraAnalyzer
                         }
                     }
 
-                    // Recent Daily deltas
+                    // Recent Daily deltas: avoid false negative deltas when a rolling 31-day window evicts an older date.
+                    string rollingFloor = null;
+                    if (bd != null && bd.RecentDailyCounts.Count >= 31 && ad.RecentDailyCounts.Count >= 31)
+                    {
+                        List<string> bDays = new List<string>(bd.RecentDailyCounts.Keys); bDays.Sort(StringComparer.Ordinal);
+                        List<string> aDays = new List<string>(ad.RecentDailyCounts.Keys); aDays.Sort(StringComparer.Ordinal);
+                        // Skip an injected historical PeakDay outlier when finding the start of the contiguous 31-day tail.
+                        string bWinStart = bDays.Count > 31 ? bDays[bDays.Count - 31] : bDays[0];
+                        string aWinStart = aDays.Count > 31 ? aDays[aDays.Count - 31] : aDays[0];
+                        rollingFloor = string.CompareOrdinal(bWinStart, aWinStart) >= 0 ? bWinStart : aWinStart;
+                    }
                     HashSet<string> days = new HashSet<string>(StringComparer.Ordinal);
                     if (bd != null) foreach (string d in bd.RecentDailyCounts.Keys) days.Add(d);
                     foreach (string d in ad.RecentDailyCounts.Keys) days.Add(d);
                     foreach (string d in days.OrderBy(x => x, StringComparer.Ordinal))
                     {
-                        long bc = (bd != null && bd.RecentDailyCounts.ContainsKey(d)) ? bd.RecentDailyCounts[d] : 0L;
-                        long ac = ad.RecentDailyCounts.ContainsKey(d) ? ad.RecentDailyCounts[d] : 0L;
+                        bool inB = bd != null && bd.RecentDailyCounts.ContainsKey(d);
+                        bool inA = ad.RecentDailyCounts.ContainsKey(d);
+                        if (rollingFloor != null && !(inB && inA) && string.CompareOrdinal(d, rollingFloor) < 0) continue;
+                        long bc = inB ? bd.RecentDailyCounts[d] : 0L;
+                        long ac = inA ? ad.RecentDailyCounts[d] : 0L;
                         if (bc != ac)
                         {
                             res.TimeSeriesDeltas.Add(MakeTsDelta("日別", tc, d, bc, ac));
@@ -11060,7 +12743,7 @@ namespace AuroraAnalyzer
                     }
 
                     // Hourly deltas (00:00..23:00)
-                    if (ad.HasTimeComponent)
+                    if (ad.HasTimeComponent || (bd != null && bd.HasTimeComponent))
                     {
                         for (int h = 0; h < 24; h++)
                         {
@@ -11235,8 +12918,8 @@ namespace AuroraAnalyzer
                 res.TotalUniqueColumnCount, res.ChangedColumnTotal, res.UnchangedColumnTotal));
 
             string growthTxt = res.HasTotalRowGrowthRate
-                ? string.Format(" ({0})", FormatSignedPercent(res.TotalRowGrowthRate))
-                : "";
+                ? string.Format(CultureInfo.InvariantCulture, " ({0})", FormatSignedPercent(res.TotalRowGrowthRate))
+                : (res.BeforeTotalRows == 0 && res.AfterTotalRows > 0 ? " (開始前0件)" : "");
             string physTxt = res.HasDbPhysicalMeta
                 ? string.Format("、実InnoDB Data {0} KB / Index {1} KB (断片化空き {2} KB)",
                     FormatSignedDouble(res.TotalDataLengthDeltaKB, "0.0"), FormatSignedDouble(res.TotalIndexLengthDeltaKB, "0.0"), FormatSignedDouble(res.TotalDataFreeDeltaKB, "0.0"))
@@ -11277,13 +12960,24 @@ namespace AuroraAnalyzer
                     topAdd.TableName, FormatSignedInt(topAdd.RowDelta), topAdd.BeforeRows, topAdd.AfterRows, FormatSignedDouble(topAdd.InnoDbDeltaKB, "0.0"), aiNote));
             }
 
-            List<TableComparisonItem> inPlaceUpdated = res.UpdatedTables.Where(t => t.PrimaryStatus == "更新（データ更新）" || t.PrimaryStatus == "追加・更新").ToList();
-            if (inPlaceUpdated.Count > 0)
+            List<TableComparisonItem> dataUpdated = res.UpdatedTables.Where(t =>
+                (t.PrimaryStatus == "更新（データ更新）" || t.PrimaryStatus == "追加・更新") &&
+                !(t.ContentHashStatus == "一致" && t.ChangedColumnCount == 0)).ToList();
+            List<TableComparisonItem> physOnlyUpdated = res.UpdatedTables.Where(t =>
+                t.PrimaryStatus == "更新（データ更新）" && t.ContentHashStatus == "一致" && t.ChangedColumnCount == 0).ToList();
+            if (dataUpdated.Count > 0)
             {
-                string names = string.Join(", ", inPlaceUpdated.Take(5).Select(t => "`" + t.TableName + "`").ToArray());
-                res.Insights.Add(string.Format(
+                string names = string.Join(", ", dataUpdated.Take(5).Select(t => "`" + t.TableName + "`").ToArray());
+                res.Insights.Add(string.Format(CultureInfo.InvariantCulture,
                     "【既存レコード更新検出】{0} テーブル（{1}{2}）で既存データの更新を検出しました。Aurora MySQL (InnoDB) では同時 UPDATE による行ロック競合・Undo ログ増加・デッドロック要因となり得るため、負荷試験中の Lock Wait 時間とデッドロック有無を確認してください。",
-                    inPlaceUpdated.Count, names, inPlaceUpdated.Count > 5 ? " 他" : ""));
+                    dataUpdated.Count, names, dataUpdated.Count > 5 ? " 他" : ""));
+            }
+            if (physOnlyUpdated.Count > 0)
+            {
+                string pNames = string.Join(", ", physOnlyUpdated.Take(5).Select(t => "`" + t.TableName + "`").ToArray());
+                res.Insights.Add(string.Format(CultureInfo.InvariantCulture,
+                    "【物理容量・インデックス統計変化】{0} テーブル（{1}{2}）は行データ内容ハッシュは一致していますが、実InnoDB容量（DATA_LENGTH / INDEX_LENGTH / DATA_FREE）またはインデックスのカーディナリティが変化したため更新扱いとしています。",
+                    physOnlyUpdated.Count, pNames, physOnlyUpdated.Count > 5 ? " 他" : ""));
             }
 
             if (res.DeletedTableCount > 0 || res.RowDecreasedCount > 0)
@@ -11348,10 +13042,12 @@ namespace AuroraAnalyzer
 
             if (res.UnchangedTableCount > 0)
             {
-                string basis = res.UsedFullSnapshot ? "行・カラムの値マルチセットハッシュおよび全統計" : "分析ファイル内の統計プロファイル";
-                res.Insights.Add(string.Format(
-                    "【変更なしテーブル・カラム】{0} テーブル（および全テーブル中 {1} カラム）はテスト前後で{2}が完全一致しており、参照専用（マスタ系または未更新領域）と判定されました。テストシナリオで更新想定の対象が含まれていないかご確認ください。",
-                    res.UnchangedTableCount, res.UnchangedColumnTotal, basis));
+                bool anyUnverified = res.UnchangedTables.Any(t => !string.IsNullOrEmpty(t.UnverifiedNote) || (t.ColumnDiffs != null && t.ColumnDiffs.Count > 0));
+                string basis = res.UsedFullSnapshot ? "行・カラムの値マルチセットハッシュおよび照合可能な統計" : "分析ファイル内の統計プロファイル";
+                string matchWord = anyUnverified ? "一致（一部に未照合項目または関連表由来の警告変化あり）" : "完全一致";
+                res.Insights.Add(string.Format(CultureInfo.InvariantCulture,
+                    "【変更なしテーブル・カラム】{0} テーブル（および全テーブル中 {1} カラム）はテスト前後で{2}が{3}しており、参照専用（マスタ系または未更新領域）と判定されました。テストシナリオで更新想定の対象が含まれていないかご確認ください。",
+                    res.UnchangedTableCount, res.UnchangedColumnTotal, basis, matchWord));
             }
         }
 
@@ -11481,6 +13177,26 @@ namespace AuroraAnalyzer
             return (t == "-" || t == "正常") ? "" : t;
         }
 
+        private static string ShortHash(string h)
+        {
+            if (string.IsNullOrEmpty(h)) return "-";
+            return h.Length <= 12 ? h : (h.Substring(0, 12) + "...");
+        }
+
+        private static string FormatSignedExactDecimalDiff(decimal afterVal, decimal beforeVal)
+        {
+            try
+            {
+                return FormatSignedExactDecimal(afterVal - beforeVal);
+            }
+            catch (OverflowException)
+            {
+                double approx = (double)afterVal - (double)beforeVal;
+                if (double.IsInfinity(approx) || double.IsNaN(approx)) return afterVal > beforeVal ? "+超過(decimal範囲外)" : "-超過(decimal範囲外)";
+                return FormatSignedDouble(approx, "0.##") + "（概算）";
+            }
+        }
+
         private static string FormatSignedInt(long v)
         {
             if (v > 0) return "+" + v.ToString("#,##0", CultureInfo.InvariantCulture);
@@ -11532,32 +13248,73 @@ namespace AuroraAnalyzer
             return s;
         }
 
+        private static XmlReaderSettings CreateSafeXmlReaderSettings()
+        {
+            XmlReaderSettings rs = new XmlReaderSettings();
+            rs.DtdProcessing = DtdProcessing.Prohibit;
+            rs.XmlResolver = null;
+            rs.CheckCharacters = false;
+            rs.IgnoreWhitespace = false;
+            rs.MaxCharactersInDocument = 512L * 1024L * 1024L;
+            return rs;
+        }
+
         private static List<string> ReadSharedStrings(ZipArchive zip)
         {
             List<string> list = new List<string>();
             ZipArchiveEntry entry = FindZipEntry(zip, "xl/sharedStrings.xml");
             if (entry == null) return list;
 
-            XmlDocument doc = new XmlDocument();
-            doc.XmlResolver = null;
+            XmlReaderSettings rs = CreateSafeXmlReaderSettings();
             using (Stream s = entry.Open())
+            using (XmlReader xr = XmlReader.Create(s, rs))
             {
-                doc.Load(s);
-            }
-            XmlNamespaceManager nsm = new XmlNamespaceManager(doc.NameTable);
-            nsm.AddNamespace("x", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
-            XmlNodeList sis = doc.SelectNodes("//x:sst/x:si", nsm);
-            if (sis != null)
-            {
-                foreach (XmlNode si in sis)
+                StringBuilder sb = new StringBuilder();
+                bool inSi = false;
+                bool inT = false;
+                int skipPhDepth = -1;
+                while (xr.Read())
                 {
-                    StringBuilder sb = new StringBuilder();
-                    XmlNodeList ts = si.SelectNodes(".//x:t", nsm);
-                    if (ts != null)
+                    if (xr.NodeType == XmlNodeType.Element)
                     {
-                        foreach (XmlNode t in ts) sb.Append(t.InnerText);
+                        if (skipPhDepth >= 0) continue;
+                        if (xr.LocalName == "si")
+                        {
+                            sb.Length = 0;
+                            if (xr.IsEmptyElement) { list.Add(""); inSi = false; }
+                            else { inSi = true; }
+                        }
+                        else if (inSi && xr.LocalName == "rPh" && !xr.IsEmptyElement)
+                        {
+                            // Skip Excel Japanese phonetic (furigana) runs so cell text is not corrupted.
+                            skipPhDepth = xr.Depth;
+                        }
+                        else if (inSi && xr.LocalName == "t" && !xr.IsEmptyElement)
+                        {
+                            inT = true;
+                        }
                     }
-                    list.Add(DecodeOoxmlText(sb.ToString()));
+                    else if (xr.NodeType == XmlNodeType.EndElement)
+                    {
+                        if (skipPhDepth >= 0)
+                        {
+                            if (xr.Depth == skipPhDepth && xr.LocalName == "rPh") skipPhDepth = -1;
+                            continue;
+                        }
+                        if (xr.LocalName == "t") inT = false;
+                        else if (xr.LocalName == "si" && inSi)
+                        {
+                            list.Add(DecodeOoxmlText(sb.ToString()));
+                            inSi = false;
+                            inT = false;
+                        }
+                    }
+                    else if (inT && skipPhDepth < 0 &&
+                             (xr.NodeType == XmlNodeType.Text || xr.NodeType == XmlNodeType.CDATA ||
+                              xr.NodeType == XmlNodeType.Whitespace || xr.NodeType == XmlNodeType.SignificantWhitespace))
+                    {
+                        sb.Append(xr.Value);
+                    }
                 }
             }
             return list;
@@ -11573,46 +13330,42 @@ namespace AuroraAnalyzer
                 throw new InvalidDataException("有効なExcelブック構造 (xl/workbook.xml) が見つかりません。");
             }
 
+            XmlReaderSettings rs = CreateSafeXmlReaderSettings();
             Dictionary<string, string> relMap = new Dictionary<string, string>(StringComparer.Ordinal);
-            XmlDocument relDoc = new XmlDocument();
-            relDoc.XmlResolver = null;
-            using (Stream s = relEntry.Open()) { relDoc.Load(s); }
-            foreach (XmlNode rn in relDoc.GetElementsByTagName("Relationship"))
+            using (Stream s = relEntry.Open())
+            using (XmlReader xr = XmlReader.Create(s, rs))
             {
-                if (rn.Attributes == null) continue;
-                XmlAttribute idAttr = rn.Attributes["Id"];
-                XmlAttribute tgtAttr = rn.Attributes["Target"];
-                if (idAttr != null && tgtAttr != null)
+                while (xr.Read())
                 {
-                    string tgt = tgtAttr.Value.Replace('\\', '/');
-                    if (tgt.StartsWith("/")) tgt = tgt.TrimStart('/');
-                    else
+                    if (xr.NodeType != XmlNodeType.Element || xr.LocalName != "Relationship") continue;
+                    string idVal = xr.GetAttribute("Id");
+                    string tgtVal = xr.GetAttribute("Target");
+                    if (!string.IsNullOrEmpty(idVal) && !string.IsNullOrEmpty(tgtVal))
                     {
-                        while (tgt.StartsWith("./")) tgt = tgt.Substring(2);
-                        if (!tgt.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)) tgt = "xl/" + tgt;
+                        string tgt = tgtVal.Replace('\\', '/');
+                        if (tgt.StartsWith("/")) tgt = tgt.TrimStart('/');
+                        else
+                        {
+                            while (tgt.StartsWith("./")) tgt = tgt.Substring(2);
+                            if (!tgt.StartsWith("xl/", StringComparison.OrdinalIgnoreCase)) tgt = "xl/" + tgt;
+                        }
+                        relMap[idVal] = tgt;
                     }
-                    relMap[idAttr.Value] = tgt;
                 }
             }
 
-            XmlDocument wbDoc = new XmlDocument();
-            wbDoc.XmlResolver = null;
-            using (Stream s = wbEntry.Open()) { wbDoc.Load(s); }
-            XmlNamespaceManager nsm = new XmlNamespaceManager(wbDoc.NameTable);
-            nsm.AddNamespace("x", "http://schemas.openxmlformats.org/spreadsheetml/2006/main");
-            nsm.AddNamespace("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships");
-            XmlNodeList sheets = wbDoc.SelectNodes("//x:sheets/x:sheet", nsm);
-            if (sheets != null)
+            using (Stream s = wbEntry.Open())
+            using (XmlReader xr = XmlReader.Create(s, rs))
             {
-                foreach (XmlNode sh in sheets)
+                while (xr.Read())
                 {
-                    if (sh.Attributes == null) continue;
-                    XmlAttribute nameAttr = sh.Attributes["name"];
-                    XmlAttribute ridAttr = sh.Attributes["id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"];
-                    if (ridAttr == null) ridAttr = sh.Attributes["r:id"];
-                    if (nameAttr != null && ridAttr != null && relMap.ContainsKey(ridAttr.Value))
+                    if (xr.NodeType != XmlNodeType.Element || xr.LocalName != "sheet") continue;
+                    string nameVal = xr.GetAttribute("name");
+                    string ridVal = xr.GetAttribute("id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships");
+                    if (string.IsNullOrEmpty(ridVal)) ridVal = xr.GetAttribute("r:id");
+                    if (!string.IsNullOrEmpty(nameVal) && !string.IsNullOrEmpty(ridVal) && relMap.ContainsKey(ridVal))
                     {
-                        map[nameAttr.Value] = relMap[ridAttr.Value];
+                        map[nameVal] = relMap[ridVal];
                     }
                 }
             }
@@ -11639,9 +13392,7 @@ namespace AuroraAnalyzer
             ZipArchiveEntry entry = FindZipEntry(zip, partPath);
             if (entry == null) return rows;
 
-            XmlReaderSettings settings = new XmlReaderSettings();
-            settings.DtdProcessing = DtdProcessing.Prohibit;
-            settings.IgnoreWhitespace = false;
+            XmlReaderSettings settings = CreateSafeXmlReaderSettings();
 
             using (Stream s = entry.Open())
             using (XmlReader xr = XmlReader.Create(s, settings))
@@ -11658,12 +13409,16 @@ namespace AuroraAnalyzer
                         {
                             int rIdx = lastRowIndex + 1;
                             string rAttr = xr.GetAttribute("r");
-                            if (!string.IsNullOrEmpty(rAttr)) int.TryParse(rAttr, out rIdx);
+                            int parsedR;
+                            if (!string.IsNullOrEmpty(rAttr) && int.TryParse(rAttr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedR) && parsedR > 0)
+                            {
+                                rIdx = parsedR;
+                            }
+                            if (maxRows > 0 && rIdx > maxRows) break;
                             while (rows.Count < rIdx - 1)
                             {
                                 rows.Add(new Dictionary<int, string>());
                             }
-                            if (maxRows > 0 && rIdx > maxRows) break;
                             currentRow = new Dictionary<int, string>();
                             rows.Add(currentRow);
                             lastRowIndex = rIdx;
@@ -11701,11 +13456,17 @@ namespace AuroraAnalyzer
             {
                 bool inV = false;
                 bool inT = false;
+                int skipPhDepth = -1;
                 while (sub.Read())
                 {
                     if (sub.NodeType == XmlNodeType.Element)
                     {
-                        if (sub.LocalName == "v" && !sub.IsEmptyElement)
+                        if (skipPhDepth >= 0) continue;
+                        if (sub.LocalName == "rPh" && !sub.IsEmptyElement)
+                        {
+                            skipPhDepth = sub.Depth;
+                        }
+                        else if (sub.LocalName == "v" && !sub.IsEmptyElement)
                         {
                             inV = true;
                             if (vSb == null) vSb = new StringBuilder();
@@ -11718,13 +13479,19 @@ namespace AuroraAnalyzer
                     }
                     else if (sub.NodeType == XmlNodeType.EndElement)
                     {
+                        if (skipPhDepth >= 0)
+                        {
+                            if (sub.Depth == skipPhDepth && sub.LocalName == "rPh") skipPhDepth = -1;
+                            continue;
+                        }
                         if (sub.LocalName == "v") inV = false;
                         else if (sub.LocalName == "t") inT = false;
                     }
-                    else if (sub.NodeType == XmlNodeType.Text ||
-                             sub.NodeType == XmlNodeType.CDATA ||
-                             sub.NodeType == XmlNodeType.SignificantWhitespace ||
-                             sub.NodeType == XmlNodeType.Whitespace)
+                    else if (skipPhDepth < 0 &&
+                             (sub.NodeType == XmlNodeType.Text ||
+                              sub.NodeType == XmlNodeType.CDATA ||
+                              sub.NodeType == XmlNodeType.SignificantWhitespace ||
+                              sub.NodeType == XmlNodeType.Whitespace))
                     {
                         if (inV) vSb.Append(sub.Value);
                         else if (inT) inlineSb.Append(sub.Value);
@@ -11766,8 +13533,15 @@ namespace AuroraAnalyzer
         private static long ParseLong(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return 0;
+            string t = s.Trim();
+            long lv;
+            if (long.TryParse(t, NumberStyles.Integer | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out lv))
+            {
+                return lv;
+            }
             double d;
-            if (double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+            if (double.TryParse(t, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out d) &&
+                !double.IsNaN(d) && !double.IsInfinity(d) && d >= long.MinValue && d <= long.MaxValue)
             {
                 return (long)Math.Round(d);
             }
@@ -11946,6 +13720,9 @@ namespace AuroraAnalyzer
             int iJm = GetColIdx(map, "JMeter並列適性");
             int iWarnCnt = GetColIdx(map, "警告数");
             int iWarn = GetColIdx(map, "警告・注意点");
+            int iActData = GetColIdx(map, "実Data(KB)");
+            int iActIdx = GetColIdx(map, "実Index(KB)");
+            int iActFree = GetColIdx(map, "断片化空き(KB)");
 
             for (int r = hdrIdx + 1; r < rows.Count; r++)
             {
@@ -11953,7 +13730,9 @@ namespace AuroraAnalyzer
                 if (IsRowEmptyOrPlaceholder(row)) break;
                 string c1 = GetCell(row, 1).Trim();
                 string tblName = GetCell(row, iTbl).Trim();
-                if (string.IsNullOrEmpty(tblName) || c1.StartsWith("合計", StringComparison.Ordinal) || tblName == "合計" || tblName.StartsWith("合計", StringComparison.Ordinal)) break;
+                bool isFooterRow = c1 == "合計" || c1 == "全体集計" || c1.StartsWith("合計 ", StringComparison.Ordinal) || c1.StartsWith("合計(", StringComparison.Ordinal) ||
+                                   tblName == "合計" || tblName == "全体集計" || (string.IsNullOrEmpty(c1) && tblName.StartsWith("合計", StringComparison.Ordinal));
+                if (string.IsNullOrEmpty(tblName) || isFooterRow) break;
 
                 SnapshotTable st = new SnapshotTable();
                 st.TableName = tblName;
@@ -11977,6 +13756,22 @@ namespace AuroraAnalyzer
                 if (iWarnCnt > 0) st.WarningCount = (int)ParseLong(GetCell(row, iWarnCnt));
                 string warnRaw = GetCell(row, iWarn).Trim();
                 st.WarningSummary = (warnRaw == "正常" || warnRaw == "-") ? "" : warnRaw;
+                if (iActData > 0)
+                {
+                    double dk, ik = 0.0, fk = 0.0;
+                    if (TryParseFormattedNumber(GetCell(row, iActData), out dk))
+                    {
+                        if (iActIdx > 0) TryParseFormattedNumber(GetCell(row, iActIdx), out ik);
+                        if (iActFree > 0) TryParseFormattedNumber(GetCell(row, iActFree), out fk);
+                        DbTableMetadata dm = new DbTableMetadata();
+                        dm.HasMetadata = true;
+                        dm.TableName = tblName;
+                        dm.DataLength = (long)Math.Round(dk * 1024.0);
+                        dm.IndexLength = (long)Math.Round(ik * 1024.0);
+                        dm.DataFree = (long)Math.Round(fk * 1024.0);
+                        st.DbMeta = dm;
+                    }
+                }
 
                 if (!snap.Tables.ContainsKey(st.TableName))
                 {
@@ -12115,7 +13910,17 @@ namespace AuroraAnalyzer
                 if (iDetail > 0)
                 {
                     sc.DetailStatsSummary = GetCell(row, iDetail).Trim();
+                    if (sc.DetailStatsSummary.IndexOf("P95長は", StringComparison.Ordinal) >= 0 &&
+                        sc.DetailStatsSummary.IndexOf("抽出の推定", StringComparison.Ordinal) >= 0)
+                    {
+                        sc.P95ByteLenSampled = true;
+                    }
                 }
+                if (GetCell(row, iP95B).IndexOf("抽出推定", StringComparison.Ordinal) >= 0)
+                {
+                    sc.P95ByteLenSampled = true;
+                }
+                if (sc.DistinctCapped) sc.HasFreqStats = false;
                 string aRaw = GetCell(row, iAlert).Trim();
                 sc.AlertNote = (aRaw == "正常" || aRaw == "-") ? "" : aRaw;
 
@@ -12184,6 +13989,7 @@ namespace AuroraAnalyzer
             int iZero = GetColIdx(map, "ゼロ率");
             int iNeg = GetColIdx(map, "負値率");
             int iOut = GetColIdx(map, "外れ値率");
+            int iMethod = GetColIdx(map, "算出方法");
 
             for (int r = hdrIdx + 1; r < rows.Count; r++)
             {
@@ -12199,10 +14005,20 @@ namespace AuroraAnalyzer
                 SnapshotNumericStats ns = new SnapshotNumericStats();
                 ns.ColumnName = colName;
                 ns.NonNullCount = ParseLong(GetCell(row, iCnt));
-                ns.Min = ParseDouble(GetCell(row, iMin));
+                string rawMinCell = GetCell(row, iMin).Trim();
+                string rawMaxCell = GetCell(row, iMax).Trim();
+                ns.Min = ParseDouble(rawMinCell);
+                decimal exactMinProbe, exactMaxProbe;
+                if (TryParseExactDecimal(rawMinCell, out exactMinProbe)) ns.MinText = exactMinProbe.ToString(CultureInfo.InvariantCulture);
+                if (TryParseExactDecimal(rawMaxCell, out exactMaxProbe)) ns.MaxText = exactMaxProbe.ToString(CultureInfo.InvariantCulture);
                 // Percentiles shown as 未算出 (integers beyond 2^53) are not compared.
                 double p25Probe;
                 ns.PrecisionLimited = iP25 > 0 && !string.IsNullOrWhiteSpace(GetCell(row, iP25)) && !TryParseFormattedNumber(GetCell(row, iP25), out p25Probe);
+                if (iMethod > 0)
+                {
+                    string meth = GetCell(row, iMethod);
+                    if (meth.IndexOf("抽出", StringComparison.Ordinal) >= 0) ns.Sampled = true;
+                }
                 ns.P25 = ParseDouble(GetCell(row, iP25));
                 ns.Median = ParseDouble(GetCell(row, iMed));
                 ns.Mean = ParseDouble(GetCell(row, iMean));
@@ -12210,7 +14026,7 @@ namespace AuroraAnalyzer
                 if (iP90 > 0) { ns.HasP90 = true; ns.P90 = ParseDouble(GetCell(row, iP90)); }
                 ns.P95 = ParseDouble(GetCell(row, iP95));
                 ns.P99 = ParseDouble(GetCell(row, iP99));
-                ns.Max = ParseDouble(GetCell(row, iMax));
+                ns.Max = ParseDouble(rawMaxCell);
                 ns.StdDev = ParseDouble(GetCell(row, iStd));
                 if (iZero > 0) { ns.HasZeroRate = true; ns.ZeroRate = ParseDouble(GetCell(row, iZero)); }
                 if (iNeg > 0) { ns.HasNegativeRate = true; ns.NegativeRate = ParseDouble(GetCell(row, iNeg)); }
@@ -12294,12 +14110,12 @@ namespace AuroraAnalyzer
                 string cStr = GetCell(row, iC).Trim();
                 if (string.IsNullOrEmpty(pStr) || string.IsNullOrEmpty(cStr)) break;
 
-                string[] pp = pStr.Split('.');
-                string[] cp = cStr.Split('.');
-                if (pp.Length < 2 || cp.Length < 2) continue;
+                int pDot = pStr.LastIndexOf('.');
+                int cDot = cStr.LastIndexOf('.');
+                if (pDot <= 0 || pDot >= pStr.Length - 1 || cDot <= 0 || cDot >= cStr.Length - 1) continue;
                 SnapshotRelationship sr = new SnapshotRelationship();
-                sr.ParentTable = pp[0]; sr.ParentColumn = pp[1];
-                sr.ChildTable = cp[0]; sr.ChildColumn = cp[1];
+                sr.ParentTable = pStr.Substring(0, pDot); sr.ParentColumn = pStr.Substring(pDot + 1);
+                sr.ChildTable = cStr.Substring(0, cDot); sr.ChildColumn = cStr.Substring(cDot + 1);
                 sr.ParentDistinctCount = ParseLong(GetCell(row, iPd));
                 sr.ChildNonNullRows = ParseLong(GetCell(row, iCn));
                 double rateProbe;
@@ -12388,8 +14204,7 @@ namespace AuroraAnalyzer
         {
             return new BackgroundTaskHandle<MySqlQueryResult>(delegate(Action<string> emit)
             {
-                if (cancelState != null) cancelState.ThrowIfCancelled();
-                return client.ExecuteQuery(sql);
+                return client.ExecuteQuery(sql, cancelState);
             });
         }
 
@@ -12541,14 +14356,15 @@ function Parse-A5ConnectionString {
     $server   = Get-FirstKey $kv @('ServerName', 'Server', 'Host', 'HostName', 'DataSource', 'Data Source')
     $portStr  = Get-FirstKey $kv @('Port', 'ServerPort') '3306'
     $port     = 3306
-    [void][int]::TryParse($portStr, [ref]$port)
+    $parsedPort = 0
+    if ([int]::TryParse($portStr, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) { $port = $parsedPort }
     $database = Get-FirstKey $kv @('Database', 'DatabaseName', 'Initial Catalog', 'Schema', 'InitialSchemaName')
     $user     = Get-FirstKey $kv @('UserName', 'User', 'User ID', 'UID', 'User_Name')
 
     # The export omits credentials. A mask or password in a DB list is never a login password.
     $rawPass = Get-FirstKey $kv @('Password', 'Pwd')
     $passIsEncrypted = $false
-    if (($SourceFile -and $rawPass) -or $rawPass.Length -gt 80 -or $rawPass -match '^[0-9A-Fa-f]{40,}$' -or $ExtraParams.ContainsKey('Password')) {
+    if (($SourceFile -and $rawPass) -or $rawPass.Length -gt 80 -or $rawPass -match '^[0-9A-Fa-f]{40,}$' -or $ExtraParams.ContainsKey('Password') -or $ExtraParams.ContainsKey('Pwd')) {
         $passIsEncrypted = $true
         $rawPass = ''
     }
@@ -12562,7 +14378,8 @@ function Parse-A5ConnectionString {
         '__SSHPort', '__SSH_Port', '__SSH2Port', 'SSHPort', 'SSH2Port', 'SSHTunnelPort'
     ) '22'
     $sshPort = 22
-    [void][int]::TryParse($sshPortStr, [ref]$sshPort)
+    $parsedSshPort = 0
+    if ([int]::TryParse($sshPortStr, [ref]$parsedSshPort) -and $parsedSshPort -ge 1 -and $parsedSshPort -le 65535) { $sshPort = $parsedSshPort }
 
     $sshUser = Get-FirstKey $kv @(
         '__SSHUser', '__SSHUserName', '__SSH_User', '__SSH2User',
@@ -12819,11 +14636,22 @@ function Read-ExportProgress {
             }
         }
 
+        $manifestPort = 0
+        if ($obj.Version -ge 2) {
+            if ($null -eq $obj.PSObject.Properties['Port'] -or $null -eq $obj.Port) {
+                throw '進捗記録 (v2) に Port がありません。'
+            }
+            $manifestPort = [int]$obj.Port
+            if ($manifestPort -lt 1 -or $manifestPort -gt 65535) {
+                throw '進捗記録 (v2) の Port が不正です。'
+            }
+        }
+
         return @{
             Version         = if ($null -ne $obj.PSObject.Properties['Version']) { [int]$obj.Version } else { 1 }
             Database        = if ($null -ne $obj.PSObject.Properties['Database']) { [string]$obj.Database } else { '' }
             ServerName      = if ($null -ne $obj.PSObject.Properties['ServerName']) { [string]$obj.ServerName } else { '' }
-            Port            = if ($obj.Version -ge 2) { [int]$obj.Port } else { 0 }
+            Port            = $manifestPort
             MaxRowsPerTable = if ($null -ne $obj.PSObject.Properties['MaxRowsPerTable']) { [int]$obj.MaxRowsPerTable } else { 0 }
             StartedAt       = if ($null -ne $obj.PSObject.Properties['StartedAt']) { [string]$obj.StartedAt } else { '' }
             UpdatedAt       = if ($null -ne $obj.PSObject.Properties['UpdatedAt']) { [string]$obj.UpdatedAt } else { '' }
@@ -12867,7 +14695,7 @@ function Save-ExportProgress {
         [IO.File]::WriteAllText($tmpPath, $json)
         [AuroraAnalyzer.AtomicFile]::Publish($tmpPath, $progPath)
     }
-    finally { [IO.File]::Delete($tmpPath) }
+    finally { try { if ([IO.File]::Exists($tmpPath)) { [IO.File]::Delete($tmpPath) } } catch { } }
 }
 
 function Get-ExportFolderResumeSummary {
@@ -12897,7 +14725,9 @@ function Get-ExportFolderResumeSummary {
 function Get-TcpListenerOwnerPid {
     param([int]$Port)
     try {
-        $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::', '::1' })
+        $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0' })
+        $loopback = @($listeners | Where-Object { $_.LocalAddress -eq '127.0.0.1' })
+        if ($loopback.Count -gt 0) { return [int]$loopback[0].OwningProcess }
         if ($listeners.Count -gt 0) { return [int]$listeners[0].OwningProcess }
     }
     catch { }
@@ -12930,7 +14760,8 @@ function New-SshTunnelArgumentList {
     $argList.Add('ServerAliveCountMax=3')
     if (-not [string]::IsNullOrWhiteSpace($KnownHostsFile)) {
         $argList.Add('-o')
-        $argList.Add("UserKnownHostsFile=$KnownHostsFile")
+        $khOpt = if ($KnownHostsFile -match '\s') { "UserKnownHostsFile=""$KnownHostsFile""" } else { "UserKnownHostsFile=$KnownHostsFile" }
+        $argList.Add($khOpt)
         $argList.Add('-o')
         $argList.Add('GlobalKnownHostsFile=none')
         $argList.Add('-o')
@@ -12982,113 +14813,144 @@ function Start-SshPortForward {
         throw "known_hosts ファイルが見つかりません: $KnownHostsFile"
     }
 
-    $localPort = Get-FreeLocalTcpPort
-    $tempAskPass = $null
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $localPort = Get-FreeLocalTcpPort
+        $tempAskPass = $null
 
-    $argList = New-Object System.Collections.Generic.List[string]
-    foreach ($a in (New-SshTunnelArgumentList -LocalPort $localPort -RemoteDbHost $RemoteDbHost -RemoteDbPort $RemoteDbPort -SshPort $SshPort -SshKeyPath $SshKeyPath -KnownHostsFile $KnownHostsFile)) {
-        $argList.Add($a)
-    }
+        $argList = New-Object System.Collections.Generic.List[string]
+        foreach ($a in (New-SshTunnelArgumentList -LocalPort $localPort -RemoteDbHost $RemoteDbHost -RemoteDbPort $RemoteDbPort -SshPort $SshPort -SshKeyPath $SshKeyPath -KnownHostsFile $KnownHostsFile)) {
+            $argList.Add($a)
+        }
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $sshExe
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardError = $true
-    $psi.RedirectStandardOutput = $true
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $sshExe
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardError = $true
+        $psi.RedirectStandardOutput = $true
 
-    if (-not [string]::IsNullOrEmpty($SshPassphrase)) {
-        # Safe temporary askpass helper using delayed expansion so special shell chars (& | < > ^ % !) are never interpreted
-        $tempAskPass = Join-Path ([System.IO.Path]::GetTempPath()) ("a5_askpass_" + [Guid]::NewGuid().ToString('N') + ".cmd")
-        Set-Content -LiteralPath $tempAskPass -Value "@echo off`r`nsetlocal EnableDelayedExpansion`r`necho(!A5_SSH_SECRET!" -Encoding Ascii
-        $psi.EnvironmentVariables['A5_SSH_SECRET'] = $SshPassphrase
-        $psi.EnvironmentVariables['SSH_ASKPASS'] = $tempAskPass
-        $psi.EnvironmentVariables['SSH_ASKPASS_REQUIRE'] = 'force'
-        $psi.EnvironmentVariables['DISPLAY'] = ':0'
-    }
-    else {
-        $argList.Add('-o')
-        $argList.Add('BatchMode=yes')
-    }
+        if (-not [string]::IsNullOrEmpty($SshPassphrase)) {
+            # Safe temporary askpass helper using delayed expansion so special shell chars (& | < > ^ % !) are never interpreted
+            $tempAskPass = Join-Path ([System.IO.Path]::GetTempPath()) ("a5_askpass_" + [Guid]::NewGuid().ToString('N') + ".cmd")
+            Set-Content -LiteralPath $tempAskPass -Value "@echo off`r`nsetlocal EnableDelayedExpansion`r`necho(!A5_SSH_SECRET!" -Encoding Ascii
+            $psi.EnvironmentVariables['A5_SSH_SECRET'] = $SshPassphrase
+            $psi.EnvironmentVariables['SSH_ASKPASS'] = $tempAskPass
+            $psi.EnvironmentVariables['SSH_ASKPASS_REQUIRE'] = 'force'
+            $psi.EnvironmentVariables['DISPLAY'] = ':0'
+        }
+        else {
+            $argList.Add('-o')
+            $argList.Add('BatchMode=yes')
+        }
 
-    $argList.Add("${SshUser}@${SshHost}")
+        $argList.Add('--')
+        $argList.Add("${SshUser}@${SshHost}")
 
-    # Safely quote arguments containing spaces
-    $quotedArgs = @()
-    foreach ($a in $argList) {
-        if ($a -match '\s') { $quotedArgs += ('"' + ($a -replace '"', '\"') + '"') }
-        else { $quotedArgs += $a }
-    }
-    $psi.Arguments = ($quotedArgs -join ' ')
+        # Safely quote arguments containing spaces or quotes (CommandLineToArgvW rules)
+        $quotedArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($a in $argList) {
+            if ($a -match '[\s"]') {
+                $escaped = ($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+                $quotedArgs.Add('"' + $escaped + '"')
+            }
+            else {
+                $quotedArgs.Add($a)
+            }
+        }
+        $psi.Arguments = ($quotedArgs -join ' ')
 
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    [void]$proc.Start()
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
 
-    # Drain stdout/stderr asynchronously in C# so long-running ssh.exe never deadlocks on full pipe buffers
-    $drain = New-Object AuroraAnalyzer.ProcessOutputDrain
-    $drain.Attach($proc)
+        # Drain stdout/stderr asynchronously in C# so long-running ssh.exe never deadlocks on full pipe buffers
+        $drain = New-Object AuroraAnalyzer.ProcessOutputDrain
+        $drain.Attach($proc)
 
-    $cancelReg = if ($null -ne $CancelState) { $CancelState.RegisterProcessKill($proc) } else { $null }
+        $cancelReg = if ($null -ne $CancelState) { $CancelState.RegisterProcessKill($proc) } else { $null }
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $ready = $false
-    try {
-        while ((Get-Date) -lt $deadline) {
-            if ($null -ne $PumpCallback) { & $PumpCallback }
-            if ($null -ne $CancelState -and $CancelState.IsCancelled) {
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $ready = $false
+        $retryPortCollision = $false
+        try {
+            while ((Get-Date) -lt $deadline) {
+                if ($null -ne $PumpCallback) { & $PumpCallback }
+                if ($null -ne $CancelState -and $CancelState.IsCancelled) {
+                    try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+                    $CancelState.ThrowIfCancelled()
+                }
+                if ($proc.HasExited) {
+                    try { $proc.WaitForExit() } catch { }
+                    $errText = $drain.GetStderrText()
+                    if ($attempt -lt $maxAttempts -and $errText -match '(?i)(address already in use|cannot listen to port|bind\s*[\[:].*(failed|already in use|permission denied))') {
+                        $retryPortCollision = $true
+                        break
+                    }
+                    throw "SSHトンネルの確立に失敗しました (終了コード $($proc.ExitCode)): $errText"
+                }
+                $probe = New-Object System.Net.Sockets.TcpClient
+                $connected = $false
+                $iar = $null
+                try {
+                    $iar = $probe.BeginConnect('127.0.0.1', $localPort, $null, $null)
+                    if ($iar.AsyncWaitHandle.WaitOne(120)) {
+                        $probe.EndConnect($iar)
+                        $connected = $true
+                    }
+                }
+                catch { }
+                finally {
+                    try { if ($null -ne $iar -and $null -ne $iar.AsyncWaitHandle) { $iar.AsyncWaitHandle.Close() } } catch { }
+                    try { $probe.Close() } catch { }
+                }
+                if ($connected) {
+                    # The listener must belong to this ssh process (another process may have taken the port
+                    # after it was probed free), ssh must still run, and stderr must not report a failure.
+                    $errSoFar = $drain.GetStderrText()
+                    if ($proc.HasExited -or $errSoFar -match '(?i)(bind(\s*\[|\s*:|:\s*Address| failed)|cannot listen to port|could not request local forwarding|address already in use|port forwarding failed|permission denied)') {
+                        Start-Sleep -Milliseconds 80
+                        continue
+                    }
+                    $owner = Get-TcpListenerOwnerPid -Port $localPort
+                    if ($null -eq $owner -or $owner -eq $proc.Id) {
+                        $ready = $true
+                        break
+                    }
+                    if ($attempt -lt $maxAttempts) {
+                        $retryPortCollision = $true
+                        break
+                    }
+                    throw "ローカルポート 127.0.0.1:$localPort を別のプロセス (PID $owner) が待ち受けています。SSHトンネルを確立できません。"
+                }
+                Start-Sleep -Milliseconds 80
+            }
+
+            if ($retryPortCollision) {
+                if ($null -ne $cancelReg) { try { $cancelReg.Dispose() } catch { } }
                 try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
-                $CancelState.ThrowIfCancelled()
+                try { $proc.Dispose() } catch { }
+                continue
             }
-            if ($proc.HasExited) {
-                try { $proc.WaitForExit() } catch { }
-                $errText = $drain.GetStderrText()
-                throw "SSHトンネルの確立に失敗しました (終了コード $($proc.ExitCode)): $errText"
-            }
-            $probe = New-Object System.Net.Sockets.TcpClient
-            $connected = $false
-            try {
-                $iar = $probe.BeginConnect('127.0.0.1', $localPort, $null, $null)
-                if ($iar.AsyncWaitHandle.WaitOne(120)) {
-                    $probe.EndConnect($iar)
-                    $connected = $true
-                }
-            }
-            catch { }
-            finally { $probe.Close() }
-            if ($connected) {
-                # The listener must belong to this ssh process (another process may have taken the port
-                # after it was probed free), ssh must still run, and stderr must not report a failure.
-                $errSoFar = $drain.GetStderrText()
-                if ($proc.HasExited -or $errSoFar -match '(?i)(bind|could not request local forwarding|address already in use|port forwarding failed|permission denied)') {
-                    continue
-                }
-                $owner = Get-TcpListenerOwnerPid -Port $localPort
-                if ($null -eq $owner -or $owner -eq $proc.Id) {
-                    $ready = $true
-                    break
-                }
-                throw "ローカルポート 127.0.0.1:$localPort を別のプロセス (PID $owner) が待ち受けています。SSHトンネルを確立できません。"
-            }
-            Start-Sleep -Milliseconds 80
-        }
 
-        if (-not $ready) {
-            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
-            $errText = $drain.GetStderrText()
-            $errDetail = if ([string]::IsNullOrWhiteSpace($errText)) { '' } else { " ($errText)" }
-            throw "SSHトンネル待機タイムアウト (${TimeoutSeconds}秒): ${SshUser}@${SshHost}:${SshPort} -> ${RemoteDbHost}:${RemoteDbPort}$errDetail"
+            if (-not $ready) {
+                try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+                $errText = $drain.GetStderrText()
+                $errDetail = if ([string]::IsNullOrWhiteSpace($errText)) { '' } else { " ($errText)" }
+                throw "SSHトンネル待機タイムアウト (${TimeoutSeconds}秒): ${SshUser}@${SshHost}:${SshPort} -> ${RemoteDbHost}:${RemoteDbPort}$errDetail"
+            }
+            break
         }
-    }
-    catch {
-        if ($null -ne $cancelReg) { try { $cancelReg.Dispose() } catch { } }
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
-        try { $proc.Dispose() } catch { }
-        throw
-    }
-    finally {
-        if ($tempAskPass -and (Test-Path -LiteralPath $tempAskPass)) {
-            Remove-Item -LiteralPath $tempAskPass -Force -ErrorAction SilentlyContinue
+        catch {
+            if ($null -ne $cancelReg) { try { $cancelReg.Dispose() } catch { } }
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch { }
+            try { $proc.Dispose() } catch { }
+            throw
+        }
+        finally {
+            if ($tempAskPass -and (Test-Path -LiteralPath $tempAskPass)) {
+                Remove-Item -LiteralPath $tempAskPass -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -13333,8 +15195,8 @@ function Close-AuroraReadOnlySession {
         }
     }
     finally {
-        if ($null -ne $Session.Client) { $Session.Client.Dispose() }
-        if ($null -ne $Session.Tunnel) { Stop-SshPortForward -Tunnel $Session.Tunnel }
+        if ($null -ne $Session.Client) { try { $Session.Client.Dispose() } catch { } }
+        if ($null -ne $Session.Tunnel) { try { Stop-SshPortForward -Tunnel $Session.Tunnel } catch { } }
     }
 }
 
@@ -13358,6 +15220,8 @@ function Get-AuroraBaseTables {
     }
     $tableNames = @(Select-TableNamesByFilter -Names $allNames.ToArray() -IncludeTables $IncludeTables -ExcludeTables $ExcludeTables)
     if ($null -ne $EstimatedRows) {
+        $EstimatedRows.Clear()
+        if ($tableNames.Count -gt 0) {
         # TABLE_ROWS only drives progress percentages. When it cannot be read, the estimate stays unknown.
         $estimates = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
         foreach ($clause in (Get-TableNameInClauses -TableNames $tableNames)) {
@@ -13376,12 +15240,12 @@ function Get-AuroraBaseTables {
             }
         }
         # A NULL TABLE_ROWS stays unknown (-1); 0 is a real estimate.
-        $EstimatedRows.Clear()
         foreach ($tName in $tableNames) {
             $estimate = -1L
             $raw = $null
             if (-not $estimates.TryGetValue($tName, [ref]$raw) -or -not [long]::TryParse([string]$raw, [ref]$estimate)) { $estimate = -1L }
             $EstimatedRows[$tName] = $estimate
+        }
         }
     }
     return $tableNames
@@ -14028,7 +15892,8 @@ function Invoke-AuroraDirectAnalysis {
             $anHandle = [AuroraAnalyzer.BackgroundTaskLauncher]::StartAnalyzeMySqlTable($directSession, $client, $tbl, $ConnConfig.Database, $sql, $MaxRowsPerTable, $CancelState)
             $ta = Wait-BackgroundTask -Handle $anHandle -LogCallback $LogCallback -PumpCallback $PumpCallback -RowProgressCallback $onRows -CancelState $CancelState
             if ($MaxRowsPerTable -gt 0 -and -not $hasPk) { $ta.SourceNote = $script:RowLimitWithoutKeyNote }
-            Write-DirectLog ("    完了: {0} ({1:N0} 件 / {2} 列)" -f $tbl, $ta.RowCount, $ta.ColumnCount) $pct
+            $donePct = 25 + [int]([Math]::Floor(30.0 * ($done + 1) / $tableNames.Count))
+            Write-DirectLog ("    完了: {0} ({1:N0} 件 / {2} 列)" -f $tbl, $ta.RowCount, $ta.ColumnCount) $donePct
         }
         $directSucceeded = $true
     }
@@ -14050,21 +15915,12 @@ function Invoke-AuroraDirectAnalysis {
 # ==============================================================================
 function Test-WarningCellText {
     param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
-    $s = $Text.Trim()
-    if ($s -match '^(正常|なし|通常|0|最適|良好|均衡|変化なし|変更なし|変更検出|継続警告|-)') { return $false }
-    return ($s -match '^(高|中)$|高リスク|高NULL|要注意|空テーブル|全行NULL|全NULL|偏り|孤立|大容量|外れ値|不一致|定数|件数過小|キー数少|警告|注意|減少|消失|削除|スキーマ')
+    return [AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($Text)
 }
 
 function Get-VisualTextWidth {
     param([string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) { return 0.0 }
-    $w = 0.0
-    for ($i = 0; $i -lt $Text.Length; $i++) {
-        if ([int][char]$Text[$i] -gt 0x7F) { $w += 1.85 }
-        else { $w += 1.0 }
-    }
-    return $w
+    return [AuroraAnalyzer.OoxmlSheetWriter]::GetVisualTextWidth($Text)
 }
 
 function Get-EstimatedRowHeight {
@@ -14074,21 +15930,7 @@ function Get-EstimatedRowHeight {
         [double]$MinHeight = 22.0,
         [double]$MaxHeight = 110.0
     )
-    $maxLines = 1
-    for ($i = 0; $i -lt $Texts.Count; $i++) {
-        $t = $Texts[$i]
-        if ([string]::IsNullOrEmpty($t)) { continue }
-        $cw = if ($i -lt $ColWidths.Count -and $ColWidths[$i] -gt 0) { $ColWidths[$i] } else { 20.0 }
-        $usable = [Math]::Max(8.0, ($cw - 2.0))
-        $lines = 0
-        foreach ($seg in ($t -split "`r`n|`r|`n")) {
-            $vw = Get-VisualTextWidth $seg
-            $lines += [Math]::Max(1, [int][Math]::Ceiling($vw / $usable))
-        }
-        if ($lines -gt $maxLines) { $maxLines = $lines }
-    }
-    if ($maxLines -le 1) { return $MinHeight }
-    return [Math]::Max($MinHeight, [Math]::Min($MaxHeight, 9.0 + ($maxLines * 14.5)))
+    return [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight($Texts, $ColWidths, $MinHeight, $MaxHeight)
 }
 
 function Get-RowBelowPoints {
@@ -14442,33 +16284,41 @@ function Get-TypeSummaryItems {
         $tName = if ([string]::IsNullOrWhiteSpace($c.InferredType)) { 'その他' } else { $c.InferredType }
         if (-not $groups.ContainsKey($tName)) {
             $groups[$tName] = [PSCustomObject]@{
-                DataType     = $tName
-                ColCount     = 0
-                PkCount      = 0
-                CatCount     = 0
-                NullRateSum  = 0.0
-                CardRateSum  = 0.0
-                AvgByteSum   = 0.0
-                NonEmptyCols = 0
-                MaxByteLen   = 0
-                HighSkewCnt  = 0
-                AllNullCnt   = 0
-                Examples     = (New-Object System.Collections.Generic.List[string])
+                DataType       = $tName
+                ColCount       = 0
+                PkCount        = 0
+                CatCount       = 0
+                NullRateSum    = 0.0
+                NonZeroRowCols = 0
+                CardRateSum    = 0.0
+                ExactCardCols  = 0
+                AvgByteSum     = 0.0
+                NonEmptyCols   = 0
+                MaxByteLen     = 0
+                HighSkewCnt    = 0
+                AllNullCnt     = 0
+                Examples       = (New-Object System.Collections.Generic.List[string])
             }
         }
         $g = $groups[$tName]
         $g.ColCount++
         if ($c.IsCandidatePk) { $g.PkCount++ }
         if ($c.IsCategorical) { $g.CatCount++ }
-        $g.NullRateSum += $c.NullRate
-        $g.CardRateSum += $c.CardinalityRate
+        if ($c.TotalRows -gt 0) {
+            $g.NullRateSum += $c.NullRate
+            $g.NonZeroRowCols++
+        }
+        if ($c.NonNullCount -gt 0 -and -not $c.DistinctCapped) {
+            $g.CardRateSum += $c.CardinalityRate
+            $g.ExactCardCols++
+        }
         if ($c.NonNullCount -gt 0) {
             $g.AvgByteSum += $c.AvgByteLen
             $g.NonEmptyCols++
         }
         if ($c.MaxByteLen -gt $g.MaxByteLen) { $g.MaxByteLen = $c.MaxByteLen }
         if ($c.SkewRisk -like '高リスク*') { $g.HighSkewCnt++ }
-        if ($c.TotalRows -gt 0 -and $c.NullRate -ge 0.999) { $g.AllNullCnt++ }
+        if ($c.TotalRows -gt 0 -and $c.NullCount -ge $c.TotalRows) { $g.AllNullCnt++ }
         if ($g.Examples.Count -lt 3) { $g.Examples.Add("$($c.TableName).$($c.ColumnName)") }
     }
     return @($groups.Values | Sort-Object @{ Expression = { $_.ColCount }; Descending = $true }, @{ Expression = { $_.DataType }; Ascending = $true })
@@ -14734,7 +16584,8 @@ function Get-IndexSettingsSheetData {
 
         if ($null -eq $meta -or $meta.Indexes.Count -eq 0) {
             $state = if ($offline) { '未取得（DB未接続）' } elseif ($null -ne $meta -and $meta.HasIndexMetadata) { 'なし' } else { '未取得' }
-            $rows.Add(@($name, $state, '', '', '', '', $engine, $persistent, $autoRecalc, $samplePages, $transientPages, ''))
+            $emptyCard = if ($state -eq 'なし') { '-' } else { '未取得' }
+            $rows.Add(@($name, $state, '', '', '', '', $engine, $persistent, $autoRecalc, $samplePages, $transientPages, $emptyCard))
             continue
         }
         foreach ($index in $meta.Indexes) {
@@ -14742,7 +16593,9 @@ function Get-IndexSettingsSheetData {
             $visible = switch ($index.IsVisible) { 'YES' { '可視' } 'NO' { '不可視' } default { '未取得' } }
             $keyParts = if (-not [string]::IsNullOrEmpty($index.KeyParts)) { $index.KeyParts } elseif (-not [string]::IsNullOrEmpty($index.Columns)) { $index.Columns } else { '未取得' }
             # Full-key cardinality is an InnoDB estimate from sampled pages; NULL (no statistics) stays unknown.
-            $cardinality = if ($index.HasCardinality) { $index.Cardinality.ToString('#,##0', [Globalization.CultureInfo]::InvariantCulture) } else { '未取得' }
+            $cardinality = if ($index.HasCardinality) {
+                if ([Math]::Abs([long]$index.Cardinality) -le 9007199254740992L) { [double]$index.Cardinality } else { ([long]$index.Cardinality).ToString([Globalization.CultureInfo]::InvariantCulture) }
+            } else { '未取得' }
             $rows.Add(@($name, $kind, $index.IndexName, $keyParts, $index.IndexType, $visible,
                         $engine, $persistent, $autoRecalc, $samplePages, $transientPages, $cardinality))
         }
@@ -14757,7 +16610,9 @@ function Get-IndexSettingsSheetData {
                             'ストレージエンジン', '統計の永続化', '自動再計算（永続時）', 'サンプルページ数（永続時）', 'サンプルページ数（非永続時）',
                             'カーディナリティ（推定）')
         Widths          = @(26, 23, 30, 54, 12, 12, 19, 24, 25, 28, 30, 18)
+        Formats         = @{ 12 = '#,##0' }
         CenterCols      = @(2, 5, 6, 7)
+        RightCols       = @(12)
         WrapCols        = @(1, 3, 4)
         WarnColPatterns = @{ 2 = '^なし$'; 6 = '^不可視$'; 8 = '^OFF（テーブル指定）$'; 9 = '^OFF（テーブル指定）$' }
         Rows            = $rows.ToArray()
@@ -14862,14 +16717,14 @@ function Get-AnalysisTableSheetData {
     }
     $footer = @(
         '合計', "全 $($Analysis.TableCount) テーブル集計", '-', '-', "空 $($Analysis.EmptyTableCount) 表",
-        [double]$Analysis.TotalRows, 1.0, [double]$Analysis.TotalColumns, "PK候補 $($Analysis.CandidatePkColumnCount) 列",
-        ($Analysis.TotalFileBytes / 1024.0), 1.0,
+        [double]$Analysis.TotalRows, $(if ($Analysis.TotalRows -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalColumns, "PK候補 $($Analysis.CandidatePkColumnCount) 列",
+        ($Analysis.TotalFileBytes / 1024.0), $(if ($Analysis.TotalFileBytes -gt 0) { 1.0 } else { '-' }),
         $(if ($minRow -eq [long]::MaxValue) { $script:ReportNoData } else { Format-ReportInvariant '最小 {0:#,##0}' $minRow }),
         $(if ($Analysis.TotalRows -gt 0) { Format-ReportInvariant '加重平均 {0:#,##0.0}' $Analysis.OverallAvgRowBytes } else { $script:ReportNoData }),
         $(if ($Analysis.TotalRows -gt 0) { Format-ReportInvariant '最大 {0:#,##0}' $Analysis.OverallMaxRowBytes } else { $script:ReportNoData }),
         ($Analysis.TotalEstInnoDbBytes / 1024.0), [double]$Analysis.TotalEstInnoDbPages,
         $(if ($Analysis.TotalEstInnoDbPages -gt 0) { Format-ReportInvariant '全体 {0:#,##0.0}' ($Analysis.TotalRows / [double]$Analysis.TotalEstInnoDbPages) } else { $script:ReportNoData }),
-        (Format-ReportInvariant 'セル加重 {0:0.0%}' $Analysis.OverallAvgNullRate),
+        $(if ($Analysis.TotalRows -gt 0) { Format-ReportInvariant 'セル加重 {0:0.0%}' $Analysis.OverallAvgNullRate } else { $script:ReportNoData }),
         $(if ($cardTables -gt 0) { Format-ReportInvariant '表の単純平均 {0:0.0%}' ($cardSum / $cardTables) } else { $script:ReportNoData }),
         "全NULL:$($Analysis.AllNullColumnCount) / 偏り:$($Analysis.HighSkewColumnCount) / 大容量:$($Analysis.LargeColumnCount)", [double]$Analysis.RaggedRowTotal,
         '-', '-', '-', '-',
@@ -14946,6 +16801,10 @@ function Get-ColumnWorstLists {
     $worstNull = @($Columns | Where-Object { $_.TotalRows -gt 0 -and $_.NullRate -gt 0 } | Sort-Object NullRate -Descending | Select-Object -First 12)
     $worstSkew = @($Columns | Where-Object { $_.NonNullCount -ge 10 -and $_.DistinctCount -ge 2 -and -not $_.IsCandidatePk -and -not $_.FrequencyCapped } | Sort-Object GiniCoefficient, Top1Share -Descending | Select-Object -First 12)
     $worstSize = @($Columns | Where-Object { $_.NonNullCount -gt 0 -and $_.MaxByteLen -gt 0 } | Sort-Object MaxByteLen, P95ByteLen -Descending | Select-Object -First 12)
+    $sampledSizeRows = New-Object System.Collections.Generic.List[int]
+    for ($si = 0; $si -lt $worstSize.Count; $si++) {
+        if ($worstSize[$si].P95ByteLenSampled) { $sampledSizeRows.Add($si) }
+    }
     return @{
         Null = @{
             Title   = 'NULL率ワースト TOP12 カラム'
@@ -14954,17 +16813,67 @@ function Get-ColumnWorstLists {
             Formats = @{ 3 = '#,##0'; 4 = '#,##0'; 5 = '0.0%' }
         }
         Skew = @{
-            Title   = 'データ偏り上位 TOP12 (Top1占有率: 左軸% / ジニ係数: 右軸0〜1)'
+            Title   = 'データ偏り上位 TOP12 (Top1占有率: 第1軸% / ジニ係数: 第2軸0〜1)'
             Headers = @('対象カラム (データ偏り上位)', '最頻値(Top1)', 'Top1占有率', 'ジニ係数', '偏りリスク')
             Rows    = @($worstSkew | ForEach-Object { , @(($_.TableName + '.' + $_.ColumnName), $(if ($_.Top1Value.Length -gt 22) { $_.Top1Value.Substring(0, 19) + '...' } else { $_.Top1Value }), [double]$_.Top1Share, [double]$_.GiniCoefficient, $_.SkewRisk) })
             Formats = @{ 3 = '0.0%'; 4 = '0.000' }
         }
         Size = @{
-            Title   = '最大バイト長上位 TOP12 (P95長 & 最大長)'
-            Headers = @('対象カラム (最大バイト長上位)', '推定データ型', '平均長(B)', 'P95長(B)', '最大長(B)')
-            Rows    = @($worstSize | ForEach-Object { , @(($_.TableName + '.' + $_.ColumnName), $_.InferredType, [double]$_.AvgByteLen, [double]$_.P95ByteLen, [double]$_.MaxByteLen) })
-            Formats = @{ 3 = '#,##0.0'; 4 = '#,##0'; 5 = '#,##0' }
+            Title            = '最大バイト長上位 TOP12 (P95長 & 最大長)'
+            Headers          = @('対象カラム (最大バイト長上位)', '推定データ型', '平均長(B)', 'P95長(B)', '最大長(B)')
+            Rows             = @($worstSize | ForEach-Object { , @(($_.TableName + '.' + $_.ColumnName), $_.InferredType, [double]$_.AvgByteLen, [double]$_.P95ByteLen, [double]$_.MaxByteLen) })
+            Formats          = @{ 3 = '#,##0.0'; 4 = '#,##0'; 5 = '#,##0' }
+            SampledP95Rows   = $sampledSizeRows.ToArray()
+            SampledP95Col    = 4
+            SampledP95Format = '#,##0"（抽出推定）"'
         }
+    }
+}
+
+function Get-AnalysisDistributionSheetData {
+    param([object[]]$Columns = @())
+    $catColsAll = @($Columns | Where-Object { $_.IsCategorical } | Sort-Object NonNullCount -Descending)
+    $rows = New-Object System.Collections.Generic.List[object[]]
+    $chartGroups = New-Object System.Collections.Generic.List[object]
+    $curDataRow = 5
+    foreach ($cc in $catColsAll) {
+        $groupStart = $curDataRow
+        $rk = 0
+        foreach ($tv in $cc.TopValues) {
+            $rk++
+            $weightHint = if ($tv.Share -ge 0.50) { '主要パス (高頻度)' } elseif ($tv.Share -ge 0.15) { '標準パス' } elseif ($tv.Share -ge 0.03) { '副次パス' } else { '低頻度・エッジケース' }
+            $rows.Add([object[]]@($cc.TableName, $cc.ColumnName, [double]$cc.DistinctCount, [double]$rk, $tv.Value, [double]$tv.Count, [double]$tv.Share, [double]$tv.CumulativeShare, $weightHint))
+            $curDataRow++
+        }
+        $groupEnd = $curDataRow - 1
+        if ($chartGroups.Count -lt 5 -and ($groupEnd -ge $groupStart)) {
+            $chartGroups.Add(@{
+                Title    = ('{0}.{1} 構成割合' -f $cc.TableName, $cc.ColumnName)
+                StartRow = $groupStart
+                EndRow   = [Math]::Min($groupEnd, $groupStart + 9)
+            })
+        }
+    }
+    return @{
+        Headers     = @('テーブル名', 'カラム名', '区分数', '順位', 'カテゴリ値', '件数', '割合(%)', '累積割合(%)', '性能試験シナリオ区分')
+        Widths      = @(20, 20, 8, 6, 26, 12, 11, 11, 20, 3)
+        Formats     = @{ 3 = '#,##0'; 4 = '#,##0'; 6 = '#,##0'; 7 = '0.0%'; 8 = '0.0%' }
+        Rows        = $rows.ToArray()
+        ChartGroups = $chartGroups.ToArray()
+    }
+}
+
+function Get-AnalysisWarningSheetData {
+    param([Parameter(Mandatory = $true)]$Analysis)
+    $rows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($w in $Analysis.Warnings) {
+        $rows.Add([object[]]@($w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.MetricValue, $w.PerfImpact, $w.Recommendation))
+    }
+    return @{
+        Title   = '1. 検出された警告・注意項目一覧 (バーガンディ強調: 性能試験前に対処推奨)'
+        Headers = @('重要度', 'カテゴリ', 'テーブル名', 'カラム名', '検出値・指標', 'Aurora / 性能試験への影響', '推奨アクション')
+        Widths  = @(10, 18, 22, 18, 28, 42, 46)
+        Rows    = $rows.ToArray()
     }
 }
 
@@ -15139,6 +17048,7 @@ function Get-RowGrowthCell {
     param([Parameter(Mandatory = $true)]$Item)
     if ($Item.HasRowGrowthRate) { return [double]$Item.RowGrowthRate }
     if ($Item.IsNewTable) { return '新規テーブル' }
+    if ($Item.IsDeleted) { return '削除' }
     if ($Item.BeforeRows -eq 0 -and $Item.AfterRows -gt 0) { return '開始前0件' }
     return '0件のまま'
 }
@@ -15190,6 +17100,7 @@ function Export-AnalysisToExcelCom {
 
     $excel = $null
     $excelPid = 0
+    $origSheetsInNew = $null
     $wb = $null
     $sheetsToRelease = New-Object System.Collections.Generic.List[object]
 
@@ -15206,6 +17117,7 @@ function Export-AnalysisToExcelCom {
         $excel.ScreenUpdating = $false
         try { $excel.EnableEvents = $false } catch { }
         $targetSheetCount = if ($DetailedAnalysis) { 9 } else { 4 }
+        try { $origSheetsInNew = [int]$excel.SheetsInNewWorkbook } catch { $origSheetsInNew = $null }
         $excel.SheetsInNewWorkbook = $targetSheetCount
         $wb = $excel.Workbooks.Add()
         while ($wb.Worksheets.Count -lt $targetSheetCount) {
@@ -15307,8 +17219,18 @@ function Export-AnalysisToExcelCom {
         }
 
         function Write-KpiCardBand {
-            param($Sheet, [int]$LabelRow, [object[]]$Kpis)
-            $Sheet.Rows.Item($LabelRow).RowHeight = 20
+            param($Sheet, [int]$LabelRow, [object[]]$Kpis, [double[]]$ColWidths = @())
+            $lblHt = 20.0
+            foreach ($kpi in $Kpis) {
+                $spanW = 0.0
+                for ($cc = $kpi.Col1; $cc -le $kpi.Col2; $cc++) {
+                    if (($cc - 1) -lt $ColWidths.Count) { $spanW += $ColWidths[$cc - 1] }
+                    else { try { $spanW += [double]$Sheet.Columns.Item($cc).ColumnWidth } catch { $spanW += 16.0 } }
+                }
+                $h = Get-EstimatedRowHeight -Texts @([string]$kpi.Label) -ColWidths @($spanW) -MinHeight 20.0 -MaxHeight 44.0
+                if ($h -gt $lblHt) { $lblHt = $h }
+            }
+            $Sheet.Rows.Item($LabelRow).RowHeight = $lblHt
             $Sheet.Rows.Item($LabelRow + 1).RowHeight = 30
             foreach ($kpi in $Kpis) {
                 $lblRng = $Sheet.Range($Sheet.Cells.Item($LabelRow, $kpi.Col1), $Sheet.Cells.Item($LabelRow, $kpi.Col2))
@@ -15319,6 +17241,7 @@ function Export-AnalysisToExcelCom {
                 $lblRng.Font.Bold = $true
                 $lblRng.Font.Color = if ($kpi.Warn) { $warnOle } else { $mutedOle }
                 $lblRng.Interior.Color = $cardBgOle
+                $lblRng.WrapText = $true
                 $lblRng.HorizontalAlignment = -4108
                 $lblRng.VerticalAlignment = -4108
 
@@ -15424,7 +17347,7 @@ function Export-AnalysisToExcelCom {
         $sumTotalRow = $sumEndRow + 1
         $totRowLabel = if ($Analysis.TableCount -gt 15) { "全$($Analysis.TableCount)テーブル合計" } else { "全体合計 ($($Analysis.TableCount)テーブル)" }
         Write-AnalysisTotalRow -Sheet $wsSummary -Row $sumTotalRow -StartCol 1 `
-            -Values @('計', $totRowLabel, '-', [double]$Analysis.TotalRows, 1.0, [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), 1.0, ($Analysis.TotalEstInnoDbBytes / 1024.0), (Format-ReportInvariant 'セル加重 {0:0.0%}' $Analysis.OverallAvgNullRate), [double]$Analysis.TotalWarningCount, ("高 {0} / 中 {1} / 低 {2}" -f $Analysis.HighWarningCount, $Analysis.MediumWarningCount, $Analysis.LowWarningCount)) `
+            -Values @('計', $totRowLabel, '-', [double]$Analysis.TotalRows, $(if ($Analysis.TotalRows -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), $(if ($Analysis.TotalFileBytes -gt 0) { 1.0 } else { '-' }), ($Analysis.TotalEstInnoDbBytes / 1024.0), $(if ($Analysis.TotalRows -gt 0) { Format-ReportInvariant 'セル加重 {0:0.0%}' $Analysis.OverallAvgNullRate } else { $script:ReportNoData }), [double]$Analysis.TotalWarningCount, ("高 {0} / 中 {1} / 低 {2}" -f $Analysis.HighWarningCount, $Analysis.MediumWarningCount, $Analysis.LowWarningCount)) `
             -Formats @{ 4 = '#,##0'; 5 = '0.0%'; 6 = '#,##0'; 7 = '#,##0.00'; 8 = '0.0%'; 9 = '#,##0.0'; 10 = '@'; 11 = '#,##0'; 12 = '@' } `
             -CenterCols @(1, 3, 6, 11) -RightCols @(4, 5, 7, 8, 9, 10) -WarnPositiveCols @(11)
 
@@ -15481,15 +17404,21 @@ function Export-AnalysisToExcelCom {
             $mRole[$i, 8]  = $szShare
             $mRole[$i, 9]  = ($rg.TotalInnoBytes / 1024.0)
             $mRole[$i, 10] = [double]$rg.WarningCount
-            $mRole[$i, 11] = ($rg.Examples -join ', ') + $(if ($rg.TableCount -gt $rg.Examples.Count) { " 他$($rg.TableCount - $rg.Examples.Count)" } else { '' })
+            $mRole[$i, 11] = ($rg.Examples -join ', ') + $(if ($rg.TableCount -gt $rg.Examples.Count) { " 他$($rg.TableCount - $rg.Examples.Count)件" } else { '' })
         }
         $roleEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsSummary -StartRow $curRow -StartCol 1 `
             -Headers @('No', '推定役割', 'テーブル数', 'テーブル比', '合計レコード数', '件数構成比', '合計列数', $sizeColHeader, '容量構成比', '推定InnoDB(KB)', '警告数', '該当テーブル例 (上位)') `
             -DataMatrix $mRole -RowCount $roleSummary.Count `
             -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '#,##0'; 4 = '0.0%'; 5 = '#,##0'; 6 = '0.0%'; 7 = '#,##0'; 8 = '#,##0.00'; 9 = '0.0%'; 10 = '#,##0.0'; 11 = '#,##0'; 12 = '@' } `
             -CenterCols @(1, 3, 7, 11) -RightCols @(4, 5, 6, 8, 9, 10) -WrapCols @(12) -WarnCheckCols @(2)
+        for ($i = 0; $i -lt $roleSummary.Count; $i++) {
+            if ($roleSummary[$i].WarningCount -gt 0) {
+                $rwc = $wsSummary.Cells.Item($curRow + 1 + $i, 11)
+                $rwc.Font.Color = $warnOle; $rwc.Font.Bold = $true; $rwc.Interior.Color = $warnBgOle
+            }
+        }
         Write-AnalysisTotalRow -Sheet $wsSummary -Row ($roleEnd + 1) -StartCol 1 `
-            -Values @('計', '全役割合計', [double]$Analysis.TableCount, 1.0, [double]$Analysis.TotalRows, 1.0, [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), 1.0, ($Analysis.TotalEstInnoDbBytes / 1024.0), [double]$Analysis.TotalWarningCount, "空テーブル $($Analysis.EmptyTableCount) 件") `
+            -Values @('計', '全役割合計', [double]$Analysis.TableCount, $(if ($Analysis.TableCount -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalRows, $(if ($Analysis.TotalRows -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), $(if ($Analysis.TotalFileBytes -gt 0) { 1.0 } else { '-' }), ($Analysis.TotalEstInnoDbBytes / 1024.0), [double]$Analysis.TotalWarningCount, "空テーブル $($Analysis.EmptyTableCount) 件") `
             -Formats @{ 3 = '#,##0'; 4 = '0.0%'; 5 = '#,##0'; 6 = '0.0%'; 7 = '#,##0'; 8 = '#,##0.00'; 9 = '0.0%'; 10 = '#,##0.0'; 11 = '#,##0'; 12 = '@' } `
             -CenterCols @(1, 3, 7, 11) -RightCols @(4, 5, 6, 8, 9, 10) -WarnPositiveCols @(11)
 
@@ -15501,9 +17430,9 @@ function Export-AnalysisToExcelCom {
         $mType = New-Object 'object[,]' ([Math]::Max(1, $typeSummary.Count)), 12
         for ($i = 0; $i -lt $typeSummary.Count; $i++) {
             $tg = $typeSummary[$i]
-            $avgNull = if ($tg.ColCount -gt 0) { $tg.NullRateSum / $tg.ColCount } else { 0.0 }
-            $avgCard = if ($tg.ColCount -gt 0) { $tg.CardRateSum / $tg.ColCount } else { 0.0 }
-            $avgB    = if ($tg.NonEmptyCols -gt 0) { ($tg.AvgByteSum / $tg.NonEmptyCols) } else { 0.0 }
+            $avgNull = if ($tg.NonZeroRowCols -gt 0) { [double]($tg.NullRateSum / $tg.NonZeroRowCols) } else { $script:ReportNoData }
+            $avgCard = if ($tg.ExactCardCols -gt 0) { [double]($tg.CardRateSum / $tg.ExactCardCols) } else { $script:ReportNotComputed }
+            $avgB    = if ($tg.NonEmptyCols -gt 0) { [double]($tg.AvgByteSum / $tg.NonEmptyCols) } else { $script:ReportNoData }
             $riskTxt = if ($tg.HighSkewCnt -gt 0 -or $tg.AllNullCnt -gt 0) { "偏り:$($tg.HighSkewCnt) / 全NULL:$($tg.AllNullCnt)" } else { '正常' }
             $mType[$i, 0]  = $i + 1
             $mType[$i, 1]  = $tg.DataType
@@ -15516,7 +17445,7 @@ function Export-AnalysisToExcelCom {
             $mType[$i, 8]  = $avgB
             $mType[$i, 9]  = [double]$tg.MaxByteLen
             $mType[$i, 10] = $riskTxt
-            $mType[$i, 11] = ($tg.Examples -join ', ') + $(if ($tg.ColCount -gt $tg.Examples.Count) { " 他$($tg.ColCount - $tg.Examples.Count)" } else { '' })
+            $mType[$i, 11] = ($tg.Examples -join ', ') + $(if ($tg.ColCount -gt $tg.Examples.Count) { " 他$($tg.ColCount - $tg.Examples.Count)件" } else { '' })
         }
         $typeEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsSummary -StartRow $curRow -StartCol 1 `
             -Headers @('No', '推定データ型', 'カラム数', '構成比', 'PK候補', '区分列', '平均NULL率', '平均ユニーク率', '平均長(B)', '最大長(B)', '偏り/全NULL', '代表カラム例') `
@@ -15860,6 +17789,9 @@ function Export-AnalysisToExcelCom {
             $wzEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsCols -StartRow $szStart -StartCol 1 `
                 -Headers $worst.Size.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $worst.Size.Rows -ColumnCount 5) -RowCount $worst.Size.Rows.Count `
                 -ColumnFormats (Get-ComColumnFormats -Formats $worst.Size.Formats -ColumnCount 5) -CenterCols @(2) -RightCols @(3, 4, 5)
+            foreach ($sr in $worst.Size.SampledP95Rows) {
+                $wsCols.Cells.Item($szStart + 1 + $sr, $worst.Size.SampledP95Col).NumberFormat = $worst.Size.SampledP95Format
+            }
 
             $wzChartTop = $wsCols.Rows.Item($szStart).Top
             $wzChartLeft = $wsCols.Columns.Item(7).Left
@@ -15880,66 +17812,19 @@ function Export-AnalysisToExcelCom {
         #  SHEET 4: 04_分布・割合分析 (Categorical / Status / Enum Distributions)
         # ======================================================================
         Write-XlsLog "シート作成中: 04_分布・割合分析..." 78
-        Set-ColumnWidths -Sheet $wsDist -Widths @(20, 20, 8, 6, 26, 12, 11, 11, 20, 3)
+        $distSheet = Get-AnalysisDistributionSheetData -Columns $allCols
+        Set-ColumnWidths -Sheet $wsDist -Widths $distSheet.Widths
         Set-SheetTitleBanner -Sheet $wsDist -Title 'カテゴリ・ステータス・区分値の分布と割合 (JMeterシナリオ重み付け設計用)' -Subtitle $subInfo -EndCol 9
 
-        $catColsAll = @($allCols | Where-Object { $_.IsCategorical } | Sort-Object NonNullCount -Descending)
-        $distRows = New-Object System.Collections.Generic.List[object]
-        $chartGroups = New-Object System.Collections.Generic.List[object]
-
-        $curDataRow = 5
-        foreach ($cc in $catColsAll) {
-            $groupStart = $curDataRow
-            $rk = 0
-            foreach ($tv in $cc.TopValues) {
-                $rk++
-                $weightHint = if ($tv.Share -ge 0.50) { '主要パス (高頻度)' } elseif ($tv.Share -ge 0.15) { '標準パス' } elseif ($tv.Share -ge 0.03) { '副次パス' } else { '低頻度・エッジケース' }
-                $distRows.Add([PSCustomObject]@{
-                    TableName = $cc.TableName
-                    ColName   = $cc.ColumnName
-                    Distinct  = $cc.DistinctCount
-                    Rank      = $rk
-                    Value     = $tv.Value
-                    Count     = $tv.Count
-                    Share     = $tv.Share
-                    CumShare  = $tv.CumulativeShare
-                    Hint      = $weightHint
-                })
-                $curDataRow++
-            }
-            $groupEnd = $curDataRow - 1
-            if ($chartGroups.Count -lt 5 -and ($groupEnd -ge $groupStart)) {
-                $chartGroups.Add([PSCustomObject]@{
-                    Title    = ("{0}.{1} 構成割合" -f $cc.TableName, $cc.ColumnName)
-                    StartRow = $groupStart
-                    EndRow   = [Math]::Min($groupEnd, $groupStart + 9)
-                })
-            }
-        }
-
-        $mDist = New-Object 'object[,]' ([Math]::Max(1, $distRows.Count)), 9
-        for ($i = 0; $i -lt $distRows.Count; $i++) {
-            $dr = $distRows[$i]
-            $mDist[$i, 0] = $dr.TableName
-            $mDist[$i, 1] = $dr.ColName
-            $mDist[$i, 2] = [double]$dr.Distinct
-            $mDist[$i, 3] = [double]$dr.Rank
-            $mDist[$i, 4] = $dr.Value
-            $mDist[$i, 5] = [double]$dr.Count
-            $mDist[$i, 6] = [double]$dr.Share
-            $mDist[$i, 7] = [double]$dr.CumShare
-            $mDist[$i, 8] = $dr.Hint
-        }
         $distEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsDist -StartRow 4 -StartCol 1 `
-            -Headers @('テーブル名', 'カラム名', '区分数', '順位', 'カテゴリ値', '件数', '割合(%)', '累積割合(%)', '性能試験シナリオ区分') `
-            -DataMatrix $mDist -RowCount $distRows.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '#,##0'; 4 = '#,##0'; 5 = '@'; 6 = '#,##0'; 7 = '0.0%'; 8 = '0.0%' } `
+            -Headers $distSheet.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $distSheet.Rows -ColumnCount 9) -RowCount $distSheet.Rows.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats $distSheet.Formats -ColumnCount 9) `
             -CenterCols @(3, 4, 9) -RightCols @(6, 7, 8) -WrapCols @(5)
 
         # Place top categorical distribution charts neatly in column K (Right pane)
         $distChartLeft = $wsDist.Columns.Item(11).Left
         $distChartTop = $wsDist.Rows.Item(4).Top
-        foreach ($cg in $chartGroups) {
+        foreach ($cg in $distSheet.ChartGroups) {
             [void](Add-StyledExcelChart -Sheet $wsDist -Left $distChartLeft -Top $distChartTop -Width 400 -Height 210 `
                 -ChartType 57 -Title $cg.Title `
                 -CategoryAddress ("E{0}:E{1}" -f $cg.StartRow, $cg.EndRow) `
@@ -15963,6 +17848,17 @@ function Export-AnalysisToExcelCom {
             -Headers $numSheet.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $numSheet.Rows -ColumnCount $numSheet.Headers.Count) -RowCount $numSheet.Rows.Count `
             -ColumnFormats (Get-ComColumnFormats -Formats $numSheet.Formats -ColumnCount $numSheet.Headers.Count) `
             -RightCols @(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16) -CenterCols @(17)
+        # Preserve exact >2^53 integer min/max strings without Excel double coercion.
+        for ($nr = 0; $nr -lt $numSheet.Rows.Count; $nr++) {
+            $nrow = $numSheet.Rows[$nr]
+            foreach ($ci in @(3, 11)) {
+                if ($nrow[$ci] -is [string]) {
+                    $cell = $wsNum.Cells.Item(6 + $nr, $ci + 1)
+                    $cell.NumberFormat = '@'
+                    [AuroraAnalyzer.ComHelper]::SetValue2($cell, [string]$nrow[$ci])
+                }
+            }
+        }
 
         # Histograms for the four numeric columns with the highest outlier rate (10 bins each)
         $hRow = $numEnd + 2
@@ -16024,7 +17920,11 @@ function Export-AnalysisToExcelCom {
         }
 
         # Hourly Distribution (00..23): rows whose value carries a time of day
-        $hrRow = [Math]::Max(($monEnd + 3), (Get-RowBelowPoints -Sheet $wsTime -StartRow ($mRow + 1) -TargetTopPt ($monChartTop + 240)))
+        $hrRow = if ($dtSheet.Monthly.Rows.Count -ge 1) {
+            [Math]::Max(($monEnd + 3), (Get-RowBelowPoints -Sheet $wsTime -StartRow ($mRow + 1) -TargetTopPt ($monChartTop + 240)))
+        } else {
+            $monEnd + 2
+        }
         Set-SectionHeader -Sheet $wsTime -Row $hrRow -StartCol 1 -EndCol 10 -Text $dtSheet.Hourly.Title
         $hrRow++
         $hrEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsTime -StartRow $hrRow -StartCol 1 `
@@ -16085,7 +17985,8 @@ function Export-AnalysisToExcelCom {
             }
         }
 
-        if ($rels.Count -ge 1) {
+        $hasAnyFanOut = @($rels | Where-Object { $_.FanOutAvailable }).Count -ge 1
+        if ($rels.Count -ge 1 -and $hasAnyFanOut) {
             $relChartCount = [Math]::Min(12, $rels.Count)
             $relChartEnd = 4 + $relChartCount
             $relChartTop = $wsRel.Rows.Item($relEnd + 2).Top
@@ -16104,26 +18005,15 @@ function Export-AnalysisToExcelCom {
         #  SHEET 8: 08_性能試験ガイド・警告 (Warnings + JMeter Dataset Readiness)
         # ======================================================================
         Write-XlsLog "シート作成中: 08_性能試験ガイド・警告..." 96
-        Set-ColumnWidths -Sheet $wsGuide -Widths @(10, 18, 22, 18, 28, 42, 46)
+        $warnSheet = Get-AnalysisWarningSheetData -Analysis $Analysis
+        Set-ColumnWidths -Sheet $wsGuide -Widths $warnSheet.Widths
         Set-SheetTitleBanner -Sheet $wsGuide -Title '性能試験設計ガイド・検出警告一覧・JMeterパラメータ化候補' -Subtitle $subInfo -EndCol 7
 
-        Set-SectionHeader -Sheet $wsGuide -Row 4 -StartCol 1 -EndCol 7 -Text '1. 検出された警告・注意項目一覧 (バーガンディ強調: 性能試験前に対処推奨)'
+        Set-SectionHeader -Sheet $wsGuide -Row 4 -StartCol 1 -EndCol 7 -Text $warnSheet.Title
         $warns = @($Analysis.Warnings)
-        $mWarn = New-Object 'object[,]' ([Math]::Max(1, $warns.Count)), 7
-        for ($i = 0; $i -lt $warns.Count; $i++) {
-            $w = $warns[$i]
-            $mWarn[$i, 0] = $w.Severity
-            $mWarn[$i, 1] = $w.Category
-            $mWarn[$i, 2] = $w.TableName
-            $mWarn[$i, 3] = $w.ColumnName
-            $mWarn[$i, 4] = $w.MetricValue
-            $mWarn[$i, 5] = $w.PerfImpact
-            $mWarn[$i, 6] = $w.Recommendation
-        }
         $warnEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsGuide -StartRow 5 -StartCol 1 `
-            -Headers @('重要度', 'カテゴリ', 'テーブル名', 'カラム名', '検出値・指標', 'Aurora / 性能試験への影響', '推奨アクション') `
-            -DataMatrix $mWarn -RowCount $warns.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@' } `
+            -Headers $warnSheet.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $warnSheet.Rows -ColumnCount 7) -RowCount $warns.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{} -ColumnCount 7) `
             -CenterCols @(1, 2) -WrapCols @(5, 6, 7) -WarnCheckCols @(1)
 
         # Highlight 高 / 中 warning severity & category in Burgundy (neutral background, zero same-family tint)
@@ -16140,25 +18030,14 @@ function Export-AnalysisToExcelCom {
             }
         }
 
+        $jm = Get-JMeterCandidateSheetData -Analysis $Analysis
         $jmStart = $warnEnd + 2
-        Set-SectionHeader -Sheet $wsGuide -Row $jmStart -StartCol 1 -EndCol 7 -Text '2. JMeter CSV Data Set パラメータ化候補 (一意キー・並列実行適性)'
+        Set-SectionHeader -Sheet $wsGuide -Row $jmStart -StartCol 1 -EndCol 7 -Text $jm.Title
         $jmStart++
         $jcs = @($Analysis.JMeterCandidates)
-        $mJm = New-Object 'object[,]' ([Math]::Max(1, $jcs.Count)), 7
-        for ($i = 0; $i -lt $jcs.Count; $i++) {
-            $jc = $jcs[$i]
-            $mJm[$i, 0] = $jc.TableName
-            $mJm[$i, 1] = $jc.KeyColumn
-            $mJm[$i, 2] = $jc.DataType
-            $mJm[$i, 3] = [double]$jc.UniqueCount
-            $mJm[$i, 4] = [double]$jc.TotalRows
-            $mJm[$i, 5] = $jc.Suitability
-            $mJm[$i, 6] = $jc.RecommendedUsage
-        }
         $jmEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsGuide -StartRow $jmStart -StartCol 1 `
-            -Headers @('テーブル名', 'キーカラム', 'データ型', '一意キー数', '総行数', 'JMeter並列適性', '推奨設定・活用指針') `
-            -DataMatrix $mJm -RowCount $jcs.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 4 = '#,##0'; 5 = '#,##0'; 6 = '@'; 7 = '@' } `
+            -Headers $jm.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $jm.Rows -ColumnCount 7) -RowCount $jcs.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats $jm.Formats -ColumnCount 7) `
             -CenterCols @(3, 6) -RightCols @(4, 5) -WrapCols @(7) -WarnCheckCols @(6)
 
         for ($i = 0; $i -lt $jcs.Count; $i++) {
@@ -16181,15 +18060,11 @@ function Export-AnalysisToExcelCom {
         $colCount = $indexSheet.Headers.Count
         Set-ColumnWidths -Sheet $wsIndex -Widths $indexSheet.Widths
         Set-SheetTitleBanner -Sheet $wsIndex -Title $indexSheet.Title -Subtitle $indexSheet.Subtitle -EndCol $colCount
-        $matrix = New-Object 'object[,]' ([Math]::Max(1, $indexSheet.Rows.Count)), $colCount
-        $formats = @{}
-        for ($c = 0; $c -lt $colCount; $c++) { $formats[$c + 1] = '@' }
-        for ($r = 0; $r -lt $indexSheet.Rows.Count; $r++) {
-            for ($c = 0; $c -lt $colCount; $c++) { $matrix[$r, $c] = $indexSheet.Rows[$r][$c] }
-        }
+        $matrix = ConvertTo-ReportMatrix -Rows $indexSheet.Rows -ColumnCount $colCount
+        $formats = Get-ComColumnFormats -Formats $indexSheet.Formats -ColumnCount $colCount
         $endRow = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsIndex -StartRow 4 -StartCol 1 `
             -Headers $indexSheet.Headers -DataMatrix $matrix -RowCount $indexSheet.Rows.Count -ColumnFormats $formats `
-            -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols
+            -CenterCols $indexSheet.CenterCols -RightCols $indexSheet.RightCols -WrapCols $indexSheet.WrapCols
         for ($r = 0; $r -lt $indexSheet.Rows.Count; $r++) {
             $excelRow = 5 + $r
             foreach ($wc in $indexSheet.WarnColPatterns.Keys) {
@@ -16233,6 +18108,7 @@ function Export-AnalysisToExcelCom {
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch { }
         }
         if ($null -ne $excel) {
+            if ($null -ne $origSheetsInNew) { try { $excel.SheetsInNewWorkbook = $origSheetsInNew } catch { } }
             try { $excel.Quit() } catch { }
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) } catch { }
         }
@@ -16242,6 +18118,7 @@ function Export-AnalysisToExcelCom {
         [GC]::WaitForPendingFinalizers()
 
         if ($excelPid -gt 0) {
+            $ep = $null
             try {
                 $ep = [System.Diagnostics.Process]::GetProcessById($excelPid)
                 if ($null -ne $ep -and -not $ep.HasExited) {
@@ -16252,8 +18129,9 @@ function Export-AnalysisToExcelCom {
                 }
             }
             catch { }
+            finally { if ($null -ne $ep) { try { $ep.Dispose() } catch { } } }
         }
-        [IO.File]::Delete($stagingPath)
+        try { if ([IO.File]::Exists($stagingPath)) { [IO.File]::Delete($stagingPath) } } catch { }
     }
 }
 
@@ -16344,6 +18222,15 @@ function Write-OoxmlChartParts {
 # ==============================================================================
 #  Module 4B: Pure .NET OpenXML (.xlsx) Fallback Generator (Zero Excel Dependency)
 # ==============================================================================
+function ConvertTo-JaggedRows {
+    param([object[]]$Rows = @())
+    if ($null -eq $Rows -or $Rows.Count -eq 0) { return , (New-Object 'object[][]' 0) }
+    if ($Rows -is [object[][]]) { return , $Rows }
+    $arr = New-Object 'object[][]' $Rows.Count
+    for ($i = 0; $i -lt $Rows.Count; $i++) { $arr[$i] = [object[]]$Rows[$i] }
+    return , $arr
+}
+
 function Export-AnalysisToOpenXml {
     param(
         [Parameter(Mandatory = $true)]$Analysis,
@@ -16365,577 +18252,26 @@ function Export-AnalysisToOpenXml {
     }
 
     function ColLetter([int]$colIndex1Based) {
-        return (ConvertTo-ExcelColLetter $colIndex1Based)
-    }
-
-    function Build-SheetXml {
-        param(
-            [string]$Title,
-            [string]$Subtitle,
-            [string[]]$Headers,
-            [object[]]$Rows,
-            [double[]]$ColWidths,
-            [hashtable]$NumColStyles = @{},
-            [int[]]$CenterCols = @(),
-            [int[]]$WrapCols = @(),
-            [int[]]$WarnCols = @(),
-            [hashtable]$WarnColPatterns = @{},
-            [int[]]$WarnPositiveIntCols = @(),
-            [int[]]$NavyOptimalCols = @(),
-            [bool]$HighlightCatOnWarnCol1 = $false,
-            [object[]]$SummaryFooterRow = $null,
-            [hashtable]$SummaryFooterStyles = @{},
-            [int[]]$SummaryFooterWarnCols = @(),
-            # Base style of single data cells, keyed "rowIndex,col" (0-based row, 1-based column).
-            [hashtable]$CellStyles = @{},
-            # Further tables below the main one. Each: Key, Title, Headers, Rows, NumColStyles, CenterCols,
-            # WrapCols, WarnCols, WarnPositiveIntCols, NavyOptimalCols, MinRows (rows kept free for a chart).
-            [object[]]$Sections = @(),
-            # Receives the row positions of every table ('main' and each section key) for chart ranges.
-            [hashtable]$Layout = $null
-        )
-        # Style IDs (paired odd/even for clean edge-to-edge monotone zebra striping):
-        # 0: Default | 1: Banner Title (#FFF on #1A2B4C) | 2: Subtitle (#333 on #F2F2F2 + Navy bottom)
-        # 3: Table Header (#FFF bold on #1A2B4C)
-        # 4/5: Text Left (White / #F7F7F7)
-        # 6/7: Int #,##0 (White / #F7F7F7)
-        # 8/9: Dec2 #,##0.00 (White / #F7F7F7)
-        # 10/11: Pct 0.0% (White / #F7F7F7)
-        # 12/13: Dec1 #,##0.0 (White / #F7F7F7)
-        # 14/15: Dec3 0.000 (White / #F7F7F7)
-        # 16/17: Text Center (White / #F7F7F7)
-        # 18/19: Text Wrap Left (White / #F7F7F7)
-        # 20: Warning Text Left (#800020 bold on #F5F5F5, wrap)
-        # 21: Warning Text Center (#800020 bold on #F5F5F5, wrap)
-        # 22: Warning Int (#800020 bold on #F5F5F5, #,##0)
-        # 23: Empty placeholder (#595959 center on White)
-        # 39/40: #,##0.00"倍" | 41/42: #,##0.00#### | 43/44: outlier rate (<0.1%) | 45/46: #,##0"（抽出推定）"
-
-        $sb = New-Object System.Text.StringBuilder 32768
-        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-        [void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
-        [void]$sb.Append('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
-        [void]$sb.Append('<sheetViews><sheetView showGridLines="0" workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
-        [void]$sb.Append('<sheetFormatPr defaultRowHeight="22"/>')
-        [void]$sb.Append('<cols>')
-        for ($i = 0; $i -lt $ColWidths.Count; $i++) {
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<col min="{0}" max="{0}" width="{1}" customWidth="1"/>', ($i + 1), $ColWidths[$i])
-        }
-        [void]$sb.Append('</cols><sheetData>')
-
-        $endL = ColLetter $Headers.Count
-        # Row 1: Title Banner (styled across all merged cells)
-        [void]$sb.Append('<row r="1" ht="32" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A1" t="inlineStr" s="1"><is><t>{0}</t></is></c>', (XmlEsc $Title))
-        for ($c = 1; $c -lt $Headers.Count; $c++) {
-            [void]$sb.AppendFormat('<c r="{0}1" s="1"/>', (ColLetter ($c + 1)))
-        }
-        [void]$sb.Append('</row>')
-
-        # Row 2: Subtitle (styled across all merged cells)
-        [void]$sb.Append('<row r="2" ht="22" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A2" t="inlineStr" s="2"><is><t>{0}</t></is></c>', (XmlEsc $Subtitle))
-        for ($c = 1; $c -lt $Headers.Count; $c++) {
-            [void]$sb.AppendFormat('<c r="{0}2" s="2"/>', (ColLetter ($c + 1)))
-        }
-        [void]$sb.Append('</row>')
-        [void]$sb.Append('<row r="3" ht="10" customHeight="1"/>')
-
-        $merges = New-Object System.Collections.Generic.List[string]
-        $merges.Add("A1:${endL}1")
-        $merges.Add("A2:${endL}2")
-
-        function Add-OxHeaderRow([int]$RowNum, [string[]]$Hdrs) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="28" customHeight="1">', $RowNum)
-            for ($c = 0; $c -lt $Hdrs.Count; $c++) {
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="3"><is><t>{2}</t></is></c>', (ColLetter ($c + 1)), $RowNum, (XmlEsc $Hdrs[$c]))
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        # Writes the data rows of one table and returns the next free row number.
-        function Add-OxTableRows([int]$StartRow, [int]$ColCount, [object[]]$TRows, [hashtable]$TNum, [int[]]$TCenter, [int[]]$TWrap,
-                                 [int[]]$TWarn, [hashtable]$TWarnPat, [int[]]$TWarnPos, [int[]]$TNavy, [bool]$TCatWarn, [hashtable]$TCell) {
-            $rNum = $StartRow
-            if ($TRows.Count -eq 0) {
-                $lastL = ColLetter $ColCount
-                [void]$sb.AppendFormat('<row r="{0}" ht="24" customHeight="1">', $rNum)
-                [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="23"><is><t>該当データなし</t></is></c>', $rNum)
-                for ($c = 1; $c -lt $ColCount; $c++) {
-                    [void]$sb.AppendFormat('<c r="{0}{1}" s="23"/>', (ColLetter ($c + 1)), $rNum)
-                }
-                [void]$sb.Append('</row>')
-                if ($ColCount -gt 1) { $merges.Add("A${rNum}:${lastL}${rNum}") }
-                return ($rNum + 1)
-            }
-            for ($r = 0; $r -lt $TRows.Count; $r++) {
-                if (($r % 32) -eq 0) {
-                    if ($null -ne $PumpCallback) { & $PumpCallback }
-                    if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
-                }
-                $rowVals = $TRows[$r]
-                $isZebra = (($r % 2) -eq 1)
-                $ht = 22.0
-                if ($TWrap.Count -gt 0) {
-                    $wTexts = New-Object System.Collections.Generic.List[string]
-                    $wWidths = New-Object System.Collections.Generic.List[double]
-                    foreach ($wc in $TWrap) {
-                        $wTexts.Add([string]$rowVals[$wc - 1])
-                        $wWidths.Add($(if (($wc - 1) -lt $ColWidths.Count) { [double]$ColWidths[$wc - 1] } else { 24.0 }))
-                    }
-                    $ht = Get-EstimatedRowHeight -Texts $wTexts.ToArray() -ColWidths $wWidths.ToArray() -MinHeight 22.0 -MaxHeight 110.0
-                }
-                [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<row r="{0}" ht="{1:0.#}" customHeight="1">', $rNum, $ht)
-
-                for ($c = 0; $c -lt $ColCount; $c++) {
-                    $ref = (ColLetter ($c + 1)) + $rNum
-                    $v = $rowVals[$c]
-                    $col1 = $c + 1
-                    $isWarn = $false
-                    if ($TWarn -contains $col1) {
-                        if (Test-WarningCellText -Text ([string]$v)) { $isWarn = $true }
-                    }
-                    if (-not $isWarn -and $TWarnPat.ContainsKey($col1)) {
-                        if ([string]$v -match $TWarnPat[$col1]) { $isWarn = $true }
-                    }
-                    if (-not $isWarn -and $TCatWarn -and $col1 -eq 2 -and $rowVals.Count -gt 0) {
-                        if (Test-WarningCellText -Text ([string]$rowVals[0])) { $isWarn = $true }
-                    }
-                    if (-not $isWarn -and ($TWarnPos -contains $col1) -and ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal])) {
-                        if ([double]$v -gt 0) { $isWarn = $true }
-                    }
-
-                    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                        $cellKey = "$r,$col1"
-                        if ($isWarn) {
-                            $st = 22
-                        }
-                        elseif ($TCell.ContainsKey($cellKey)) {
-                            $baseSt = [int]$TCell[$cellKey]
-                            $st = if ($isZebra) { $baseSt + 1 } else { $baseSt }
-                        }
-                        elseif ($TNum.ContainsKey($col1)) {
-                            $baseSt = [int]$TNum[$col1]
-                            $st = if ($isZebra) { $baseSt + 1 } else { $baseSt }
-                        }
-                        else {
-                            $st = if ($isZebra) { 5 } else { 4 }
-                        }
-                        [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                    }
-                    else {
-                        $sv = [string]$v
-                        if ($isWarn) {
-                            $st = if ($TCenter -contains $col1) { 21 } else { 20 }
-                        }
-                        elseif (($TNavy -contains $col1) -and $sv -like '最適*') {
-                            $st = if ($isZebra) { 38 } else { 37 }
-                        }
-                        elseif ($TWrap -contains $col1) {
-                            $st = if ($isZebra) { 19 } else { 18 }
-                        }
-                        elseif ($TCenter -contains $col1) {
-                            $st = if ($isZebra) { 17 } else { 16 }
-                        }
-                        else {
-                            $st = if ($isZebra) { 5 } else { 4 }
-                        }
-                        [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEsc $sv))
-                    }
-                }
-                [void]$sb.Append('</row>')
-                $rNum++
-            }
-            return $rNum
-        }
-
-        # Row 4: Table Header, data from row 5
-        Add-OxHeaderRow 4 $Headers
-        $rNum = Add-OxTableRows 5 $Headers.Count @($Rows) $NumColStyles $CenterCols $WrapCols $WarnCols $WarnColPatterns $WarnPositiveIntCols $NavyOptimalCols $HighlightCatOnWarnCol1 $CellStyles
-        if ($null -ne $Layout) { $Layout['main'] = @{ HeaderRow = 4; FirstRow = 5; LastRow = $rNum - 1; Count = @($Rows).Count } }
-
-        $filterLast = [Math]::Max(4, $rNum - 1)
-        if ($null -ne $SummaryFooterRow -and $Rows.Count -gt 0) {
-            $rNum++
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $rNum)
-            for ($c = 0; $c -lt $Headers.Count; $c++) {
-                $ref = (ColLetter ($c + 1)) + $rNum
-                $v = $SummaryFooterRow[$c]
-                $col1 = $c + 1
-                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                    $st = if ($SummaryFooterStyles.ContainsKey($col1)) { [int]$SummaryFooterStyles[$col1] } else { 30 }
-                    if (($SummaryFooterWarnCols -contains $col1) -and [double]$v -gt 0) { $st = 35 }
-                    [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                }
-                else {
-                    $st = if ($CenterCols -contains $col1) { 34 } else { 29 }
-                    [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEsc ([string]$v)))
-                }
-            }
-            [void]$sb.Append('</row>')
-            $rNum++
-        }
-
-        # Further sections: a navy section title across the sheet, a header row and the rows.
-        foreach ($sec in $Sections) {
-            $rNum++
-            $titleRow = $rNum
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $titleRow)
-            [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="24"><is><t>{1}</t></is></c>', $titleRow, (XmlEsc ([string]$sec.Title)))
-            for ($c = 1; $c -lt $Headers.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="24"/>', (ColLetter ($c + 1)), $titleRow) }
-            [void]$sb.Append('</row>')
-            if ($Headers.Count -gt 1) { $merges.Add("A${titleRow}:${endL}${titleRow}") }
-            $secHdrs = [string[]]$sec.Headers
-            Add-OxHeaderRow ($titleRow + 1) $secHdrs
-            $secRows = @($sec.Rows)
-            $get = { param($k, $d) if ($sec.ContainsKey($k) -and $null -ne $sec[$k]) { $sec[$k] } else { $d } }
-            $next = Add-OxTableRows ($titleRow + 2) $secHdrs.Count $secRows (& $get 'NumColStyles' @{}) ([int[]]@(& $get 'CenterCols' @())) ([int[]]@(& $get 'WrapCols' @())) ([int[]]@(& $get 'WarnCols' @())) @{} ([int[]]@(& $get 'WarnPositiveIntCols' @())) ([int[]]@(& $get 'NavyOptimalCols' @())) $false @{}
-            if ($null -ne $Layout -and $sec.ContainsKey('Key')) {
-                $Layout[[string]$sec.Key] = @{ TitleRow = $titleRow; HeaderRow = $titleRow + 1; FirstRow = $titleRow + 2; LastRow = $next - 1; Count = $secRows.Count }
-            }
-            $minRows = [int](& $get 'MinRows' 0)
-            $rNum = [Math]::Max($next, $titleRow + $minRows)
-        }
-
-        [void]$sb.Append('</sheetData>')
-        [void]$sb.AppendFormat('<autoFilter ref="A4:{0}{1}"/>', $endL, $filterLast)
-        [void]$sb.AppendFormat('<mergeCells count="{0}">', $merges.Count)
-        foreach ($mg in $merges) { [void]$sb.AppendFormat('<mergeCell ref="{0}"/>', $mg) }
-        [void]$sb.Append('</mergeCells>')
-        [void]$sb.Append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
-        [void]$sb.Append('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
-        [void]$sb.Append('</worksheet>')
-        if ($null -ne $Layout) { $Layout['end'] = $rNum }
-        return $sb.ToString()
+        return [AuroraAnalyzer.OoxmlColRef]::Letter($colIndex1Based)
     }
 
     # Display format -> base cell style of the workbook styles (the zebra row uses base + 1).
     function Get-OxNumStyles([hashtable]$Formats) {
         $map = @{ '#,##0' = 6; '#,##0.00' = 8; '0.0%' = 10; '#,##0.0' = 12; '0.000' = 14; '#,##0.00"倍"' = 39; '#,##0.00####' = 41; '[=0]0.0%;[<0.001]"<0.1%";0.0%' = 43; '#,##0"（抽出推定）"' = 45 }
         $styles = @{}
-        foreach ($k in $Formats.Keys) { if ($map.ContainsKey([string]$Formats[$k])) { $styles[$k] = $map[[string]$Formats[$k]] } }
+        if ($null -ne $Formats) {
+            foreach ($k in $Formats.Keys) { if ($map.ContainsKey([string]$Formats[$k])) { $styles[$k] = $map[[string]$Formats[$k]] } }
+        }
         return $styles
     }
 
     function Get-OxFooterStyles([hashtable]$Formats) {
         $map = @{ '#,##0' = 30; '#,##0.00' = 31; '0.0%' = 32; '#,##0.0' = 33 }
         $styles = @{}
-        foreach ($k in $Formats.Keys) { if ($map.ContainsKey([string]$Formats[$k])) { $styles[$k] = $map[[string]$Formats[$k]] } }
+        if ($null -ne $Formats) {
+            foreach ($k in $Formats.Keys) { if ($map.ContainsKey([string]$Formats[$k])) { $styles[$k] = $map[[string]$Formats[$k]] } }
+        }
         return $styles
-    }
-
-    function Build-SummarySheetXml {
-        param(
-            [string]$Title,
-            [string]$Subtitle,
-            $AnalysisObj,
-            $RoleSummaryItems,
-            $TypeSummaryItems,
-            [string]$SizeKpiLbl,
-            [string]$SizeColHdr,
-            [bool]$IsDetailed,
-            [ref]$OutTopStartRow,
-            [ref]$OutTopEndRow,
-            [ref]$OutLastRow,
-            [ref]$OutCapStartRow,
-            [ref]$OutCapEndRow,
-            [ref]$OutChartRow
-        )
-
-        $colW = @(6, 24, 17, 13, 11, 8, 15, 11, 14, 11, 8, 32)
-        $endL = ColLetter 12
-        $sb = New-Object System.Text.StringBuilder 65536
-        $merges = New-Object System.Collections.Generic.List[string]
-        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-        [void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
-        [void]$sb.Append('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
-        [void]$sb.Append('<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>')
-        [void]$sb.Append('<sheetFormatPr defaultRowHeight="22"/>')
-        [void]$sb.Append('<cols>')
-        for ($i = 0; $i -lt $colW.Count; $i++) {
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<col min="{0}" max="{0}" width="{1}" customWidth="1"/>', ($i + 1), $colW[$i])
-        }
-        [void]$sb.Append('</cols><sheetData>')
-
-        [void]$sb.Append('<row r="1" ht="32" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A1" t="inlineStr" s="1"><is><t>{0}</t></is></c>', (XmlEsc $Title))
-        for ($c = 1; $c -lt 12; $c++) { [void]$sb.AppendFormat('<c r="{0}1" s="1"/>', (ColLetter ($c + 1))) }
-        [void]$sb.Append('</row>')
-        $merges.Add("A1:${endL}1")
-
-        [void]$sb.Append('<row r="2" ht="22" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A2" t="inlineStr" s="2"><is><t>{0}</t></is></c>', (XmlEsc $Subtitle))
-        for ($c = 1; $c -lt 12; $c++) { [void]$sb.AppendFormat('<c r="{0}2" s="2"/>', (ColLetter ($c + 1))) }
-        [void]$sb.Append('</row>')
-        $merges.Add("A2:${endL}2")
-        [void]$sb.Append('<row r="3" ht="10" customHeight="1"/>')
-
-        function Add-XmlKpiBand([int]$rLbl, [object[]]$kpis) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="20" customHeight="1">', $rLbl)
-            foreach ($k in $kpis) {
-                $st = if ($k.Warn) { 27 } else { 25 }
-                $c1L = ColLetter $k.Col1; $c2L = ColLetter $k.Col2
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="{2}"><is><t>{3}</t></is></c><c r="{4}{1}" s="{2}"/>', $c1L, $rLbl, $st, (XmlEsc $k.Label), $c2L)
-                $merges.Add("${c1L}${rLbl}:${c2L}${rLbl}")
-            }
-            [void]$sb.Append('</row>')
-            $rVal = $rLbl + 1
-            [void]$sb.AppendFormat('<row r="{0}" ht="30" customHeight="1">', $rVal)
-            foreach ($k in $kpis) {
-                $st = if ($k.Warn) { 28 } else { 26 }
-                $c1L = ColLetter $k.Col1; $c2L = ColLetter $k.Col2
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="{2}"><is><t>{3}</t></is></c><c r="{4}{1}" s="{2}"/>', $c1L, $rVal, $st, (XmlEsc ([string]$k.Display)), $c2L)
-                $merges.Add("${c1L}${rVal}:${c2L}${rVal}")
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        function Add-XmlSecHdr([int]$r, [string]$txt) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $r)
-            [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="24"><is><t>{1}</t></is></c>', $r, (XmlEsc $txt))
-            for ($c = 1; $c -lt 12; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="24"/>', (ColLetter ($c + 1)), $r) }
-            [void]$sb.Append('</row>')
-            $merges.Add("A${r}:${endL}${r}")
-        }
-
-        function Add-XmlTblHdr([int]$r, [string[]]$hdrs) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="26" customHeight="1">', $r)
-            for ($c = 0; $c -lt $hdrs.Count; $c++) {
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="3"><is><t>{2}</t></is></c>', (ColLetter ($c + 1)), $r, (XmlEsc $hdrs[$c]))
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        function Add-XmlDataRow([int]$r, [object[]]$vals, [bool]$isZebra, [hashtable]$numSt, [int[]]$cCols, [int[]]$wCols, [int[]]$warnCols, [int[]]$warnPosCols) {
-            $ht = 22.0
-            if ($wCols.Count -gt 0) {
-                $wt = @(); $ww = @()
-                foreach ($wc in $wCols) { $wt += [string]$vals[$wc - 1]; $ww += [double]$colW[$wc - 1] }
-                $ht = Get-EstimatedRowHeight -Texts $wt -ColWidths $ww -MinHeight 22.0 -MaxHeight 90.0
-            }
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<row r="{0}" ht="{1:0.#}" customHeight="1">', $r, $ht)
-            for ($c = 0; $c -lt $vals.Count; $c++) {
-                $col1 = $c + 1; $ref = (ColLetter $col1) + $r; $v = $vals[$c]
-                $isW = (($warnCols -contains $col1) -and (Test-WarningCellText -Text ([string]$v))) -or
-                       (($warnPosCols -contains $col1) -and ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and [double]$v -gt 0)
-                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                    $st = if ($isW) { 22 } elseif ($numSt.ContainsKey($col1)) { $b = [int]$numSt[$col1]; if ($isZebra) { $b + 1 } else { $b } } else { if ($isZebra) { 5 } else { 4 } }
-                    [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                }
-                else {
-                    $st = if ($isW) { if ($cCols -contains $col1) { 21 } else { 20 } } elseif ($wCols -contains $col1) { if ($isZebra) { 19 } else { 18 } } elseif ($cCols -contains $col1) { if ($isZebra) { 17 } else { 16 } } else { if ($isZebra) { 5 } else { 4 } }
-                    [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEsc ([string]$v)))
-                }
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        function Add-XmlTotalRow([int]$r, [object[]]$vals, [hashtable]$totSt, [int[]]$cCols, [int[]]$warnPosCols) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $r)
-            for ($c = 0; $c -lt $vals.Count; $c++) {
-                $col1 = $c + 1; $ref = (ColLetter $col1) + $r; $v = $vals[$c]
-                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                    $st = if (($warnPosCols -contains $col1) -and [double]$v -gt 0) { 35 } elseif ($totSt.ContainsKey($col1)) { [int]$totSt[$col1] } else { 30 }
-                    [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                }
-                else {
-                    $st = if ($cCols -contains $col1) { 34 } else { 29 }
-                    [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEsc ([string]$v)))
-                }
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        function Add-XmlMergedRow([int]$r, [object[]]$spans, [object[]]$vals, [int[]]$styles, [double]$ht) {
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<row r="{0}" ht="{1:0.#}" customHeight="1">', $r, $ht)
-            for ($k = 0; $k -lt $spans.Count; $k++) {
-                $sp = $spans[$k]; $v = $vals[$k]; $st = $styles[$k]
-                $c1L = ColLetter $sp.C1; $c2L = ColLetter $sp.C2
-                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                    [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}{1}" s="{2}"><v>{3}</v></c>', $c1L, $r, $st, $v)
-                }
-                else {
-                    [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="{2}"><is><t>{3}</t></is></c>', $c1L, $r, $st, (XmlEsc ([string]$v)))
-                }
-                for ($cc = $sp.C1 + 1; $cc -le $sp.C2; $cc++) {
-                    [void]$sb.AppendFormat('<c r="{0}{1}" s="{2}"/>', (ColLetter $cc), $r, $st)
-                }
-                if ($sp.C2 -gt $sp.C1) { $merges.Add("${c1L}${r}:${c2L}${r}") }
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        Add-XmlKpiBand 4 @(
-            @{ Col1 = 1;  Col2 = 2;  Label = '総テーブル数';           Display = ("{0:#,##0} テーブル" -f $AnalysisObj.TableCount); Warn = $false },
-            @{ Col1 = 3;  Col2 = 4;  Label = '総レコード数';           Display = ("{0:#,##0} 件" -f $AnalysisObj.TotalRows); Warn = ($AnalysisObj.TotalRows -eq 0) },
-            @{ Col1 = 5;  Col2 = 6;  Label = $SizeKpiLbl;              Display = ("{0:#,##0.00} MB" -f ($AnalysisObj.TotalFileBytes / 1MB)); Warn = $false },
-            @{ Col1 = 7;  Col2 = 8;  Label = '推定InnoDB（行バイト概算）'; Display = ("{0:#,##0.00} MB" -f ($AnalysisObj.TotalEstInnoDbBytes / 1MB)); Warn = $false },
-            @{ Col1 = 9;  Col2 = 10; Label = '総カラム数 / PK候補';    Display = ("{0} 列 / PK {1} 列" -f $AnalysisObj.TotalColumns, $AnalysisObj.CandidatePkColumnCount); Warn = $false },
-            @{ Col1 = 11; Col2 = 12; Label = '検出警告 (高/中/低)';    Display = ("高 {0} / 中 {1} / 低 {2} (計 {3})" -f $AnalysisObj.HighWarningCount, $AnalysisObj.MediumWarningCount, $AnalysisObj.LowWarningCount, $AnalysisObj.TotalWarningCount); Warn = ($AnalysisObj.TotalWarningCount -gt 0) }
-        )
-        [void]$sb.Append('<row r="6" ht="8" customHeight="1"/>')
-        Add-XmlKpiBand 7 @(
-            @{ Col1 = 1;  Col2 = 2;  Label = '全体セルNULL率';            Display = ("{0:0.0%}" -f $AnalysisObj.OverallAvgNullRate); Warn = ($AnalysisObj.OverallAvgNullRate -ge 0.30) },
-            @{ Col1 = 3;  Col2 = 4;  Label = '平均行長 / 最大行長';       Display = ("{0:#,##0.0} B / {1:#,##0} B" -f $AnalysisObj.OverallAvgRowBytes, $AnalysisObj.OverallMaxRowBytes); Warn = $false },
-            @{ Col1 = 5;  Col2 = 6;  Label = '偏り高リスク / 大容量列';   Display = ("偏り {0} 列 / 大容量 {1} 列" -f $AnalysisObj.HighSkewColumnCount, $AnalysisObj.LargeColumnCount); Warn = ($AnalysisObj.HighSkewColumnCount -gt 0 -or $AnalysisObj.LargeColumnCount -gt 0) },
-            @{ Col1 = 7;  Col2 = 8;  Label = '検出リレーション / 孤立行'; Display = ("{0} 件 / 孤立 {1:#,##0} 行" -f $AnalysisObj.Relationships.Count, $AnalysisObj.TotalOrphanRows); Warn = ($AnalysisObj.TotalOrphanRows -gt 0) },
-            @{ Col1 = 9;  Col2 = 10; Label = '空テーブル / 書式異常行';   Display = ("空 {0} 表 / 異常 {1:#,##0} 行" -f $AnalysisObj.EmptyTableCount, $AnalysisObj.RaggedRowTotal); Warn = ($AnalysisObj.EmptyTableCount -gt 0 -or $AnalysisObj.RaggedRowTotal -gt 0) },
-            @{ Col1 = 11; Col2 = 12; Label = '推定ACU目安 (現状 / 10倍)'; Display = ("{0:0.0} ACU / {1:0.0} ACU" -f $AnalysisObj.EstMinAcuCurrent, $AnalysisObj.EstMinAcu10x); Warn = $false }
-        )
-        [void]$sb.Append('<row r="9" ht="10" customHeight="1"/>')
-
-        $r = 10
-        if ($AnalysisObj.HasActualStorage) {
-            # Measured InnoDB size from information_schema (DB connections only); the estimate above is not replaced.
-            Add-XmlKpiBand 10 @(
-                @{ Col1 = 1;  Col2 = 2;  Label = '実Data (MB)';               Display = ("{0:#,##0.00} MB" -f ($AnalysisObj.TotalActualDataBytes / 1MB)); Warn = $false },
-                @{ Col1 = 3;  Col2 = 4;  Label = '実Index (MB)';              Display = ("{0:#,##0.00} MB" -f ($AnalysisObj.TotalActualIndexBytes / 1MB)); Warn = $false },
-                @{ Col1 = 5;  Col2 = 6;  Label = '断片化空き DATA_FREE (MB)'; Display = ("{0:#,##0.00} MB" -f ($AnalysisObj.TotalActualDataFree / 1MB)); Warn = $false },
-                @{ Col1 = 7;  Col2 = 8;  Label = '実Data+Index (MB)';         Display = ("{0:#,##0.00} MB" -f (($AnalysisObj.TotalActualDataBytes + $AnalysisObj.TotalActualIndexBytes) / 1MB)); Warn = $false },
-                @{ Col1 = 9;  Col2 = 10; Label = '実容量取得テーブル';        Display = ("{0} / {1} 表" -f $AnalysisObj.ActualStorageTableCount, $AnalysisObj.TableCount); Warn = $false },
-                @{ Col1 = 11; Col2 = 12; Label = '実測換算ACU (Buffer Pool換算でありCPU使用率ではない)'; Display = ("{0:0.0} ACU" -f $AnalysisObj.ActualStorageAcu); Warn = $false }
-            )
-            [void]$sb.Append('<row r="12" ht="10" customHeight="1"/>')
-            $r = 13
-        }
-        Add-XmlSecHdr $r '1. テーブル別レコード数・容量構成比 TOP15 (性能試験データ規模)'; $r++
-        Add-XmlTblHdr $r @('順位','テーブル名','推定役割','レコード数','件数構成比','列数',$SizeColHdr,'容量構成比','推定InnoDB(KB)','平均NULL率','警告数','健全性・注意点'); $r++
-        $topList = @($AnalysisObj.Tables | Select-Object -First 15)
-        $OutTopStartRow.Value = $r
-        for ($i = 0; $i -lt $topList.Count; $i++) {
-            $t = $topList[$i]
-            Add-XmlDataRow $r @(($i + 1), $t.TableName, $t.InferredRole, [double]$t.RowCount, [double]$t.RowShare, [double]$t.ColumnCount, ($t.FileSizeBytes / 1024.0), [double]$t.SizeShare, ($t.EstInnoDbBytes / 1024.0), $(if ($t.RowCount -gt 0) { [double]$t.AvgNullRate } else { $script:ReportNoData }), [double]$t.WarningCount, $(if ($t.WarningSummary) { $t.WarningSummary } else { '正常' })) (($i % 2) -eq 1) @{1=6;4=6;5=10;6=6;7=8;8=10;9=12;10=10;11=6} @(1,3,6,11) @(12) @(12) @(11)
-            $r++
-        }
-        $OutTopEndRow.Value = $r - 1
-        $totRowLabel = if ($AnalysisObj.TableCount -gt 15) { "全$($AnalysisObj.TableCount)テーブル合計" } else { "全体合計 ($($AnalysisObj.TableCount)テーブル)" }
-        Add-XmlTotalRow $r @('計', $totRowLabel, '-', [double]$AnalysisObj.TotalRows, 1.0, [double]$AnalysisObj.TotalColumns, ($AnalysisObj.TotalFileBytes / 1024.0), 1.0, ($AnalysisObj.TotalEstInnoDbBytes / 1024.0), (Format-ReportInvariant 'セル加重 {0:0.0%}' $AnalysisObj.OverallAvgNullRate), [double]$AnalysisObj.TotalWarningCount, ("高 {0} / 中 {1} / 低 {2}" -f $AnalysisObj.HighWarningCount, $AnalysisObj.MediumWarningCount, $AnalysisObj.LowWarningCount)) @{4=30;5=32;6=30;7=31;8=32;9=33;11=30} @(1,3,6,11) @(11)
-        $r += 2
-
-        # 1-2: size share of every table (top 10 and the rest): the data of the doughnut chart.
-        $capItems = @(Get-CapacityShareItems -Analysis $AnalysisObj)
-        $OutCapStartRow.Value = 0
-        $OutCapEndRow.Value = 0
-        if ($capItems.Count -gt 0) {
-            Add-XmlSecHdr $r '1-2. データ容量構成比 上位10テーブル＋その他 (全テーブルの容量に対する比率)'; $r++
-            Add-XmlTblHdr $r @('順位', 'テーブル名', $SizeColHdr, '容量構成比'); $r++
-            $OutCapStartRow.Value = $r
-            for ($i = 0; $i -lt $capItems.Count; $i++) {
-                Add-XmlDataRow $r $capItems[$i] (($i % 2) -eq 1) @{1=6;3=8;4=10} @(1) @() @() @()
-                $r++
-            }
-            $OutCapEndRow.Value = $r - 1
-            $r++
-        }
-        # Rows kept free for the record-count bar chart and the size doughnut (side by side).
-        $OutChartRow.Value = $r
-        $r += 18
-
-        Add-XmlSecHdr $r '2. 推定役割別テーブル構成サマリー (データ分類・規模内訳)'; $r++
-        Add-XmlTblHdr $r @('No','推定役割','テーブル数','テーブル比','合計レコード数','件数構成比','合計列数',$SizeColHdr,'容量構成比','推定InnoDB(KB)','警告数','該当テーブル例 (上位)'); $r++
-        for ($i = 0; $i -lt $RoleSummaryItems.Count; $i++) {
-            $rg = $RoleSummaryItems[$i]
-            $tblSh = if ($AnalysisObj.TableCount -gt 0) { [double]$rg.TableCount / $AnalysisObj.TableCount } else { 0.0 }
-            $rowSh = if ($AnalysisObj.TotalRows -gt 0) { [double]$rg.TotalRows / $AnalysisObj.TotalRows } else { 0.0 }
-            $szSh  = if ($AnalysisObj.TotalFileBytes -gt 0) { [double]$rg.TotalFileBytes / $AnalysisObj.TotalFileBytes } else { 0.0 }
-            $exTxt = ($rg.Examples -join ', ') + $(if ($rg.TableCount -gt $rg.Examples.Count) { " 他$($rg.TableCount - $rg.Examples.Count)" } else { '' })
-            Add-XmlDataRow $r @(($i + 1), $rg.Role, [double]$rg.TableCount, $tblSh, [double]$rg.TotalRows, $rowSh, [double]$rg.TotalCols, ($rg.TotalFileBytes / 1024.0), $szSh, ($rg.TotalInnoBytes / 1024.0), [double]$rg.WarningCount, $exTxt) (($i % 2) -eq 1) @{1=6;3=6;4=10;5=6;6=10;7=6;8=8;9=10;10=12;11=6} @(1,3,7,11) @(12) @(2) @(11)
-            $r++
-        }
-        Add-XmlTotalRow $r @('計', '全役割合計', [double]$AnalysisObj.TableCount, 1.0, [double]$AnalysisObj.TotalRows, 1.0, [double]$AnalysisObj.TotalColumns, ($AnalysisObj.TotalFileBytes / 1024.0), 1.0, ($AnalysisObj.TotalEstInnoDbBytes / 1024.0), [double]$AnalysisObj.TotalWarningCount, "空テーブル $($AnalysisObj.EmptyTableCount) 件") @{3=30;4=32;5=30;6=32;7=30;8=31;9=32;10=33;11=30} @(1,3,7,11) @(11)
-        $r += 2
-
-        Add-XmlSecHdr $r '3. データ型別カラム構成 ＆ 品質サマリー (全カラム内訳)'; $r++
-        Add-XmlTblHdr $r @('No','推定データ型','カラム数','構成比','PK候補','区分列','平均NULL率','平均ユニーク率','平均長(B)','最大長(B)','偏り/全NULL','代表カラム例'); $r++
-        $totCD = [Math]::Max(1, $AnalysisObj.TotalColumns)
-        for ($i = 0; $i -lt $TypeSummaryItems.Count; $i++) {
-            $tg = $TypeSummaryItems[$i]
-            $avgN = if ($tg.ColCount -gt 0) { $tg.NullRateSum / $tg.ColCount } else { 0.0 }
-            $avgC = if ($tg.ColCount -gt 0) { $tg.CardRateSum / $tg.ColCount } else { 0.0 }
-            $avgB = if ($tg.NonEmptyCols -gt 0) { ($tg.AvgByteSum / $tg.NonEmptyCols) } else { 0.0 }
-            $rTxt = if ($tg.HighSkewCnt -gt 0 -or $tg.AllNullCnt -gt 0) { "偏り:$($tg.HighSkewCnt) / 全NULL:$($tg.AllNullCnt)" } else { '正常' }
-            $exTxt = ($tg.Examples -join ', ') + $(if ($tg.ColCount -gt $tg.Examples.Count) { " 他$($tg.ColCount - $tg.Examples.Count)" } else { '' })
-            Add-XmlDataRow $r @(($i + 1), $tg.DataType, [double]$tg.ColCount, [double]($tg.ColCount / $totCD), [double]$tg.PkCount, [double]$tg.CatCount, $avgN, $avgC, $avgB, [double]$tg.MaxByteLen, $rTxt, $exTxt) (($i % 2) -eq 1) @{1=6;3=6;4=10;5=6;6=6;7=10;8=10;9=12;10=6} @(1,3,5,6,11) @(11,12) @(11) @()
-            $r++
-        }
-        $r++
-
-        $topW = @($AnalysisObj.Warnings | Select-Object -First 20)
-        $wSpans = @(@{C1=1;C2=1}, @{C1=2;C2=2}, @{C1=3;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=7}, @{C1=8;C2=12})
-        Add-XmlSecHdr $r ("4. 検出された主要警告・リスクサマリー (上位{0}件 / 全{1}件)" -f $topW.Count, $AnalysisObj.Warnings.Count); $r++
-        Add-XmlMergedRow $r $wSpans @('重要度','カテゴリ','テーブル名','カラム名','検出値・指標','Aurora / 性能試験への影響 ＆ 推奨アクション') @(3,3,3,3,3,3) 26; $r++
-        if ($topW.Count -eq 0) {
-            Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('警告・注意項目は検出されませんでした (良好)') @(23) 24; $r++
-        }
-        else {
-            for ($i = 0; $i -lt $topW.Count; $i++) {
-                $w = $topW[$i]; $z = (($i % 2) -eq 1)
-                $actTxt = "【影響】$($w.PerfImpact)  【対策】$($w.Recommendation)"
-                $isHM = ($w.Severity -eq '高' -or $w.Severity -eq '中')
-                $s0 = if ($isHM) { 21 } else { if ($z) { 17 } else { 16 } }
-                $s2 = if ($z) { 5 } else { 4 }
-                $sW = if ($z) { 19 } else { 18 }
-                $ht = Get-EstimatedRowHeight -Texts @($w.MetricValue, $actTxt) -ColWidths @(34.0, 76.0) -MinHeight 24.0 -MaxHeight 85.0
-                Add-XmlMergedRow $r $wSpans @($w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.MetricValue, $actTxt) @($s0, $s0, $s2, $s2, $sW, $sW) $ht; $r++
-            }
-        }
-        $r++
-
-        Add-XmlSecHdr $r '5. テーブル間リレーション概要 ＆ JMeterパラメータ化適性ハイライト'; $r++
-        $rSpans = @(@{C1=1;C2=1}, @{C1=2;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=5}, @{C1=6;C2=7}, @{C1=8;C2=8}, @{C1=9;C2=10}, @{C1=11;C2=12})
-        Add-XmlMergedRow $r $rSpans @('No','親テーブル.PK → 子テーブル.FK','参照一致率','孤立行数','平均 / P95 (子/親)','最大(子/親)','リスク評価','所見・スーパーユーザー情報') @(3,3,3,3,3,3,3,3) 25; $r++
-        $topR = @($AnalysisObj.Relationships | Select-Object -First 10)
-        if ($topR.Count -eq 0) {
-            Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('自動推定されたテーブル間FKリレーションはありません') @(23) 24; $r++
-        }
-        else {
-            for ($i = 0; $i -lt $topR.Count; $i++) {
-                $rl = $topR[$i]; $z = (($i % 2) -eq 1)
-                $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sP = if ($z) { 11 } else { 10 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
-                $sOrp = if ($rl.StatsAvailable -and $rl.OrphanRows -gt 0) { 22 } else { $sI }
-                $sRsk = if (Test-WarningCellText -Text $rl.RiskLevel) { 21 } else { $sC }
-                $sNt  = if (Test-WarningCellText -Text $rl.Note) { 20 } else { $sW }
-                $ht = Get-EstimatedRowHeight -Texts @($rl.Note) -ColWidths @(40.0) -MinHeight 22.0 -MaxHeight 65.0
-                Add-XmlMergedRow $r $rSpans @([double]($i + 1), "$($rl.ParentTable).$($rl.ParentColumn) → $($rl.ChildTable).$($rl.ChildColumn)", $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.MatchRate } else { $script:ReportNotComputed }), $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.OrphanRows } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { "平均 {0:0.00} / P95 {1:0.0}" -f $rl.FanOutAvg, $rl.FanOutP95 } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { Get-KnownNumber $rl.FanOutMax } else { $script:ReportNotComputed }), $rl.RiskLevel, $rl.Note) @($sI, $sT, $sP, $sOrp, $sC, $sI, $sRsk, $sNt) $ht; $r++
-            }
-        }
-        $r++
-
-        $jSpans = @(@{C1=1;C2=1}, @{C1=2;C2=2}, @{C1=3;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=5}, @{C1=6;C2=7}, @{C1=8;C2=12})
-        Add-XmlMergedRow $r $jSpans @('No','テーブル名','キーカラム','データ型','一意キー数','JMeter並列適性','推奨設定・活用指針') @(3,3,3,3,3,3,3) 25; $r++
-        $topJ = @($AnalysisObj.JMeterCandidates | Select-Object -First 8)
-        if ($topJ.Count -eq 0) {
-            Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('該当するJMeter一意キー候補 (10件以上) はありません') @(23) 24; $r++
-        }
-        else {
-            for ($i = 0; $i -lt $topJ.Count; $i++) {
-                $jc = $topJ[$i]; $z = (($i % 2) -eq 1)
-                $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
-                $sSuit = if ($jc.Suitability -like '最適*') { if ($z) { 38 } else { 37 } } elseif (Test-WarningCellText -Text $jc.Suitability) { 21 } else { $sC }
-                $ht = Get-EstimatedRowHeight -Texts @($jc.RecommendedUsage) -ColWidths @(76.0) -MinHeight 22.0 -MaxHeight 65.0
-                Add-XmlMergedRow $r $jSpans @([double]($i + 1), $jc.TableName, $jc.KeyColumn, $jc.DataType, [double]$jc.UniqueCount, $jc.Suitability, $jc.RecommendedUsage) @($sI, $sT, $sT, $sC, $sI, $sSuit, $sW) $ht; $r++
-            }
-        }
-        $r++
-
-        Add-XmlSecHdr $r '6. Aurora Serverless v2 (MySQL 8.4.7) 性能試験向け総合所見'; $r++
-        foreach ($ins in $AnalysisObj.AuroraInsights) {
-            $ht = Get-EstimatedRowHeight -Texts @($ins) -ColWidths @(165.0) -MinHeight 26.0 -MaxHeight 85.0
-            Add-XmlMergedRow $r @(@{C1=1;C2=12}) @($ins) @(36) $ht; $r++
-        }
-        if (-not $IsDetailed) {
-            Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('※ カテゴリ分布・数値統計ヒストグラム・時系列分析・リレーション詳細・性能試験ガイド全件シートを出力するには、ダイアログの「詳細分析」にチェックを入れて実行してください。') @(23) 22; $r++
-        }
-
-        $OutLastRow.Value = $r - 1
-        [void]$sb.Append('</sheetData>')
-        [void]$sb.AppendFormat('<mergeCells count="{0}">', $merges.Count)
-        foreach ($mg in $merges) { [void]$sb.AppendFormat('<mergeCell ref="{0}"/>', $mg) }
-        [void]$sb.Append('</mergeCells>')
-        [void]$sb.Append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
-        [void]$sb.Append('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
-        [void]$sb.Append('</worksheet>')
-        return $sb.ToString()
     }
 
     $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
@@ -16956,197 +18292,20 @@ function Export-AnalysisToOpenXml {
     $srcColHeader = if ($isDirectDb) { '取得元 (DB.テーブル)' } else { 'CSVファイル名' }
     $tblSheetTitle = if ($isDirectDb) { 'テーブル別詳細一覧 (DB直接分析・CSV未出力)' } else { 'テーブル別詳細一覧 (全CSVファイルプロファイル)' }
 
-    $allCols = @($Analysis.Tables | ForEach-Object { $_.Columns })
+    $allColsList = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $Analysis.Tables) {
+        foreach ($c in $t.Columns) { $allColsList.Add($c) }
+    }
+    $allCols = $allColsList.ToArray()
     $roleSummary = @(Get-RoleSummaryItems -Analysis $Analysis)
     $typeSummary = @(Get-TypeSummaryItems -AllCols $allCols)
 
-    $sheetNames  = New-Object System.Collections.Generic.List[string]
-    $sheetXmls   = New-Object System.Collections.Generic.List[string]
-    # Chart definitions per sheet (same order as the sheets; $null = no chart). Anchors are zero-based cells.
-    $sheetCharts = New-Object System.Collections.Generic.List[object]
-
-    # ---- 01_サマリー ----
-    $topStartRow1 = 12
-    $topEndRow1 = 12
-    $summaryLastRow1 = 20
-    $capStartRow1 = 0
-    $capEndRow1 = 0
-    $chartRow1 = 0
-    $s1Xml = Build-SummarySheetXml `
-        -Title 'Aurora Serverless v2 (MySQL 8.4.7) 性能試験用データ分析レポート — サマリー' `
-        -Subtitle $subInfo -AnalysisObj $Analysis -RoleSummaryItems $roleSummary -TypeSummaryItems $typeSummary `
-        -SizeKpiLbl $sizeKpiLabel -SizeColHdr $sizeColHeader -IsDetailed ([bool]$DetailedAnalysis) `
-        -OutTopStartRow ([ref]$topStartRow1) -OutTopEndRow ([ref]$topEndRow1) -OutLastRow ([ref]$summaryLastRow1) `
-        -OutCapStartRow ([ref]$capStartRow1) -OutCapEndRow ([ref]$capEndRow1) -OutChartRow ([ref]$chartRow1)
-    $c1 = New-Object System.Collections.Generic.List[object]
-    if ($Analysis.Tables.Count -gt 0 -and $topEndRow1 -ge $topStartRow1) {
-        $c1.Add((New-OxChart -Kind 'bar' -Title 'テーブル別レコード数 TOP15' -Sheet '01_サマリー' -CatCol 'B' -ValCols @('D') -Names @('レコード数') -Colors @('1A2B4C') `
-            -FirstRow $topStartRow1 -LastRow $topEndRow1 -FromCol 0 -FromRow ($chartRow1 - 1) -ToCol 6 -ToRow ($chartRow1 + 16) -Labels $true -Reverse $true))
-    }
-    if ($capStartRow1 -gt 0 -and $capEndRow1 -ge $capStartRow1 -and $Analysis.TotalFileBytes -gt 0) {
-        $c1.Add((New-OxChart -Kind 'doughnut' -Title 'データ容量構成比 上位10テーブル＋その他 (全体比)' -Sheet '01_サマリー' -CatCol 'B' -ValCols @('C') -Names @('容量(KB)') `
-            -FirstRow $capStartRow1 -LastRow $capEndRow1 -FromCol 6 -FromRow ($chartRow1 - 1) -ToCol 12 -ToRow ($chartRow1 + 16) -Legend $true -Labels $true))
-    }
-    $sheetNames.Add('01_サマリー'); $sheetXmls.Add($s1Xml); $sheetCharts.Add($c1)
-
-    # ---- 02_テーブル一覧 ----
-    $tblSheet = Get-AnalysisTableSheetData -Analysis $Analysis -SourceHeader $srcColHeader -SizeHeader $sizeColHeader
-    $s2Xml = Build-SheetXml -Title $tblSheetTitle -Subtitle ($subInfo + ' | 実Data・実Index・断片化空きは information_schema.TABLES の実測（CSVのみの分析は未取得）。推定InnoDBは行バイト概算でインデックスを含みません。') `
-        -Headers $tblSheet.Headers -Rows $tblSheet.Rows -ColWidths $tblSheet.Widths -NumColStyles (Get-OxNumStyles $tblSheet.Formats) `
-        -CenterCols @(1,4,5,8,25,27) -WrapCols @(3,9,20,22,23,24,26,29) -WarnCols @(20,27,29) -WarnPositiveIntCols @(21,28) -NavyOptimalCols @(27) `
-        -SummaryFooterRow $tblSheet.Footer -SummaryFooterStyles (Get-OxFooterStyles $tblSheet.Formats) -SummaryFooterWarnCols @(21,28)
-    $sheetNames.Add('02_テーブル一覧'); $sheetXmls.Add($s2Xml); $sheetCharts.Add($null)
-
-    # ---- 03_カラム分析 (main table + NULL / skew / size worst-12 tables with charts) ----
-    $colSheet = Get-AnalysisColumnSheetData -Columns $allCols
-    $colCellStyles = @{}
-    foreach ($sr in $colSheet.SampledP95Rows) { $colCellStyles["$sr,$($colSheet.SampledP95Col)"] = 45 }
-    $worst = Get-ColumnWorstLists -Columns $allCols
-    $s3Sections = New-Object System.Collections.Generic.List[object]
-    if ($worst.Null.Rows.Count -gt 0) { $s3Sections.Add(@{ Key = 'null'; Title = $worst.Null.Title; Headers = $worst.Null.Headers; Rows = $worst.Null.Rows; NumColStyles = (Get-OxNumStyles $worst.Null.Formats); CenterCols = @(2); MinRows = 18 }) }
-    if ($worst.Skew.Rows.Count -gt 0) { $s3Sections.Add(@{ Key = 'skew'; Title = $worst.Skew.Title; Headers = $worst.Skew.Headers; Rows = $worst.Skew.Rows; NumColStyles = (Get-OxNumStyles $worst.Skew.Formats); CenterCols = @(5); WarnCols = @(5); MinRows = 18 }) }
-    if ($worst.Size.Rows.Count -gt 0) { $s3Sections.Add(@{ Key = 'size'; Title = $worst.Size.Title; Headers = $worst.Size.Headers; Rows = $worst.Size.Rows; NumColStyles = (Get-OxNumStyles $worst.Size.Formats); CenterCols = @(2); MinRows = 18 }) }
-    $s3Layout = @{}
-    $s3Xml = Build-SheetXml -Title '全カラム詳細プロファイル (選択性・NULL率・偏り・バイト長・型別統計・上位値分布・関連)' -Subtitle ($subInfo + ' | ' + $colSheet.Subtitle) `
-        -Headers $colSheet.Headers -Rows $colSheet.Rows -ColWidths $colSheet.Widths -NumColStyles (Get-OxNumStyles $colSheet.Formats) `
-        -CenterCols @(3,4,5,12,17,25,26,27) -WrapCols @(12,28,29,30,31) -WarnCols @(25,31) -CellStyles $colCellStyles -Sections $s3Sections.ToArray() -Layout $s3Layout
-    $c3 = New-Object System.Collections.Generic.List[object]
-    if ($s3Layout.ContainsKey('null')) {
-        $L = $s3Layout['null']
-        $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Null.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('E') -Names @('NULL率') -Colors @('800020') `
-            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Labels $true -Reverse $true -ValueFormat '0%'))
-    }
-    if ($s3Layout.ContainsKey('skew')) {
-        # Top1 share on the percent axis, Gini on a 0-1 secondary axis.
-        $L = $s3Layout['skew']
-        $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Skew.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('C', 'D') -Names @('Top1占有率', 'ジニ係数') -Colors @('1A2B4C', '800020') `
-            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Legend $true -Reverse $true `
-            -Secondary @(2) -ValueFormat '0%' -PrimaryMax 1.0 -SecondaryFormat '0.00' -SecondaryMax 1.0))
-    }
-    if ($s3Layout.ContainsKey('size')) {
-        $L = $s3Layout['size']
-        $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Size.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('D', 'E') -Names @('P95長(B)', '最大長(B)') -Colors @('737373', '1A2B4C') `
-            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Legend $true -Reverse $true))
-    }
-    $sheetNames.Add('03_カラム分析'); $sheetXmls.Add($s3Xml); $sheetCharts.Add($c3)
-
-    if ($DetailedAnalysis) {
-        # ---- 04_分布・割合分析 (category shares + charts of the first five category columns) ----
-        $s4Rows = New-Object System.Collections.Generic.List[object]
-        $catGroups = New-Object System.Collections.Generic.List[object]
-        $rowNo = 5
-        foreach ($cc in ($allCols | Where-Object { $_.IsCategorical } | Sort-Object NonNullCount -Descending)) {
-            $gStart = $rowNo
-            $rank = 0
-            foreach ($tv in $cc.TopValues) {
-                $rank++
-                $weightHint = if ($tv.Share -ge 0.50) { '主要パス (高頻度)' } elseif ($tv.Share -ge 0.15) { '標準パス' } elseif ($tv.Share -ge 0.03) { '副次パス' } else { '低頻度・エッジケース' }
-                $s4Rows.Add(@($cc.TableName, $cc.ColumnName, [double]$cc.DistinctCount, [double]$rank, $tv.Value, [double]$tv.Count, [double]$tv.Share, [double]$tv.CumulativeShare, $weightHint))
-                $rowNo++
-            }
-            if ($catGroups.Count -lt 5 -and ($rowNo - 1) -ge $gStart) {
-                $catGroups.Add(@{ Title = ('{0}.{1} 構成割合' -f $cc.TableName, $cc.ColumnName); First = $gStart; Last = [Math]::Min($rowNo - 1, $gStart + 9) })
-            }
-        }
-        $s4Xml = Build-SheetXml -Title 'カテゴリ・ステータス・区分値の分布と割合 (JMeterシナリオ重み付け設計用)' -Subtitle $subInfo `
-            -Headers @('テーブル名','カラム名','区分数','順位','カテゴリ値','件数','割合(%)','累積割合(%)','性能試験シナリオ区分') -Rows $s4Rows.ToArray() `
-            -ColWidths @(20,20,8,6,26,12,11,11,20,3) -NumColStyles @{3=6;4=6;6=6;7=10;8=10} -CenterCols @(3,4,9) -WrapCols @(5)
-        $c4 = New-Object System.Collections.Generic.List[object]
-        $anchor = 3
-        foreach ($g in $catGroups) {
-            $c4.Add((New-OxChart -Kind 'bar' -Title $g.Title -Sheet '04_分布・割合分析' -CatCol 'E' -ValCols @('G') -Names @('構成比') -Colors @('1A2B4C') `
-                -FirstRow $g.First -LastRow $g.Last -FromCol 10 -FromRow $anchor -ToCol 17 -ToRow ($anchor + 14) -Labels $true -Reverse $true -ValueFormat '0%'))
-            $anchor += 15
-        }
-        $sheetNames.Add('04_分布・割合分析'); $sheetXmls.Add($s4Xml); $sheetCharts.Add($c4)
-
-        # ---- 05_数値統計・ヒストグラム (percentiles + 10-bin histograms of the top four outlier-rate columns) ----
-        $numSheet = Get-AnalysisNumericSheetData -Columns $allCols
-        $s5Sections = New-Object System.Collections.Generic.List[object]
-        for ($hi = 0; $hi -lt $numSheet.Histograms.Count; $hi++) {
-            $hs = $numSheet.Histograms[$hi]
-            $s5Sections.Add(@{ Key = "hist$hi"; Title = $hs.Title; Headers = $hs.Headers; Rows = $hs.Rows; NumColStyles = (Get-OxNumStyles $hs.Formats); MinRows = 17 })
-        }
-        $s5Layout = @{}
-        $s5Xml = Build-SheetXml -Title '数値カラム統計量 (パーセンタイル・外れ値) ＆ 度数分布ヒストグラム' -Subtitle ($subInfo + ' | ' + $numSheet.Subtitle) `
-            -Headers $numSheet.Headers -Rows $numSheet.Rows -ColWidths $numSheet.Widths -NumColStyles (Get-OxNumStyles $numSheet.Formats) -CenterCols @(17) `
-            -Sections $s5Sections.ToArray() -Layout $s5Layout
-        $c5 = New-Object System.Collections.Generic.List[object]
-        for ($hi = 0; $hi -lt $numSheet.Histograms.Count; $hi++) {
-            $hs = $numSheet.Histograms[$hi]
-            $L = $s5Layout["hist$hi"]
-            if ($null -eq $L -or $L.Count -eq 0) { continue }
-            $c5.Add((New-OxChart -Kind 'col' -Title $hs.Title -Sheet '05_数値統計・ヒストグラム' -CatCol 'B' -ValCols @('C') -Names @($hs.SeriesName) -Colors @('1A2B4C') `
-                -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 14 -ToRow ($L.TitleRow + 15) -GapWidth 25))
-        }
-        $sheetNames.Add('05_数値統計・ヒストグラム'); $sheetXmls.Add($s5Xml); $sheetCharts.Add($c5)
-
-        # ---- 06_時系列分析 (date columns + monthly / hourly / weekday tables and charts) ----
-        $dtSheet = Get-AnalysisDateTimeSheetData -Analysis $Analysis -Columns $allCols
-        $s6Sections = @(
-            @{ Key = 'month'; Title = $dtSheet.Monthly.Title; Headers = $dtSheet.Monthly.Headers; Rows = $dtSheet.Monthly.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Monthly.Formats); CenterCols = @(1); MinRows = 18 },
-            @{ Key = 'hour'; Title = $dtSheet.Hourly.Title; Headers = $dtSheet.Hourly.Headers; Rows = $dtSheet.Hourly.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Hourly.Formats); CenterCols = @(1); MinRows = 27 },
-            @{ Key = 'dow'; Title = $dtSheet.Weekday.Title; Headers = $dtSheet.Weekday.Headers; Rows = $dtSheet.Weekday.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Weekday.Formats); CenterCols = @(1); MinRows = 17 }
-        )
-        $s6Layout = @{}
-        $s6Xml = Build-SheetXml -Title '時系列・日時分布分析 (月別増加推移・時間帯別ピーク・曜日別割合)' -Subtitle ($subInfo + ' | ' + $dtSheet.Subtitle) `
-            -Headers $dtSheet.Headers -Rows $dtSheet.Rows -ColWidths $dtSheet.Widths -NumColStyles (Get-OxNumStyles $dtSheet.Formats) -CenterCols @(4,5,6,8) `
-            -Sections $s6Sections -Layout $s6Layout
-        $c6 = New-Object System.Collections.Generic.List[object]
-        $sheet6 = '06_時系列分析'
-        if ($dtSheet.Monthly.Rows.Count -ge 1) {
-            $L = $s6Layout['month']
-            $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Monthly.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('1A2B4C') `
-                -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 5 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 16) -Labels $true))
-        }
-        if ($dtSheet.Hourly.Total -gt 0) {
-            $L = $s6Layout['hour']
-            $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Hourly.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('1A2B4C') `
-                -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 4 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 18) -GapWidth 40))
-        }
-        if ($dtSheet.Weekday.Total -gt 0) {
-            $L = $s6Layout['dow']
-            $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Weekday.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('4D4D4D') `
-                -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 4 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 15) -Labels $true))
-        }
-        $sheetNames.Add($sheet6); $sheetXmls.Add($s6Xml); $sheetCharts.Add($c6)
-
-        # ---- 07_リレーション・ファンアウト ----
-        $relSheet = Get-AnalysisRelationshipSheetData -Analysis $Analysis
-        $s7Layout = @{}
-        $s7Xml = Build-SheetXml -Title 'テーブル間リレーション自動推定 ＆ 1:Nファンアウト倍率・孤立レコード分析' -Subtitle ($subInfo + ' | ' + $relSheet.Subtitle) `
-            -Headers $relSheet.Headers -Rows $relSheet.Rows -ColWidths $relSheet.Widths -NumColStyles (Get-OxNumStyles $relSheet.Formats) `
-            -CenterCols @(13,15) -WrapCols @(14) -WarnCols @(13,14) -WarnPositiveIntCols @(6) -Layout $s7Layout
-        $c7 = New-Object System.Collections.Generic.List[object]
-        if ($relSheet.Rows.Count -ge 1) {
-            $relLast = 4 + [Math]::Min(12, $relSheet.Rows.Count)
-            $c7.Add((New-OxChart -Kind 'bar' -Title '1:Nファンアウト倍率比較 (平均 vs P95 vs 最大 / スーパーユーザー偏り可視化)' -Sheet '07_リレーション・ファンアウト' `
-                -CatCol 'B' -ValCols @('H', 'J', 'L') -Names @('平均 (子/親)', 'P95 (子/親)', '最大 (子/親)') -Colors @('737373', '1A2B4C', '800020') `
-                -FirstRow 5 -LastRow $relLast -FromCol 0 -FromRow ([int]$s7Layout['end'] + 1) -ToCol 8 -ToRow ([int]$s7Layout['end'] + 19) -Legend $true -Reverse $true))
-        }
-        $sheetNames.Add('07_リレーション・ファンアウト'); $sheetXmls.Add($s7Xml); $sheetCharts.Add($c7)
-
-        # ---- 08_性能試験ガイド・警告 (all warnings + JMeter CSV Data Set candidates) ----
-        $s8Rows = @($Analysis.Warnings | ForEach-Object { , @($_.Severity, $_.Category, $_.TableName, $_.ColumnName, $_.MetricValue, $_.PerfImpact, $_.Recommendation) })
-        $jm = Get-JMeterCandidateSheetData -Analysis $Analysis
-        $s8Sections = @(@{ Key = 'jmeter'; Title = $jm.Title; Headers = $jm.Headers; Rows = $jm.Rows; NumColStyles = (Get-OxNumStyles $jm.Formats); CenterCols = @(3, 6); WrapCols = @(7); WarnCols = @(6); NavyOptimalCols = @(6) })
-        $s8Xml = Build-SheetXml -Title '性能試験設計ガイド・検出警告一覧・JMeterパラメータ化候補' -Subtitle $subInfo `
-            -Headers @('重要度','カテゴリ','テーブル名','カラム名','検出値・指標','Aurora / 性能試験への影響','推奨アクション') -Rows $s8Rows `
-            -ColWidths @(10,18,22,18,28,42,46) -CenterCols @(1,2) -WrapCols @(5,6,7) -WarnCols @(1) -HighlightCatOnWarnCol1 $true -Sections $s8Sections
-        $sheetNames.Add('08_性能試験ガイド・警告'); $sheetXmls.Add($s8Xml); $sheetCharts.Add($null)
-    }
-
-    $indexSubPrefix = "分析日時: {0}{1} | 出力構成: {2}" -f $Analysis.AnalyzedAt.ToString('yyyy/MM/dd HH:mm:ss'), $dbLabelPart, $modeSheetText
-    $indexSheet = Get-IndexSettingsSheetData -Analysis $Analysis -SubtitlePrefix $indexSubPrefix
-    $sheetNames.Add('09_インデックス・統計設定')
-    $sheetXmls.Add((Build-SheetXml -Title $indexSheet.Title -Subtitle $indexSheet.Subtitle -Headers $indexSheet.Headers `
-        -Rows $indexSheet.Rows -ColWidths $indexSheet.Widths -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols `
-        -WarnColPatterns $indexSheet.WarnColPatterns))
-    $sheetCharts.Add($null)
-
-    $chartPlan = Get-OoxmlChartPlan -SheetCharts $sheetCharts.ToArray()
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sst = New-Object AuroraAnalyzer.OoxmlSharedStringTable(3)
+    $pumpAction = if ($null -ne $PumpCallback) { [System.Action]{ & $PumpCallback }.GetNewClosure() } else { $null }
 
     # styles.xml: strictly Meiryo UI + #333333 + #1A2B4C + #800020 on pure neutral monotone backgrounds
+    # Indices 0..46 preserved; 47/48 = centered #,##0 (white/zebra), 49 = warning centered #,##0
     $stylesXml = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -17247,7 +18406,7 @@ function Export-AnalysisToOpenXml {
     </border>
   </borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="47">
+  <cellXfs count="50">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
@@ -17273,9 +18432,9 @@ function Export-AnalysisToOpenXml {
     <xf numFmtId="164" fontId="4" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
     <xf numFmtId="0" fontId="5" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="6" fillId="3" borderId="4" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
-    <xf numFmtId="0" fontId="7" fillId="6" borderId="5" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="7" fillId="6" borderId="5" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="8" fillId="6" borderId="7" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
-    <xf numFmtId="0" fontId="9" fillId="6" borderId="6" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="9" fillId="6" borderId="6" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="10" fillId="6" borderId="7" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="11" fillId="7" borderId="8" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
     <xf numFmtId="164" fontId="11" fillId="7" borderId="8" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
@@ -17295,11 +18454,13 @@ function Export-AnalysisToOpenXml {
     <xf numFmtId="171" fontId="0" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
     <xf numFmtId="172" fontId="0" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
     <xf numFmtId="172" fontId="0" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="4" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>
 '@
-
 
     if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
     $zip = [System.IO.Compression.ZipFile]::Open($stagingPath, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -17308,39 +18469,624 @@ function Export-AnalysisToOpenXml {
             if ($null -ne $PumpCallback) { & $PumpCallback }
             if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
             $e = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
-            $sw = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
             try { $sw.Write($text) } finally { $sw.Dispose() }
+        }
+
+        $sheetNames = New-Object System.Collections.Generic.List[string]
+        $ctExtraSb = New-Object System.Text.StringBuilder
+        $chartCounters = @{ Drawing = 0; Chart = 0 }
+
+        function Write-SheetChartsNow([int]$sheetNum, [object[]]$charts) {
+            $valid = @($charts | Where-Object { $null -ne $_ })
+            if ($valid.Count -eq 0) { return }
+            $chartCounters.Drawing++
+            $drw = $chartCounters.Drawing
+            $nums = New-Object System.Collections.Generic.List[int]
+            [void]$ctExtraSb.Append('<Override PartName="/xl/drawings/drawing' + $drw + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
+            foreach ($ch in $valid) {
+                $chartCounters.Chart++
+                $cn = $chartCounters.Chart
+                $nums.Add($cn)
+                [void]$ctExtraSb.Append('<Override PartName="/xl/charts/chart' + $cn + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>')
+            }
+            $planItem = @{ Drawing = $drw; Charts = [AuroraAnalyzer.OxChartSpec[]]$valid; ChartNumbers = $nums.ToArray() }
+            Write-OoxmlChartParts -AddEntry ${function:Add-ZipText} -SheetNumber $sheetNum -PlanItem $planItem
+        }
+
+        function Stream-SheetEntry {
+            param(
+                [string]$SheetName,
+                [string]$Title,
+                [string]$Subtitle,
+                [string[]]$Headers,
+                [object[]]$Rows,
+                [double[]]$ColWidths,
+                [hashtable]$NumColStyles = @{},
+                [int[]]$CenterCols = @(),
+                [int[]]$WrapCols = @(),
+                [int[]]$WarnCols = @(),
+                [hashtable]$WarnColPatterns = @{},
+                [int[]]$WarnPositiveIntCols = @(),
+                [int[]]$NavyOptimalCols = @(),
+                [bool]$HighlightCatOnWarnCol1 = $false,
+                [object[]]$SummaryFooterRow = $null,
+                [hashtable]$SummaryFooterStyles = @{},
+                [int[]]$SummaryFooterWarnCols = @(),
+                [hashtable]$CellStyles = @{},
+                [object[]]$Sections = @(),
+                [scriptblock]$BuildCharts = $null
+            )
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $sheetNames.Add($SheetName)
+            $sheetIdx = $sheetNames.Count
+            $layout = @{}
+            $charts = @()
+            $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [System.IO.Compression.CompressionLevel]::Optimal)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
+            try {
+                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+                $sw.Write('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
+                $sw.Write('<sheetViews><sheetView showGridLines="0" workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
+                $sw.Write('<sheetFormatPr defaultRowHeight="22"/>')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $ColWidths)
+                $sw.Write('<sheetData>')
+
+                $merges = New-Object System.Collections.Generic.List[string]
+                $endL = ColLetter $Headers.Count
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $Headers.Count, 1, $Title)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $Headers.Count, 2, $Subtitle)
+                $sw.Write('<row r="3" ht="10" customHeight="1"/>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, 4, 28.0, $Headers, 3)
+                $jRows = ConvertTo-JaggedRows $Rows
+                $rNum = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows(
+                    $sw, $sst, $merges, 5, $Headers.Count, $jRows, $ColWidths,
+                    $NumColStyles, $CenterCols, $WrapCols, $WarnCols, $WarnColPatterns,
+                    $WarnPositiveIntCols, $NavyOptimalCols, $HighlightCatOnWarnCol1, $CellStyles,
+                    $CancelState, $pumpAction)
+                $layout['main'] = @{ HeaderRow = 4; FirstRow = 5; LastRow = $rNum - 1; Count = $jRows.Length }
+
+                $filterLast = [Math]::Max(4, $rNum - 1)
+                if ($null -ne $SummaryFooterRow -and $jRows.Length -gt 0) {
+                    $rNum++
+                    $sw.Write("<row r=`"$rNum`" ht=`"25`" customHeight=`"1`">")
+                    for ($c = 0; $c -lt $Headers.Count; $c++) {
+                        $col1 = $c + 1
+                        $ref = (ColLetter $col1) + $rNum
+                        $v = $SummaryFooterRow[$c]
+                        if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
+                            $st = if ($SummaryFooterStyles.ContainsKey($col1)) { [int]$SummaryFooterStyles[$col1] } else { 30 }
+                            if (($SummaryFooterWarnCols -contains $col1) -and [double]$v -gt 0) { $st = 35 }
+                            $sst.WriteNumberCell($sw, $ref, $st, $v)
+                        }
+                        else {
+                            $st = if ($CenterCols -contains $col1) { 34 } else { 29 }
+                            $sst.WriteStringCell($sw, $ref, $st, [string]$v)
+                        }
+                    }
+                    $sw.Write('</row>')
+                    $rNum++
+                }
+
+                foreach ($sec in $Sections) {
+                    $rNum++
+                    $titleRow = $rNum
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $Headers.Count, 24, [string]$sec.Title)
+                    $secHdrs = [string[]]$sec.Headers
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, ($titleRow + 1), 28.0, $secHdrs, 3)
+                    $secJRows = ConvertTo-JaggedRows @($sec.Rows)
+                    $get = { param($k, $d) if ($sec.ContainsKey($k) -and $null -ne $sec[$k]) { $sec[$k] } else { $d } }
+                    $next = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows(
+                        $sw, $sst, $merges, ($titleRow + 2), $secHdrs.Count, $secJRows, $ColWidths,
+                        (& $get 'NumColStyles' @{}), ([int[]]@(& $get 'CenterCols' @())), ([int[]]@(& $get 'WrapCols' @())),
+                        ([int[]]@(& $get 'WarnCols' @())), @{}, ([int[]]@(& $get 'WarnPositiveIntCols' @())),
+                        ([int[]]@(& $get 'NavyOptimalCols' @())), $false, (& $get 'CellStyles' @{}),
+                        $CancelState, $pumpAction)
+                    if ($sec.ContainsKey('Key')) {
+                        $layout[[string]$sec.Key] = @{ TitleRow = $titleRow; HeaderRow = $titleRow + 1; FirstRow = $titleRow + 2; LastRow = $next - 1; Count = $secJRows.Length }
+                    }
+                    $minRows = [int](& $get 'MinRows' 0)
+                    $rNum = [Math]::Max($next, $titleRow + $minRows)
+                }
+                $layout['end'] = $rNum
+
+                if ($null -ne $BuildCharts) {
+                    $charts = @((& $BuildCharts $layout) | Where-Object { $null -ne $_ })
+                }
+
+                $sw.Write('</sheetData>')
+                $sw.Write("<autoFilter ref=`"A4:${endL}${filterLast}`"/>")
+                $sw.Write("<mergeCells count=`"$($merges.Count)`">")
+                foreach ($mg in $merges) { $sw.Write("<mergeCell ref=`"$mg`"/>") }
+                $sw.Write('</mergeCells>')
+                $sw.Write('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
+                $sw.Write('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+                if ($charts.Count -gt 0) { $sw.Write('<drawing r:id="rIdDrw1"/>') }
+                $sw.Write('</worksheet>')
+            }
+            finally { $sw.Dispose() }
+            if ($charts.Count -gt 0) { Write-SheetChartsNow $sheetIdx $charts }
+        }
+
+        function Stream-SummarySheetEntry {
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $sheetNames.Add('01_サマリー')
+            $sheetIdx = $sheetNames.Count
+            $colW = [double[]]@(6, 24, 17, 13, 11, 8, 15, 11, 14, 11, 8, 32)
+            $charts = @()
+            $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [System.IO.Compression.CompressionLevel]::Optimal)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
+            try {
+                $merges = New-Object System.Collections.Generic.List[string]
+                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+                $sw.Write('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
+                $sw.Write('<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>')
+                $sw.Write('<sheetFormatPr defaultRowHeight="22"/>')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $colW)
+                $sw.Write('<sheetData>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, 12, 1, 'Aurora Serverless v2 (MySQL 8.4.7) 性能試験用データ分析レポート — サマリー')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, 12, 2, $subInfo)
+                $sw.Write('<row r="3" ht="10" customHeight="1"/>')
+
+                function Add-XmlKpiBand([int]$rLbl, [object[]]$kpis) {
+                    $lblHt = 20.0
+                    foreach ($k in $kpis) {
+                        $spanW = 0.0
+                        for ($cc = $k.Col1; $cc -le $k.Col2; $cc++) { $spanW += $colW[$cc - 1] }
+                        $h = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@([string]$k.Label), [double[]]@($spanW), 20.0, 44.0)
+                        if ($h -gt $lblHt) { $lblHt = $h }
+                    }
+                    $sw.Write(('<row r="{0}" ht="{1:0.#}" customHeight="1">' -f $rLbl, $lblHt))
+                    foreach ($k in $kpis) {
+                        $st = if ($k.Warn) { 27 } else { 25 }
+                        $c1L = ColLetter $k.Col1; $c2L = ColLetter $k.Col2
+                        $sst.WriteStringCell($sw, "${c1L}${rLbl}", $st, [string]$k.Label)
+                        for ($cc = $k.Col1 + 1; $cc -le $k.Col2; $cc++) { $sw.Write("<c r=`"$(ColLetter $cc)$rLbl`" s=`"$st`"/>") }
+                        $merges.Add("${c1L}${rLbl}:${c2L}${rLbl}")
+                    }
+                    $sw.Write('</row>')
+                    $rVal = $rLbl + 1
+                    $sw.Write("<row r=`"$rVal`" ht=`"30`" customHeight=`"1`">")
+                    foreach ($k in $kpis) {
+                        $st = if ($k.Warn) { 28 } else { 26 }
+                        $c1L = ColLetter $k.Col1; $c2L = ColLetter $k.Col2
+                        $sst.WriteStringCell($sw, "${c1L}${rVal}", $st, [string]$k.Display)
+                        for ($cc = $k.Col1 + 1; $cc -le $k.Col2; $cc++) { $sw.Write("<c r=`"$(ColLetter $cc)$rVal`" s=`"$st`"/>") }
+                        $merges.Add("${c1L}${rVal}:${c2L}${rVal}")
+                    }
+                    $sw.Write('</row>')
+                }
+
+                function Add-XmlTotalRow([int]$r, [object[]]$vals, [hashtable]$totSt, [int[]]$cCols, [int[]]$warnPosCols) {
+                    $sw.Write("<row r=`"$r`" ht=`"25`" customHeight=`"1`">")
+                    for ($c = 0; $c -lt $vals.Count; $c++) {
+                        $col1 = $c + 1; $ref = (ColLetter $col1) + $r; $v = $vals[$c]
+                        if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
+                            $st = if (($warnPosCols -contains $col1) -and [double]$v -gt 0) { 35 } elseif ($totSt.ContainsKey($col1)) { [int]$totSt[$col1] } else { 30 }
+                            $sst.WriteNumberCell($sw, $ref, $st, $v)
+                        }
+                        else {
+                            $st = if ($cCols -contains $col1) { 34 } else { 29 }
+                            $sst.WriteStringCell($sw, $ref, $st, [string]$v)
+                        }
+                    }
+                    $sw.Write('</row>')
+                }
+
+                function Add-XmlMergedRow([int]$r, [object[]]$spans, [object[]]$vals, [int[]]$styles, [double]$ht) {
+                    $sw.Write(('<row r="{0}" ht="{1}" customHeight="1">' -f $r, $ht.ToString('0.#', [Globalization.CultureInfo]::InvariantCulture)))
+                    for ($k = 0; $k -lt $spans.Count; $k++) {
+                        $sp = $spans[$k]; $v = $vals[$k]; $st = $styles[$k]
+                        $c1L = ColLetter $sp.C1; $c2L = ColLetter $sp.C2
+                        if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
+                            $sst.WriteNumberCell($sw, "${c1L}${r}", $st, $v)
+                        }
+                        else {
+                            $sst.WriteStringCell($sw, "${c1L}${r}", $st, [string]$v)
+                        }
+                        for ($cc = $sp.C1 + 1; $cc -le $sp.C2; $cc++) {
+                            $sw.Write("<c r=`"$(ColLetter $cc)$r`" s=`"$st`"/>")
+                        }
+                        if ($sp.C2 -gt $sp.C1) { $merges.Add("${c1L}${r}:${c2L}${r}") }
+                    }
+                    $sw.Write('</row>')
+                }
+
+                Add-XmlKpiBand 4 @(
+                    @{ Col1 = 1;  Col2 = 2;  Label = '総テーブル数';           Display = ("{0:#,##0} テーブル" -f $Analysis.TableCount); Warn = $false },
+                    @{ Col1 = 3;  Col2 = 4;  Label = '総レコード数';           Display = ("{0:#,##0} 件" -f $Analysis.TotalRows); Warn = ($Analysis.TotalRows -eq 0) },
+                    @{ Col1 = 5;  Col2 = 6;  Label = $sizeKpiLabel;            Display = ("{0:#,##0.00} MB" -f ($Analysis.TotalFileBytes / 1MB)); Warn = $false },
+                    @{ Col1 = 7;  Col2 = 8;  Label = '推定InnoDB（行バイト概算）'; Display = ("{0:#,##0.00} MB" -f ($Analysis.TotalEstInnoDbBytes / 1MB)); Warn = $false },
+                    @{ Col1 = 9;  Col2 = 10; Label = '総カラム数 / PK候補';    Display = ("{0} 列 / PK {1} 列" -f $Analysis.TotalColumns, $Analysis.CandidatePkColumnCount); Warn = $false },
+                    @{ Col1 = 11; Col2 = 12; Label = '検出警告 (高/中/低)';    Display = ("高 {0} / 中 {1} / 低 {2} (計 {3})" -f $Analysis.HighWarningCount, $Analysis.MediumWarningCount, $Analysis.LowWarningCount, $Analysis.TotalWarningCount); Warn = ($Analysis.TotalWarningCount -gt 0) }
+                )
+                $sw.Write('<row r="6" ht="8" customHeight="1"/>')
+                Add-XmlKpiBand 7 @(
+                    @{ Col1 = 1;  Col2 = 2;  Label = '全体セルNULL率';            Display = ("{0:0.0%}" -f $Analysis.OverallAvgNullRate); Warn = ($Analysis.OverallAvgNullRate -ge 0.30) },
+                    @{ Col1 = 3;  Col2 = 4;  Label = '平均行長 / 最大行長';       Display = ("{0:#,##0.0} B / {1:#,##0} B" -f $Analysis.OverallAvgRowBytes, $Analysis.OverallMaxRowBytes); Warn = $false },
+                    @{ Col1 = 5;  Col2 = 6;  Label = '偏り高リスク / 大容量列';   Display = ("偏り {0} 列 / 大容量 {1} 列" -f $Analysis.HighSkewColumnCount, $Analysis.LargeColumnCount); Warn = ($Analysis.HighSkewColumnCount -gt 0 -or $Analysis.LargeColumnCount -gt 0) },
+                    @{ Col1 = 7;  Col2 = 8;  Label = '検出リレーション / 孤立行'; Display = ("{0} 件 / 孤立 {1:#,##0} 行" -f $Analysis.Relationships.Count, $Analysis.TotalOrphanRows); Warn = ($Analysis.TotalOrphanRows -gt 0) },
+                    @{ Col1 = 9;  Col2 = 10; Label = '空テーブル / 書式異常行';   Display = ("空 {0} 表 / 異常 {1:#,##0} 行" -f $Analysis.EmptyTableCount, $Analysis.RaggedRowTotal); Warn = ($Analysis.EmptyTableCount -gt 0 -or $Analysis.RaggedRowTotal -gt 0) },
+                    @{ Col1 = 11; Col2 = 12; Label = '推定ACU目安 (現状 / 10倍)'; Display = ("{0:0.0} ACU / {1:0.0} ACU" -f $Analysis.EstMinAcuCurrent, $Analysis.EstMinAcu10x); Warn = $false }
+                )
+                $sw.Write('<row r="9" ht="10" customHeight="1"/>')
+
+                $r = 10
+                if ($Analysis.HasActualStorage) {
+                    Add-XmlKpiBand 10 @(
+                        @{ Col1 = 1;  Col2 = 2;  Label = '実Data (MB)';               Display = ("{0:#,##0.00} MB" -f ($Analysis.TotalActualDataBytes / 1MB)); Warn = $false },
+                        @{ Col1 = 3;  Col2 = 4;  Label = '実Index (MB)';              Display = ("{0:#,##0.00} MB" -f ($Analysis.TotalActualIndexBytes / 1MB)); Warn = $false },
+                        @{ Col1 = 5;  Col2 = 6;  Label = '断片化空き DATA_FREE (MB)'; Display = ("{0:#,##0.00} MB" -f ($Analysis.TotalActualDataFree / 1MB)); Warn = $false },
+                        @{ Col1 = 7;  Col2 = 8;  Label = '実Data+Index (MB)';         Display = ("{0:#,##0.00} MB" -f (($Analysis.TotalActualDataBytes + $Analysis.TotalActualIndexBytes) / 1MB)); Warn = $false },
+                        @{ Col1 = 9;  Col2 = 10; Label = '実容量取得テーブル';        Display = ("{0} / {1} 表" -f $Analysis.ActualStorageTableCount, $Analysis.TableCount); Warn = $false },
+                        @{ Col1 = 11; Col2 = 12; Label = '実測換算ACU (Buffer Pool換算でありCPU使用率ではない)'; Display = ("{0:0.0} ACU" -f $Analysis.ActualStorageAcu); Warn = $false }
+                    )
+                    $sw.Write('<row r="12" ht="10" customHeight="1"/>')
+                    $r = 13
+                }
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '1. テーブル別レコード数・容量構成比 TOP15 (性能試験データ規模)'); $r++
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 26.0, [string[]]@('順位','テーブル名','推定役割','レコード数','件数構成比','列数',$sizeColHeader,'容量構成比','推定InnoDB(KB)','平均NULL率','警告数','健全性・注意点'), 3); $r++
+                $topList = @($Analysis.Tables | Select-Object -First 15)
+                $topStartRow1 = $r
+                $topJRows = New-Object 'object[][]' $topList.Count
+                for ($i = 0; $i -lt $topList.Count; $i++) {
+                    $t = $topList[$i]
+                    $topJRows[$i] = [object[]]@(($i + 1), $t.TableName, $t.InferredRole, [double]$t.RowCount, [double]$t.RowShare, [double]$t.ColumnCount, ($t.FileSizeBytes / 1024.0), [double]$t.SizeShare, ($t.EstInnoDbBytes / 1024.0), $(if ($t.RowCount -gt 0) { [double]$t.AvgNullRate } else { $script:ReportNoData }), [double]$t.WarningCount, $(if ($t.WarningSummary) { $t.WarningSummary } else { '正常' }))
+                }
+                if ($topList.Count -gt 0) {
+                    $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows($sw, $sst, $merges, $r, 12, $topJRows, $colW, @{1=6;4=6;5=10;6=6;7=8;8=10;9=12;10=10;11=6}, [int[]]@(1,3,6,11), [int[]]@(12), [int[]]@(12), $null, [int[]]@(11), $null, $false, $null, $CancelState, $pumpAction)
+                }
+                else {
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 24.0, 12, 23, '該当データなし'); $r++
+                }
+                $topEndRow1 = if ($topList.Count -gt 0) { $r - 1 } else { $topStartRow1 - 1 }
+                $totRowLabel = if ($Analysis.TableCount -gt 15) { "全$($Analysis.TableCount)テーブル合計" } else { "全体合計 ($($Analysis.TableCount)テーブル)" }
+                Add-XmlTotalRow $r @('計', $totRowLabel, '-', [double]$Analysis.TotalRows, $(if ($Analysis.TotalRows -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), $(if ($Analysis.TotalFileBytes -gt 0) { 1.0 } else { '-' }), ($Analysis.TotalEstInnoDbBytes / 1024.0), $(if ($Analysis.TotalRows -gt 0) { Format-ReportInvariant 'セル加重 {0:0.0%}' $Analysis.OverallAvgNullRate } else { $script:ReportNoData }), [double]$Analysis.TotalWarningCount, ("高 {0} / 中 {1} / 低 {2}" -f $Analysis.HighWarningCount, $Analysis.MediumWarningCount, $Analysis.LowWarningCount)) @{4=30;5=32;6=30;7=31;8=32;9=33;11=30} @(1,3,6,11) @(11)
+                $r += 2
+
+                $capItems = @(Get-CapacityShareItems -Analysis $Analysis)
+                $capStartRow1 = 0
+                $capEndRow1 = 0
+                if ($capItems.Count -gt 0) {
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '1-2. データ容量構成比 上位10テーブル＋その他 (全テーブルの容量に対する比率)'); $r++
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 26.0, [string[]]@('順位', 'テーブル名', $sizeColHeader, '容量構成比'), 3); $r++
+                    $capStartRow1 = $r
+                    $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows($sw, $sst, $merges, $r, 4, (ConvertTo-JaggedRows $capItems), $colW, @{1=6;3=8;4=10}, [int[]]@(1), $null, $null, $null, $null, $null, $false, $null, $CancelState, $pumpAction)
+                    $capEndRow1 = $r - 1
+                    $r++
+                }
+                $chartRow1 = $r
+                $c1 = New-Object System.Collections.Generic.List[object]
+                if ($Analysis.Tables.Count -gt 0 -and $topEndRow1 -ge $topStartRow1) {
+                    $c1.Add((New-OxChart -Kind 'bar' -Title 'テーブル別レコード数 TOP15' -Sheet '01_サマリー' -CatCol 'B' -ValCols @('D') -Names @('レコード数') -Colors @('1A2B4C') `
+                        -FirstRow $topStartRow1 -LastRow $topEndRow1 -FromCol 0 -FromRow ($chartRow1 - 1) -ToCol 6 -ToRow ($chartRow1 + 16) -Labels $true -Reverse $true))
+                }
+                if ($capStartRow1 -gt 0 -and $capEndRow1 -ge $capStartRow1 -and $Analysis.TotalFileBytes -gt 0) {
+                    $c1.Add((New-OxChart -Kind 'doughnut' -Title 'データ容量構成比 上位10テーブル＋その他 (全体比)' -Sheet '01_サマリー' -CatCol 'B' -ValCols @('C') -Names @('容量(KB)') `
+                        -FirstRow $capStartRow1 -LastRow $capEndRow1 -FromCol 6 -FromRow ($chartRow1 - 1) -ToCol 12 -ToRow ($chartRow1 + 16) -Legend $true -Labels $true))
+                }
+                $charts = $c1.ToArray()
+                if ($charts.Count -gt 0) { $r += 18 }
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '2. 推定役割別テーブル構成サマリー (データ分類・規模内訳)'); $r++
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 26.0, [string[]]@('No','推定役割','テーブル数','テーブル比','合計レコード数','件数構成比','合計列数',$sizeColHeader,'容量構成比','推定InnoDB(KB)','警告数','該当テーブル例 (上位)'), 3); $r++
+                $roleJRows = New-Object 'object[][]' $roleSummary.Count
+                for ($i = 0; $i -lt $roleSummary.Count; $i++) {
+                    $rg = $roleSummary[$i]
+                    $tblSh = if ($Analysis.TableCount -gt 0) { [double]$rg.TableCount / $Analysis.TableCount } else { 0.0 }
+                    $rowSh = if ($Analysis.TotalRows -gt 0) { [double]$rg.TotalRows / $Analysis.TotalRows } else { 0.0 }
+                    $szSh  = if ($Analysis.TotalFileBytes -gt 0) { [double]$rg.TotalFileBytes / $Analysis.TotalFileBytes } else { 0.0 }
+                    $exTxt = ($rg.Examples -join ', ') + $(if ($rg.TableCount -gt $rg.Examples.Count) { " 他$($rg.TableCount - $rg.Examples.Count)件" } else { '' })
+                    $roleJRows[$i] = [object[]]@(($i + 1), $rg.Role, [double]$rg.TableCount, $tblSh, [double]$rg.TotalRows, $rowSh, [double]$rg.TotalCols, ($rg.TotalFileBytes / 1024.0), $szSh, ($rg.TotalInnoBytes / 1024.0), [double]$rg.WarningCount, $exTxt)
+                }
+                $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows($sw, $sst, $merges, $r, 12, $roleJRows, $colW, @{1=6;3=6;4=10;5=6;6=10;7=6;8=8;9=10;10=12;11=6}, [int[]]@(1,3,7,11), [int[]]@(12), [int[]]@(2), $null, [int[]]@(11), $null, $false, $null, $CancelState, $pumpAction)
+                Add-XmlTotalRow $r @('計', '全役割合計', [double]$Analysis.TableCount, $(if ($Analysis.TableCount -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalRows, $(if ($Analysis.TotalRows -gt 0) { 1.0 } else { '-' }), [double]$Analysis.TotalColumns, ($Analysis.TotalFileBytes / 1024.0), $(if ($Analysis.TotalFileBytes -gt 0) { 1.0 } else { '-' }), ($Analysis.TotalEstInnoDbBytes / 1024.0), [double]$Analysis.TotalWarningCount, "空テーブル $($Analysis.EmptyTableCount) 件") @{3=30;4=32;5=30;6=32;7=30;8=31;9=32;10=33;11=30} @(1,3,7,11) @(11)
+                $r += 2
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '3. データ型別カラム構成 ＆ 品質サマリー (全カラム内訳)'); $r++
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 26.0, [string[]]@('No','推定データ型','カラム数','構成比','PK候補','区分列','平均NULL率','平均ユニーク率','平均長(B)','最大長(B)','偏り/全NULL','代表カラム例'), 3); $r++
+                $totCD = [Math]::Max(1, $Analysis.TotalColumns)
+                $typeJRows = New-Object 'object[][]' $typeSummary.Count
+                for ($i = 0; $i -lt $typeSummary.Count; $i++) {
+                    $tg = $typeSummary[$i]
+                    $avgN = if ($tg.NonZeroRowCols -gt 0) { [double]($tg.NullRateSum / $tg.NonZeroRowCols) } else { $script:ReportNoData }
+                    $avgC = if ($tg.ExactCardCols -gt 0) { [double]($tg.CardRateSum / $tg.ExactCardCols) } else { $script:ReportNotComputed }
+                    $avgB = if ($tg.NonEmptyCols -gt 0) { [double]($tg.AvgByteSum / $tg.NonEmptyCols) } else { $script:ReportNoData }
+                    $rTxt = if ($tg.HighSkewCnt -gt 0 -or $tg.AllNullCnt -gt 0) { "偏り:$($tg.HighSkewCnt) / 全NULL:$($tg.AllNullCnt)" } else { '正常' }
+                    $exTxt = ($tg.Examples -join ', ') + $(if ($tg.ColCount -gt $tg.Examples.Count) { " 他$($tg.ColCount - $tg.Examples.Count)件" } else { '' })
+                    $typeJRows[$i] = [object[]]@(($i + 1), $tg.DataType, [double]$tg.ColCount, [double]($tg.ColCount / $totCD), [double]$tg.PkCount, [double]$tg.CatCount, $avgN, $avgC, $avgB, [double]$tg.MaxByteLen, $rTxt, $exTxt)
+                }
+                $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteAnalysisTableRows($sw, $sst, $merges, $r, 12, $typeJRows, $colW, @{1=6;3=6;4=10;5=6;6=6;7=10;8=10;9=12;10=6}, [int[]]@(1,3,5,6,11), [int[]]@(11,12), [int[]]@(11), $null, $null, $null, $false, $null, $CancelState, $pumpAction)
+                $r++
+
+                $topW = @($Analysis.Warnings | Select-Object -First 20)
+                $wSpans = @(@{C1=1;C2=1}, @{C1=2;C2=2}, @{C1=3;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=7}, @{C1=8;C2=12})
+                $warnSecTitle = if ($Analysis.Warnings.Count -gt 20) {
+                    "4. 検出された主要警告・リスクサマリー (重要度順 上位20件 / 全$($Analysis.Warnings.Count)件)"
+                } else {
+                    "4. 検出された主要警告・リスクサマリー (全$($Analysis.Warnings.Count)件)"
+                }
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, $warnSecTitle); $r++
+                Add-XmlMergedRow $r $wSpans @('重要度','カテゴリ','テーブル名','カラム名','検出値・指標','Aurora / 性能試験への影響 ＆ 推奨アクション') @(3,3,3,3,3,3) 26; $r++
+                if ($topW.Count -eq 0) {
+                    Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('警告・注意項目は検出されませんでした (良好)') @(23) 24; $r++
+                }
+                else {
+                    for ($i = 0; $i -lt $topW.Count; $i++) {
+                        $w = $topW[$i]; $z = (($i % 2) -eq 1)
+                        $actTxt = "【影響】$($w.PerfImpact)  【対策】$($w.Recommendation)"
+                        $isHM = ($w.Severity -eq '高' -or $w.Severity -eq '中')
+                        $s0 = if ($isHM) { 21 } else { if ($z) { 17 } else { 16 } }
+                        $s2 = if ($z) { 5 } else { 4 }
+                        $sW = if ($z) { 19 } else { 18 }
+                        $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($w.MetricValue, $actTxt), [double[]]@(34.0, 76.0), 24.0, 85.0)
+                        Add-XmlMergedRow $r $wSpans @($w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.MetricValue, $actTxt) @($s0, $s0, $s2, $s2, $sW, $sW) $ht; $r++
+                    }
+                }
+                $r++
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '5. テーブル間リレーション概要 ＆ JMeterパラメータ化適性ハイライト'); $r++
+                $rSpans = @(@{C1=1;C2=1}, @{C1=2;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=5}, @{C1=6;C2=7}, @{C1=8;C2=8}, @{C1=9;C2=10}, @{C1=11;C2=12})
+                Add-XmlMergedRow $r $rSpans @('No','親テーブル.PK → 子テーブル.FK','参照一致率','孤立行数','平均 / P95 (子/親)','最大(子/親)','リスク評価','所見・スーパーユーザー情報') @(3,3,3,3,3,3,3,3) 25; $r++
+                $topR = @($Analysis.Relationships | Select-Object -First 10)
+                if ($topR.Count -eq 0) {
+                    Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('自動推定されたテーブル間FKリレーションはありません') @(23) 24; $r++
+                }
+                else {
+                    for ($i = 0; $i -lt $topR.Count; $i++) {
+                        $rl = $topR[$i]; $z = (($i % 2) -eq 1)
+                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sP = if ($z) { 11 } else { 10 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
+                        $sOrp = if ($rl.StatsAvailable -and $rl.OrphanRows -gt 0) { 22 } else { $sI }
+                        $sRsk = if ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($rl.RiskLevel)) { 21 } else { $sC }
+                        $sNt  = if ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($rl.Note)) { 20 } else { $sW }
+                        $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($rl.Note), [double[]]@(40.0), 22.0, 65.0)
+                        Add-XmlMergedRow $r $rSpans @([double]($i + 1), "$($rl.ParentTable).$($rl.ParentColumn) → $($rl.ChildTable).$($rl.ChildColumn)", $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.MatchRate } else { $script:ReportNotComputed }), $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.OrphanRows } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { "平均 {0:0.00} / P95 {1:0.0}" -f $rl.FanOutAvg, $rl.FanOutP95 } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { Get-KnownNumber $rl.FanOutMax } else { $script:ReportNotComputed }), $rl.RiskLevel, $rl.Note) @($sIC, $sT, $sP, $sOrp, $sC, $sI, $sRsk, $sNt) $ht; $r++
+                    }
+                }
+                $r++
+
+                $jSpans = @(@{C1=1;C2=1}, @{C1=2;C2=2}, @{C1=3;C2=3}, @{C1=4;C2=4}, @{C1=5;C2=5}, @{C1=6;C2=7}, @{C1=8;C2=12})
+                Add-XmlMergedRow $r $jSpans @('No','テーブル名','キーカラム','データ型','一意キー数','JMeter並列適性','推奨設定・活用指針') @(3,3,3,3,3,3,3) 25; $r++
+                $topJ = @($Analysis.JMeterCandidates | Select-Object -First 8)
+                if ($topJ.Count -eq 0) {
+                    Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('該当するJMeter一意キー候補 (10件以上) はありません') @(23) 24; $r++
+                }
+                else {
+                    for ($i = 0; $i -lt $topJ.Count; $i++) {
+                        $jc = $topJ[$i]; $z = (($i % 2) -eq 1)
+                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
+                        $sSuit = if ($jc.Suitability -like '最適*') { if ($z) { 38 } else { 37 } } elseif ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($jc.Suitability)) { 21 } else { $sC }
+                        $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($jc.RecommendedUsage), [double[]]@(76.0), 22.0, 65.0)
+                        Add-XmlMergedRow $r $jSpans @([double]($i + 1), $jc.TableName, $jc.KeyColumn, $jc.DataType, [double]$jc.UniqueCount, $jc.Suitability, $jc.RecommendedUsage) @($sIC, $sT, $sT, $sC, $sI, $sSuit, $sW) $ht; $r++
+                    }
+                }
+                $r++
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 24, '6. Aurora Serverless v2 (MySQL 8.4.7) 性能試験向け総合所見'); $r++
+                foreach ($ins in $Analysis.AuroraInsights) {
+                    $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($ins), [double[]]@(165.0), 26.0, 85.0)
+                    Add-XmlMergedRow $r @(@{C1=1;C2=12}) @($ins) @(36) $ht; $r++
+                }
+                if (-not $DetailedAnalysis) {
+                    Add-XmlMergedRow $r @(@{C1=1;C2=12}) @('※ カテゴリ分布・数値統計ヒストグラム・時系列分析・リレーション詳細・性能試験ガイド全件シートを出力するには、ダイアログの「詳細分析」にチェックを入れて実行してください。') @(23) 22; $r++
+                }
+
+                $sw.Write('</sheetData>')
+                $sw.Write("<mergeCells count=`"$($merges.Count)`">")
+                foreach ($mg in $merges) { $sw.Write("<mergeCell ref=`"$mg`"/>") }
+                $sw.Write('</mergeCells>')
+                $sw.Write('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
+                $sw.Write('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+                if ($charts.Count -gt 0) { $sw.Write('<drawing r:id="rIdDrw1"/>') }
+                $sw.Write('</worksheet>')
+            }
+            finally { $sw.Dispose() }
+            if ($charts.Count -gt 0) { Write-SheetChartsNow $sheetIdx $charts }
+        }
+
+        # Stream each worksheet directly into the ZIP archive (no full-workbook XML buffering).
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 01_サマリー...' 64 }
+        Stream-SummarySheetEntry
+
+        $pctTbl = if ($DetailedAnalysis) { 68 } else { 76 }
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 02_テーブル一覧...' $pctTbl }
+        $tblSheet = Get-AnalysisTableSheetData -Analysis $Analysis -SourceHeader $srcColHeader -SizeHeader $sizeColHeader
+        Stream-SheetEntry -SheetName '02_テーブル一覧' -Title $tblSheetTitle `
+            -Subtitle ($subInfo + ' | 実Data・実Index・断片化空きは information_schema.TABLES の実測（CSVのみの分析は未取得）。推定InnoDBは行バイト概算でインデックスを含みません。') `
+            -Headers $tblSheet.Headers -Rows $tblSheet.Rows -ColWidths $tblSheet.Widths -NumColStyles (Get-OxNumStyles $tblSheet.Formats) `
+            -CenterCols @(1,4,5,8,25,27) -WrapCols @(3,9,20,22,23,24,26,29) -WarnCols @(20,27,29) -WarnPositiveIntCols @(21,28) -NavyOptimalCols @(27) `
+            -SummaryFooterRow $tblSheet.Footer -SummaryFooterStyles (Get-OxFooterStyles $tblSheet.Formats) -SummaryFooterWarnCols @(21,28)
+
+        $pctCol = if ($DetailedAnalysis) { 73 } else { 88 }
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 03_カラム分析...' $pctCol }
+        $colSheet = Get-AnalysisColumnSheetData -Columns $allCols
+        $colCellStyles = @{}
+        foreach ($sr in $colSheet.SampledP95Rows) { $colCellStyles["$sr,$($colSheet.SampledP95Col)"] = 45 }
+        $worst = Get-ColumnWorstLists -Columns $allCols
+        $s3Sections = New-Object System.Collections.Generic.List[object]
+        if ($worst.Null.Rows.Count -gt 0) { $s3Sections.Add(@{ Key = 'null'; Title = $worst.Null.Title; Headers = $worst.Null.Headers; Rows = $worst.Null.Rows; NumColStyles = (Get-OxNumStyles $worst.Null.Formats); CenterCols = @(2); MinRows = 18 }) }
+        if ($worst.Skew.Rows.Count -gt 0) { $s3Sections.Add(@{ Key = 'skew'; Title = $worst.Skew.Title; Headers = $worst.Skew.Headers; Rows = $worst.Skew.Rows; NumColStyles = (Get-OxNumStyles $worst.Skew.Formats); CenterCols = @(5); WarnCols = @(5); MinRows = 18 }) }
+        if ($worst.Size.Rows.Count -gt 0) {
+            $szCellStyles = @{}
+            foreach ($sr in $worst.Size.SampledP95Rows) { $szCellStyles["$sr,$($worst.Size.SampledP95Col)"] = 45 }
+            $s3Sections.Add(@{ Key = 'size'; Title = $worst.Size.Title; Headers = $worst.Size.Headers; Rows = $worst.Size.Rows; NumColStyles = (Get-OxNumStyles $worst.Size.Formats); CenterCols = @(2); CellStyles = $szCellStyles; MinRows = 18 })
+        }
+        Stream-SheetEntry -SheetName '03_カラム分析' -Title '全カラム詳細プロファイル (選択性・NULL率・偏り・バイト長・型別統計・上位値分布・関連)' `
+            -Subtitle ($subInfo + ' | ' + $colSheet.Subtitle) `
+            -Headers $colSheet.Headers -Rows $colSheet.Rows -ColWidths $colSheet.Widths -NumColStyles (Get-OxNumStyles $colSheet.Formats) `
+            -CenterCols @(3,4,5,12,17,25,26,27) -WrapCols @(12,28,29,30,31) -WarnCols @(25,31) -CellStyles $colCellStyles -Sections $s3Sections.ToArray() `
+            -BuildCharts {
+                param($s3Layout)
+                $c3 = New-Object System.Collections.Generic.List[object]
+                if ($s3Layout.ContainsKey('null')) {
+                    $L = $s3Layout['null']
+                    $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Null.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('E') -Names @('NULL率') -Colors @('800020') `
+                        -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Labels $true -Reverse $true -ValueFormat '0%'))
+                }
+                if ($s3Layout.ContainsKey('skew')) {
+                    $L = $s3Layout['skew']
+                    $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Skew.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('C', 'D') -Names @('Top1占有率', 'ジニ係数') -Colors @('1A2B4C', '800020') `
+                        -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Legend $true -Reverse $true `
+                        -Secondary @(2) -ValueFormat '0%' -PrimaryMax 1.0 -SecondaryFormat '0.00' -SecondaryMax 1.0))
+                }
+                if ($s3Layout.ContainsKey('size')) {
+                    $L = $s3Layout['size']
+                    $c3.Add((New-OxChart -Kind 'bar' -Title $worst.Size.Title -Sheet '03_カラム分析' -CatCol 'A' -ValCols @('D', 'E') -Names @('P95長(B)', '最大長(B)') -Colors @('737373', '1A2B4C') `
+                        -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 13 -ToRow ($L.TitleRow + 16) -Legend $true -Reverse $true))
+                }
+                return $c3.ToArray()
+            }
+
+        if ($DetailedAnalysis) {
+            if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 04_分布・割合分析...' 78 }
+            $distSheet = Get-AnalysisDistributionSheetData -Columns $allCols
+            Stream-SheetEntry -SheetName '04_分布・割合分析' -Title 'カテゴリ・ステータス・区分値の分布と割合 (JMeterシナリオ重み付け設計用)' -Subtitle $subInfo `
+                -Headers $distSheet.Headers -Rows $distSheet.Rows -ColWidths $distSheet.Widths -NumColStyles (Get-OxNumStyles $distSheet.Formats) `
+                -CenterCols @(3,4,9) -WrapCols @(5) `
+                -BuildCharts {
+                    param($ly)
+                    $c4 = New-Object System.Collections.Generic.List[object]
+                    $anchor = 3
+                    foreach ($g in $distSheet.ChartGroups) {
+                        $c4.Add((New-OxChart -Kind 'bar' -Title $g.Title -Sheet '04_分布・割合分析' -CatCol 'E' -ValCols @('G') -Names @('構成比') -Colors @('1A2B4C') `
+                            -FirstRow $g.StartRow -LastRow $g.EndRow -FromCol 10 -FromRow $anchor -ToCol 17 -ToRow ($anchor + 14) -Labels $true -Reverse $true -ValueFormat '0%'))
+                        $anchor += 15
+                    }
+                    return $c4.ToArray()
+                }
+
+            if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 05_数値統計・ヒストグラム...' 83 }
+            $numSheet = Get-AnalysisNumericSheetData -Columns $allCols
+            $s5Sections = New-Object System.Collections.Generic.List[object]
+            for ($hi = 0; $hi -lt $numSheet.Histograms.Count; $hi++) {
+                $hs = $numSheet.Histograms[$hi]
+                $s5Sections.Add(@{ Key = "hist$hi"; Title = $hs.Title; Headers = $hs.Headers; Rows = $hs.Rows; NumColStyles = (Get-OxNumStyles $hs.Formats); MinRows = 17 })
+            }
+            Stream-SheetEntry -SheetName '05_数値統計・ヒストグラム' -Title '数値カラム統計量 (パーセンタイル・外れ値) ＆ 度数分布ヒストグラム' `
+                -Subtitle ($subInfo + ' | ' + $numSheet.Subtitle) `
+                -Headers $numSheet.Headers -Rows $numSheet.Rows -ColWidths $numSheet.Widths -NumColStyles (Get-OxNumStyles $numSheet.Formats) -CenterCols @(17) `
+                -Sections $s5Sections.ToArray() `
+                -BuildCharts {
+                    param($s5Layout)
+                    $c5 = New-Object System.Collections.Generic.List[object]
+                    for ($hi = 0; $hi -lt $numSheet.Histograms.Count; $hi++) {
+                        $hs = $numSheet.Histograms[$hi]
+                        $L = $s5Layout["hist$hi"]
+                        if ($null -eq $L -or $L.Count -eq 0) { continue }
+                        $c5.Add((New-OxChart -Kind 'col' -Title $hs.Title -Sheet '05_数値統計・ヒストグラム' -CatCol 'B' -ValCols @('C') -Names @($hs.SeriesName) -Colors @('1A2B4C') `
+                            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 6 -FromRow $L.TitleRow -ToCol 14 -ToRow ($L.TitleRow + 15) -GapWidth 25))
+                    }
+                    return $c5.ToArray()
+                }
+
+            if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 06_時系列分析...' 88 }
+            $dtSheet = Get-AnalysisDateTimeSheetData -Analysis $Analysis -Columns $allCols
+            $s6Sections = @(
+                @{ Key = 'month'; Title = $dtSheet.Monthly.Title; Headers = $dtSheet.Monthly.Headers; Rows = $dtSheet.Monthly.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Monthly.Formats); CenterCols = @(1); MinRows = $(if ($dtSheet.Monthly.Rows.Count -ge 1) { 18 } else { 0 }) },
+                @{ Key = 'hour'; Title = $dtSheet.Hourly.Title; Headers = $dtSheet.Hourly.Headers; Rows = $dtSheet.Hourly.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Hourly.Formats); CenterCols = @(1); MinRows = $(if ($dtSheet.Hourly.Total -gt 0) { 27 } else { 0 }) },
+                @{ Key = 'dow'; Title = $dtSheet.Weekday.Title; Headers = $dtSheet.Weekday.Headers; Rows = $dtSheet.Weekday.Rows; NumColStyles = (Get-OxNumStyles $dtSheet.Weekday.Formats); CenterCols = @(1); MinRows = $(if ($dtSheet.Weekday.Total -gt 0) { 17 } else { 0 }) }
+            )
+            Stream-SheetEntry -SheetName '06_時系列分析' -Title '時系列・日時分布分析 (月別増加推移・時間帯別ピーク・曜日別割合)' `
+                -Subtitle ($subInfo + ' | ' + $dtSheet.Subtitle) `
+                -Headers $dtSheet.Headers -Rows $dtSheet.Rows -ColWidths $dtSheet.Widths -NumColStyles (Get-OxNumStyles $dtSheet.Formats) -CenterCols @(4,5,6,8) `
+                -Sections $s6Sections `
+                -BuildCharts {
+                    param($s6Layout)
+                    $c6 = New-Object System.Collections.Generic.List[object]
+                    $sheet6 = '06_時系列分析'
+                    if ($dtSheet.Monthly.Rows.Count -ge 1) {
+                        $L = $s6Layout['month']
+                        $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Monthly.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('1A2B4C') `
+                            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 5 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 16) -Labels $true))
+                    }
+                    if ($dtSheet.Hourly.Total -gt 0) {
+                        $L = $s6Layout['hour']
+                        $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Hourly.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('1A2B4C') `
+                            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 4 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 18) -GapWidth 40))
+                    }
+                    if ($dtSheet.Weekday.Total -gt 0) {
+                        $L = $s6Layout['dow']
+                        $c6.Add((New-OxChart -Kind 'col' -Title $dtSheet.Weekday.ChartTitle -Sheet $sheet6 -CatCol 'A' -ValCols @('B') -Names @('件数') -Colors @('4D4D4D') `
+                            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 4 -FromRow $L.TitleRow -ToCol 10 -ToRow ($L.TitleRow + 15) -Labels $true))
+                    }
+                    return $c6.ToArray()
+                }
+
+            if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 07_リレーション・ファンアウト...' 92 }
+            $relSheet = Get-AnalysisRelationshipSheetData -Analysis $Analysis
+            $hasAnyFanOut = @($Analysis.Relationships | Where-Object { $_.FanOutAvailable }).Count -ge 1
+            Stream-SheetEntry -SheetName '07_リレーション・ファンアウト' -Title 'テーブル間リレーション自動推定 ＆ 1:Nファンアウト倍率・孤立レコード分析' `
+                -Subtitle ($subInfo + ' | ' + $relSheet.Subtitle) `
+                -Headers $relSheet.Headers -Rows $relSheet.Rows -ColWidths $relSheet.Widths -NumColStyles (Get-OxNumStyles $relSheet.Formats) `
+                -CenterCols @(13,15) -WrapCols @(14) -WarnCols @(13,14) -WarnPositiveIntCols @(6) `
+                -BuildCharts {
+                    param($s7Layout)
+                    if ($relSheet.Rows.Count -ge 1 -and $hasAnyFanOut) {
+                        $relLast = 4 + [Math]::Min(12, $relSheet.Rows.Count)
+                        return @((New-OxChart -Kind 'bar' -Title '1:Nファンアウト倍率比較 (平均 vs P95 vs 最大 / スーパーユーザー偏り可視化)' -Sheet '07_リレーション・ファンアウト' `
+                            -CatCol 'B' -ValCols @('H', 'J', 'L') -Names @('平均 (子/親)', 'P95 (子/親)', '最大 (子/親)') -Colors @('737373', '1A2B4C', '800020') `
+                            -FirstRow 5 -LastRow $relLast -FromCol 0 -FromRow ([int]$s7Layout['end'] + 1) -ToCol 8 -ToRow ([int]$s7Layout['end'] + 19) -Legend $true -Reverse $true))
+                    }
+                    return @()
+                }
+
+            if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 08_性能試験ガイド・警告...' 95 }
+            $warnSheet = Get-AnalysisWarningSheetData -Analysis $Analysis
+            $jm = Get-JMeterCandidateSheetData -Analysis $Analysis
+            $s8Sections = @(@{ Key = 'jmeter'; Title = $jm.Title; Headers = $jm.Headers; Rows = $jm.Rows; NumColStyles = (Get-OxNumStyles $jm.Formats); CenterCols = @(3, 6); WrapCols = @(7); WarnCols = @(6); NavyOptimalCols = @(6) })
+            Stream-SheetEntry -SheetName '08_性能試験ガイド・警告' -Title '性能試験設計ガイド・検出警告一覧・JMeterパラメータ化候補' -Subtitle $subInfo `
+                -Headers $warnSheet.Headers -Rows $warnSheet.Rows -ColWidths $warnSheet.Widths `
+                -CenterCols @(1,2) -WrapCols @(5,6,7) -WarnCols @(1) -HighlightCatOnWarnCol1 $true -Sections $s8Sections
+        }
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 09_インデックス・統計設定...' 97 }
+        $indexSubPrefix = "分析日時: {0}{1} | 出力構成: {2}" -f $Analysis.AnalyzedAt.ToString('yyyy/MM/dd HH:mm:ss'), $dbLabelPart, $modeSheetText
+        $indexSheet = Get-IndexSettingsSheetData -Analysis $Analysis -SubtitlePrefix $indexSubPrefix
+        Stream-SheetEntry -SheetName '09_インデックス・統計設定' -Title $indexSheet.Title -Subtitle $indexSheet.Subtitle -Headers $indexSheet.Headers `
+            -Rows $indexSheet.Rows -ColWidths $indexSheet.Widths -NumColStyles (Get-OxNumStyles $indexSheet.Formats) `
+            -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols -WarnColPatterns $indexSheet.WarnColPatterns
+
+        $hasSharedStrings = $sst.UniqueCount -gt 0
+        if ($hasSharedStrings) {
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $ssEntry = $zip.CreateEntry('xl/sharedStrings.xml', [System.IO.Compression.CompressionLevel]::Optimal)
+            $ssSw = New-Object System.IO.StreamWriter($ssEntry.Open(), $utf8NoBom, 65536)
+            try { $sst.WriteSharedStringsXml($ssSw) } finally { $ssSw.Dispose() }
         }
 
         $snapshotXml = [AuroraAnalyzer.AnalysisSnapshotCodec]::SerializeToXml($Analysis, $DbLabel)
         $hasSnapshotXml = -not [string]::IsNullOrEmpty($snapshotXml)
-        $ctCustomXml = if ($hasSnapshotXml) { '<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>' } else { '' }
-        $ctExtra = Get-OoxmlChartContentTypes -Plan $chartPlan
-        $sheetCt = ($sheetNames | ForEach-Object -Begin { $i = 0 } -Process { $i++; "<Override PartName=`"/xl/worksheets/sheet$i.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>" }) -join ''
-        Add-ZipText '[Content_Types].xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + $sheetCt + $ctExtra + $ctCustomXml + '</Types>')
-        Add-ZipText '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
-
-        $wbSheets = ''
-        $wbRels = '<Relationship Id="rIdStyle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        $wbSheetsSb = New-Object System.Text.StringBuilder
+        $wbRelsSb = New-Object System.Text.StringBuilder
+        $sheetCtSb = New-Object System.Text.StringBuilder
+        [void]$wbRelsSb.Append('<Relationship Id="rIdStyle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>')
+        if ($hasSharedStrings) {
+            [void]$wbRelsSb.Append('<Relationship Id="rIdSharedStrings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>')
+        }
         if ($hasSnapshotXml) {
-            $wbRels += '<Relationship Id="rIdCustomXml1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>'
+            [void]$wbRelsSb.Append('<Relationship Id="rIdCustomXml1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>')
         }
         for ($i = 0; $i -lt $sheetNames.Count; $i++) {
             $idx = $i + 1
-            $wbSheets += "<sheet name=`"$(XmlEsc $sheetNames[$i])`" sheetId=`"$idx`" r:id=`"rId$idx`"/>"
-            $wbRels += "<Relationship Id=`"rId$idx`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$idx.xml`"/>"
-            $planItem = $chartPlan[$i]
-            if ($null -ne $planItem) {
-                Add-ZipText "xl/worksheets/sheet$idx.xml" (Add-OoxmlDrawingReference $sheetXmls[$i])
-                Write-OoxmlChartParts -AddEntry ${function:Add-ZipText} -SheetNumber $idx -PlanItem $planItem
-            }
-            else {
-                Add-ZipText "xl/worksheets/sheet$idx.xml" $sheetXmls[$i]
-            }
+            [void]$wbSheetsSb.Append("<sheet name=`"$(XmlEsc $sheetNames[$i])`" sheetId=`"$idx`" r:id=`"rId$idx`"/>")
+            [void]$wbRelsSb.Append("<Relationship Id=`"rId$idx`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$idx.xml`"/>")
+            [void]$sheetCtSb.Append("<Override PartName=`"/xl/worksheets/sheet$idx.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>")
         }
 
-        Add-ZipText 'xl/workbook.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $wbSheets + '</sheets></workbook>')
-        Add-ZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $wbRels + '</Relationships>')
+        $ctSst = if ($hasSharedStrings) { '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>' } else { '' }
+        $ctCustomXml = if ($hasSnapshotXml) { '<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>' } else { '' }
+        Add-ZipText '[Content_Types].xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + $ctSst + $sheetCtSb.ToString() + $ctExtraSb.ToString() + $ctCustomXml + '</Types>')
+        Add-ZipText '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+        Add-ZipText 'xl/workbook.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $wbSheetsSb.ToString() + '</sheets></workbook>')
+        Add-ZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $wbRelsSb.ToString() + '</Relationships>')
         Add-ZipText 'xl/styles.xml' $stylesXml
         if ($hasSnapshotXml) {
             $cxmlGuid = ('{' + [Guid]::NewGuid().ToString().ToUpperInvariant() + '}')
@@ -17354,6 +19100,7 @@ function Export-AnalysisToOpenXml {
         if ($null -ne $LogCallback) { & $LogCallback "Excelファイル保存中: $OutputPath" 98 }
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
         [AuroraAnalyzer.AtomicFile]::Publish($stagingPath, $OutputPath)
+        if ($null -ne $LogCallback) { & $LogCallback "Excelレポート出力完了: $OutputPath" 100 }
     }
     finally {
         try { if ($null -ne $zip) { $zip.Dispose() } }
@@ -17373,7 +19120,7 @@ function Export-AnalysisReport {
         [Parameter(Mandatory = $true)]$Analysis,
         [Parameter(Mandatory = $true)][string]$OutputPath,
         [string]$DbLabel = '',
-        [string]$Engine = 'Auto',
+        [ValidateSet('Auto','Com','OpenXml')][string]$Engine = 'Auto',
         [switch]$DetailedAnalysis,
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
@@ -17417,6 +19164,284 @@ function Export-AnalysisReport {
 # ==============================================================================
 #  Module 4C: Comparison Excel COM Report Generator (Monotone + Navy + Burgundy)
 # ==============================================================================
+function Get-ComparisonWorkbookData {
+    param([Parameter(Mandatory = $true)]$Comparison)
+
+    $subInfo = "比較日時: {0}  |  開始前: {1}{2}  |  開始後: {3}{4}  |  照合方式: {5}" -f `
+        $Comparison.ComparedAt.ToString('yyyy/MM/dd HH:mm:ss'), `
+        $Comparison.BeforeFileName, `
+        $(if ($Comparison.BeforeAnalyzedAt) { " ($($Comparison.BeforeAnalyzedAt))" } else { '' }), `
+        $Comparison.AfterFileName, `
+        $(if ($Comparison.AfterAnalyzedAt) { " ($($Comparison.AfterAnalyzedAt))" } else { '' }), `
+        $Comparison.PrecisionLabel
+
+    # KPI Band 1 & 2 (shared between COM and OpenXML)
+    $kpiRow1 = @(
+        @{ Col1 = 1;  Col2 = 2;  Label = '比較対象テーブル (変更/不変)'; Value = ("全 {0} (変更 {1} / 不変 {2})" -f $Comparison.TotalUniqueTableCount, $Comparison.ChangedTableCount, $Comparison.UnchangedTableCount); Display = ("全 {0} (変更 {1} / 不変 {2})" -f $Comparison.TotalUniqueTableCount, $Comparison.ChangedTableCount, $Comparison.UnchangedTableCount); Fmt = '@'; Warn = $false; FontSize = 11.5 },
+        @{ Col1 = 3;  Col2 = 4;  Label = '更新あり / 追加ありテーブル';   Value = ("更新 {0} / 追加 {1}" -f $Comparison.UpdatedSheetCount, $Comparison.AddedSheetCount); Display = ("更新 {0} / 追加 {1}" -f $Comparison.UpdatedSheetCount, $Comparison.AddedSheetCount); Fmt = '@'; Warn = ($Comparison.RowDecreasedCount -gt 0 -or $Comparison.DeletedTableCount -gt 0); FontSize = 12.0 },
+        @{ Col1 = 5;  Col2 = 6;  Label = '総レコード数増減';             Value = [double]$Comparison.TotalRowDelta; Display = ("{0}{1:#,##0} 件" -f $(if ($Comparison.TotalRowDelta -gt 0) { '+' } else { '' }), $Comparison.TotalRowDelta); Fmt = '+#,##0" 件";-#,##0" 件";0" 件"'; Warn = ($Comparison.TotalRowDelta -lt 0); FontSize = 13.5 },
+        @{ Col1 = 7;  Col2 = 8;  Label = '全カラム照合 (変更/不変)';     Value = ("変更 {0} / 不変 {1} (計{2})" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal, $Comparison.TotalUniqueColumnCount); Display = ("変更 {0} / 不変 {1} (計{2})" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal, $Comparison.TotalUniqueColumnCount); Fmt = '@'; Warn = ($Comparison.RemovedColumnTotal -gt 0); FontSize = 11.0 },
+        @{ Col1 = 9;  Col2 = 10; Label = '行レベル変動 (挿入/更新/削除)'; Value = $(if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '統計差分照合' }); Display = $(if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '統計差分照合' }); Fmt = '@'; Warn = ($Comparison.TotalDeletedRows -gt 0); FontSize = 11.0 },
+        @{ Col1 = 11; Col2 = 12; Label = '要注意・警告テーブル';         Value = [double]$Comparison.AlertTableCount; Display = ("{0:#,##0} テーブル" -f $Comparison.AlertTableCount); Fmt = '#,##0" テーブル"'; Warn = ($Comparison.AlertTableCount -gt 0); FontSize = 13.5 }
+    )
+    $elapsedVal = if ($Comparison.ClockReversed) { $Comparison.ElapsedDisplay } elseif ($Comparison.HasElapsedTime) { ("{0} ({1}{2:0.0}件/分)" -f $Comparison.ElapsedDisplay, $(if ($Comparison.TotalRowsPerMinute -gt 0) { '+' } else { '' }), $Comparison.TotalRowsPerMinute) } else { '時刻同一 / 未計測' }
+    $innoKpiVal = if ($Comparison.HasDbPhysicalMeta) {
+        ("{0}{1:#,##0.0}KB (実Data{2}{3:#,##0.0}/Idx{4}{5:#,##0.0})" -f $(if ($Comparison.TotalInnoDbDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalInnoDbDeltaKB, $(if ($Comparison.TotalDataLengthDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalDataLengthDeltaKB, $(if ($Comparison.TotalIndexLengthDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalIndexLengthDeltaKB)
+    } else {
+        ("{0}{1:#,##0.0} KB" -f $(if ($Comparison.TotalInnoDbDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalInnoDbDeltaKB)
+    }
+    $warnDeltaVal = "新規 {0} / 悪化 {1} / 解消 {2}" -f $Comparison.NewWarningCount, $Comparison.WorsenedWarningCount, $Comparison.ResolvedWarningCount
+    $relDeltaVal = if ($Comparison.RelationshipComparisons.Count -gt 0) {
+        "孤立 {0}{1:#,##0}行 (FK {2}件)" -f $(if ($Comparison.OrphanRowDelta -gt 0) { '+' } else { '' }), $Comparison.OrphanRowDelta, $Comparison.RelationshipComparisons.Count
+    } else { 'FK検出なし / 旧形式' }
+    $dbMetaVal = if ($Comparison.DbRestartDetected) { 'DB再起動/FO検出(要注意)' } elseif ($Comparison.HasDbServerStatus) { ("DB負荷 {0}指標 / DDL差分 {1}" -f $Comparison.ServerMetricComparisons.Count, $Comparison.DbSchemaDiffs.Count) } elseif ($Comparison.DbSchemaDiffs.Count -gt 0) { ("DDL/INDEX差分 {0}件" -f $Comparison.DbSchemaDiffs.Count) } else { ("{0}×{1}" -f $Comparison.BeforeSourceMode, $Comparison.AfterSourceMode) }
+
+    $kpiRow2 = @(
+        @{ Col1 = 1;  Col2 = 2;  Label = '計測間隔 / 平均増減速度';       Value = $elapsedVal; Display = $elapsedVal; Fmt = '@'; Warn = $Comparison.ClockReversed; FontSize = 10.5 },
+        @{ Col1 = 3;  Col2 = 4;  Label = '推定InnoDB / 実DB容量増減';     Value = $innoKpiVal; Display = $innoKpiVal; Fmt = '@'; Warn = $false; FontSize = 10.0 },
+        @{ Col1 = 5;  Col2 = 6;  Label = '性能警告推移 (新規/悪化/解消)'; Value = $warnDeltaVal; Display = $warnDeltaVal; Fmt = '@'; Warn = ($Comparison.NewWarningCount -gt 0 -or $Comparison.WorsenedWarningCount -gt 0); FontSize = 11.0 },
+        @{ Col1 = 7;  Col2 = 8;  Label = 'FK孤立行増減 / リレーション';   Value = $relDeltaVal; Display = $relDeltaVal; Fmt = '@'; Warn = ($Comparison.OrphanRowDelta -gt 0); FontSize = 10.5 },
+        @{ Col1 = 9;  Col2 = 10; Label = 'DBサーバー / DDL差分状態';      Value = $dbMetaVal; Display = $dbMetaVal; Fmt = '@'; Warn = ($Comparison.DbRestartDetected -or $Comparison.DbSchemaDiffs.Count -gt 0); FontSize = 10.5 },
+        @{ Col1 = 11; Col2 = 12; Label = '比較照合精度';                  Value = $Comparison.PrecisionLabel; Display = $Comparison.PrecisionLabel; Fmt = '@'; Warn = $false; FontSize = 9.5 }
+    )
+
+    # Sheet 1 Sec 1: Category breakdown (12 columns, including 参照シート)
+    $bucketDefs = @(
+        @{ Status = '追加（新規テーブル）';   Ref = '04_追加のあったテーブル';   Desc = 'テスト開始前になく、開始後に新規追加されたテーブル' },
+        @{ Status = '追加（レコード増加）';   Ref = '04_追加のあったテーブル';   Desc = '既存テーブルでレコード数が増加 (INSERT等)' },
+        @{ Status = '追加・更新';             Ref = '03_更新 / 04_追加';         Desc = 'レコード増加に加え、既存値の更新・削除・スキーマ変更も検出 (更新・追加両シートに掲載)' },
+        @{ Status = '更新（データ更新）';     Ref = '03_更新のあったテーブル';   Desc = 'レコード数変動なしでカラム値ハッシュ・統計・分布・数値・日時・サイズに変化 (UPDATE/行入替等)' },
+        @{ Status = '更新（レコード減少）';   Ref = '03_更新のあったテーブル';   Desc = '既存テーブルでレコード数が減少 (DELETE/パージ等・要注意)' },
+        @{ Status = '削除（テーブル消失）';   Ref = '02_全テーブル / 03_更新';   Desc = 'テスト開始前に存在したが開始後に未検出 (テーブル削除/出力漏れ・要注意)' },
+        @{ Status = '変更なし';               Ref = '05_変更のなかったテーブル'; Desc = 'レコード数・サイズ・全カラム統計・分布・数値・日時統計・内容ハッシュすべて一致 (注記/未照合がある場合は05シートに表示)' }
+    )
+    $byStatus = @{}
+    foreach ($mt in $Comparison.AllTables) {
+        $stKey = [string]$mt.PrimaryStatus
+        if (-not $byStatus.ContainsKey($stKey)) { $byStatus[$stKey] = New-Object System.Collections.Generic.List[object] }
+        $byStatus[$stKey].Add($mt)
+    }
+    $totTbl = [Math]::Max(1, $Comparison.TotalUniqueTableCount)
+    $s1Rows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($bd in $bucketDefs) {
+        $stName = $bd.Status
+        $matched = if ($byStatus.ContainsKey($stName)) { $byStatus[$stName] } else { $null }
+        $mCnt = if ($null -ne $matched) { $matched.Count } else { 0 }
+        $bR = 0L; $aR = 0L; $dR = 0L; $dS = 0.0; $dI = 0.0; $dc = 0
+        if ($null -ne $matched) {
+            foreach ($mt in $matched) { $bR += $mt.BeforeRows; $aR += $mt.AfterRows; $dR += $mt.RowDelta; $dS += $mt.SizeDeltaKB; $dI += $mt.InnoDbDeltaKB; $dc += $mt.ColumnDiffs.Count }
+        }
+        $flag = if ($stName -match '(削除|減少)' -and $mCnt -gt 0) { '要注意' } elseif ($stName -eq '変更なし') { '変化なし' } elseif ($mCnt -gt 0) { '変更検出' } else { '-' }
+        $share = if ($Comparison.TotalUniqueTableCount -gt 0) { [double]($mCnt / $totTbl) } else { 0.0 }
+        $s1Rows.Add([object[]]@($stName, [double]$mCnt, $share, [double]$bR, [double]$aR, [double]$dR, [double]$dS, [double]$dI, [double]$dc, $flag, $bd.Ref, $bd.Desc))
+    }
+    $s1ShareTot = if ($Comparison.TotalUniqueTableCount -gt 0) { 1.0 } else { '-' }
+    $s1Total = [object[]]@('合計', [double]$Comparison.TotalUniqueTableCount, $s1ShareTot, [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.TotalInnoDbDeltaKB, [double]$Comparison.AllColumnDiffs.Count, '', '', ("全{0}列 (変更{1}/不変{2}) | {3}" -f $Comparison.TotalUniqueColumnCount, $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal, $Comparison.PrecisionLabel))
+
+    # Sheet 1 Sec 2: Top 15 changed tables (12 columns, including 警告・注意点)
+    $topChanged = @($Comparison.AllTables | Where-Object { -not $_.IsUnchanged } | Sort-Object @{ Expression = { [Math]::Abs($_.RowDelta) }; Descending = $true }, @{ Expression = { $_.ChangedColumnCount }; Descending = $true } | Select-Object -First 15)
+    $s1TopRows = New-Object System.Collections.Generic.List[object[]]
+    for ($i = 0; $i -lt $topChanged.Count; $i++) {
+        $t = $topChanged[$i]
+        $s1TopRows.Add([object[]]@([double]($i + 1), $t.TableName, $t.PrimaryStatus, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), [double]$t.InnoDbDeltaKB, ("変更{0} / 不変{1}" -f $t.ChangedColumnCount, $t.UnchangedColumnCount), [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), $t.ChangeDetail, $t.AlertNote))
+    }
+
+    # Sheet 2: All tables (24 columns)
+    $s2Rows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0
+    foreach ($t in $Comparison.AllTables) {
+        $rk++
+        $vel = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
+        $s2Rows.Add([object[]]@([double]$rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), $vel, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), [double]$t.BeforeCols, [double]$t.AfterCols, [double]$t.ColDelta, [double]$t.ChangedColumnCount, [double]$t.UnchangedColumnCount, $t.ContentHashStatus, [double]$t.BeforeSizeKB, [double]$t.AfterSizeKB, [double]$t.SizeDeltaKB, [double]$t.BeforeInnoDbKB, [double]$t.AfterInnoDbKB, [double]$t.InnoDbDeltaKB, $t.DiffSummary, $t.AlertNote))
+    }
+    $totGr = if ($Comparison.HasTotalRowGrowthRate) { [double]$Comparison.TotalRowGrowthRate } elseif ($Comparison.BeforeTotalRows -eq 0 -and $Comparison.AfterTotalRows -eq 0) { '0件のまま' } else { '開始前0件' }
+    $totVel = if ($Comparison.HasElapsedTime) { [double]$Comparison.TotalRowsPerMinute } else { '-' }
+    $totChurn = if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '未計測' }
+    $s2Total = [object[]]@('', '合計', ("計 {0} テーブル" -f $Comparison.AllTables.Count), '', [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, $totGr, $totVel, $totChurn, '', '', '', [double]$Comparison.ChangedColumnTotal, [double]$Comparison.UnchangedColumnTotal, '', [double]$Comparison.BeforeTotalSizeKB, [double]$Comparison.AfterTotalSizeKB, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.BeforeTotalInnoDbKB, [double]$Comparison.AfterTotalInnoDbKB, [double]$Comparison.TotalInnoDbDeltaKB, '', '')
+
+    # Sheet 3: Updated tables (18 columns) + Deleted tables (8 columns)
+    $s3Rows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0
+    foreach ($t in $Comparison.UpdatedTables) {
+        $rk++
+        $s3Rows.Add([object[]]@([double]$rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), $t.ContentHashStatus, [double]$t.BeforeAvgRowBytes, [double]$t.AfterAvgRowBytes, [double]$t.AvgRowBytesDelta, [double]$t.SizeDeltaKB, [double]$t.ChangedColumnCount, $t.ChangedColumnsSummary, $t.UnchangedColumnsSummary, $t.DiffSummary, $t.AlertNote))
+    }
+    $s3DelRows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0
+    foreach ($t in $Comparison.DeletedTables) {
+        $rk++
+        $s3DelRows.Add([object[]]@([double]$rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.BeforeCols, [double]$t.BeforeSizeKB, $t.AlertNote))
+    }
+
+    # Sheet 4: Added tables (18 columns)
+    $s4Rows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0; $addB = 0L; $addA = 0L; $addD = 0L; $addSd = 0.0; $addId = 0.0
+    foreach ($t in $Comparison.AddedTables) {
+        $rk++; $addB += $t.BeforeRows; $addA += $t.AfterRows; $addD += $t.RowDelta; $addSd += $t.SizeDeltaKB; $addId += $t.InnoDbDeltaKB
+        $vel = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
+        $s4Rows.Add([object[]]@([double]$rk, $t.TableName, $t.AddedType, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), $vel, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), [double]$t.AfterCols, [double]$t.BeforeSizeKB, [double]$t.AfterSizeKB, [double]$t.SizeDeltaKB, [double]$t.InnoDbDeltaKB, $(if ($t.CandidatePks) { $t.CandidatePks } else { '-' }), $t.DiffSummary, $t.AlertNote))
+    }
+    $addTotGr = if ($addB -gt 0) { [double]($addD / $addB) } elseif ($addA -eq 0) { '0件のまま' } else { '開始前0件' }
+    $s4Total = [object[]]@('', '合計', ("計 {0} テーブル" -f $Comparison.AddedTables.Count), '', [double]$addB, [double]$addA, [double]$addD, $addTotGr, '', '', '', '', '', [double]$addSd, [double]$addId, '', '', '')
+
+    # Sheet 5: Unchanged tables (14 columns)
+    $s5Rows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0; $uncR = 0L; $uncS = 0.0; $uncI = 0.0
+    foreach ($t in $Comparison.UnchangedTables) {
+        $rk++; $uncR += $t.AfterRows; $uncS += $t.AfterSizeKB; $uncI += $t.AfterInnoDbKB
+        $hasCaveat = -not [string]::IsNullOrWhiteSpace($t.UnverifiedNote) -or $t.ColumnDiffs.Count -gt 0
+        $basis = if ($t.ContentHashStatus -eq '一致') {
+            if ($hasCaveat) { 'ハッシュ一致（注記/未照合あり）' } else { 'ハッシュ完全一致' }
+        } else {
+            if ($hasCaveat) { '統計一致（注記/未照合あり）' } else { '全統計一致' }
+        }
+        $warnOrNote = $t.AfterWarning
+        if (-not [string]::IsNullOrWhiteSpace($t.UnverifiedNote)) {
+            $warnOrNote = if ([string]::IsNullOrWhiteSpace($warnOrNote) -or $warnOrNote -eq '正常' -or $warnOrNote -eq 'なし') { $t.UnverifiedNote } else { "$warnOrNote / $($t.UnverifiedNote)" }
+        }
+        $s5Rows.Add([object[]]@([double]$rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, $basis, [double]$t.AfterRows, [double]$t.AfterCols, [double]$t.AfterSizeKB, [double]$t.AfterInnoDbKB, [double]$t.AfterAvgRowBytes, [double]$t.AfterAvgNullRate, $(if ($t.CandidatePks) { $t.CandidatePks } else { '-' }), $(if ($t.DateColumns) { $t.DateColumns } else { '-' }), $warnOrNote))
+    }
+    $s5Total = [object[]]@('', '合計', ("計 {0} テーブル" -f $Comparison.UnchangedTables.Count), '', '', [double]$uncR, '', [double]$uncS, [double]$uncI, '', '', '', '', '')
+
+    # Sheet 6: Column/Stat diff details (8 columns)
+    $s6Rows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($d in $Comparison.AllColumnDiffs) {
+        $s6Rows.Add([object[]]@($d.TableName, $d.ColumnName, $d.Category, $d.MetricName, $d.BeforeValue, $d.AfterValue, $d.DeltaSummary, $d.Severity))
+    }
+
+    # Sheet 7: All columns matrix (19 columns)
+    $s7Rows = New-Object System.Collections.Generic.List[object[]]
+    $rk = 0
+    foreach ($c in $Comparison.AllColumnComparisons) {
+        $rk++
+        $s7Rows.Add([object[]]@([double]$rk, $c.TableName, $c.ColumnName, $c.TableStatus, $c.ColumnStatus, $c.ContentHashStatus, $c.TypeDisplay, $c.DdlKeyDisplay, [double]$c.NonNullDelta, $c.NullChangeDisplay, $c.DistinctChangeDisplay, $c.ByteLenDisplay, $c.MinValDisplay, $c.MaxValDisplay, $c.Top1Display, $c.NumericSumDeltaDisplay, [double]$c.DiffCount, $c.ChangeSummary, $c.Severity))
+    }
+    $s7Total = [object[]]@('', '合計', ("計 {0} カラム" -f $Comparison.TotalUniqueColumnCount), '', ("変更 {0} 列 / 不変 {1} 列" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal), '', '', ("追加 {0} / 削除 {1} / DDL変更 {2}" -f $Comparison.AddedColumnTotal, $Comparison.RemovedColumnTotal, $Comparison.SchemaChangedColumnTotal), '', '', '', '', '', '', '', '', [double]$Comparison.AllColumnDiffs.Count, '全テーブルの全カラム照合集計', '')
+
+    # Sheet 8: Warnings, Relationships, Time-Series, DB Physical/Server/DDL, JMeter
+    $s8WarnRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($w in $Comparison.WarningComparisons) {
+        $act = if ([string]::IsNullOrEmpty($w.PerfImpact)) { $w.Recommendation } else { ("【影響】{0} / 【対策】{1}" -f $w.PerfImpact, $w.Recommendation) }
+        $s8WarnRows.Add([object[]]@($w.Status, $w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.BeforeMetric, $w.AfterMetric, $act))
+    }
+
+    $na = $script:ReportNotComputed
+    $s8RelRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($r in $Comparison.RelationshipComparisons) {
+        $missingBefore = [string]::IsNullOrEmpty($r.BeforeRisk) -or $r.Status -eq '新規検出'
+        $missingAfter = $r.Status -eq '消失'
+        if ($missingBefore) {
+            $bMatch = '-'; $bOrp = '-'
+            $aMatch = if ($r.CountsUnknown) { $na } else { [double]$r.AfterMatchRate }
+            $aOrp   = if ($r.CountsUnknown) { $na } else { [double]$r.AfterOrphanRows }
+            $oDelta = if ($r.CountsUnknown) { $na } else { [double]$r.OrphanDelta }
+            $fanTxt = if ($r.FanOutUnknown) { "- → $na" } else { ("- → {0:#,##0}" -f $r.AfterFanOutMax) }
+            $riskTxt = "- → $($r.AfterRisk)"
+        }
+        elseif ($missingAfter) {
+            $aMatch = '-'; $aOrp = '-'
+            $bMatch = if ($r.CountsUnknown) { $na } else { [double]$r.BeforeMatchRate }
+            $bOrp   = if ($r.CountsUnknown) { $na } else { [double]$r.BeforeOrphanRows }
+            $oDelta = if ($r.CountsUnknown) { $na } else { [double]$r.OrphanDelta }
+            $fanTxt = if ($r.FanOutUnknown) { "$na → -" } else { ("{0:#,##0} → -" -f $r.BeforeFanOutMax) }
+            $riskTxt = "$($r.BeforeRisk) → $($r.AfterRisk)"
+        }
+        else {
+            $bMatch = if ($r.CountsUnknown) { $na } else { [double]$r.BeforeMatchRate }
+            $aMatch = if ($r.CountsUnknown) { $na } else { [double]$r.AfterMatchRate }
+            $bOrp   = if ($r.CountsUnknown) { $na } else { [double]$r.BeforeOrphanRows }
+            $aOrp   = if ($r.CountsUnknown) { $na } else { [double]$r.AfterOrphanRows }
+            $oDelta = if ($r.CountsUnknown) { $na } else { [double]$r.OrphanDelta }
+            $fanTxt = if ($r.FanOutUnknown) { $na } else { ("{0:#,##0} → {1:#,##0}" -f $r.BeforeFanOutMax, $r.AfterFanOutMax) }
+            $riskTxt = "$($r.BeforeRisk) → $($r.AfterRisk)"
+        }
+        $s8RelRows.Add([object[]]@($r.Status, $r.RelationKey, $bMatch, $aMatch, $bOrp, $aOrp, $oDelta, $fanTxt, $riskTxt, $r.Note))
+    }
+
+    $tsTotalCount = $Comparison.TimeSeriesDeltas.Count
+    $tsCmps = @($Comparison.TimeSeriesDeltas | Select-Object -First 80)
+    $s8TsRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($ts in $tsCmps) {
+        $gr = if ($ts.HasGrowthRate) { [double]$ts.GrowthRate } else { '新規' }
+        $s8TsRows.Add([object[]]@($ts.Granularity, $ts.TableColumn, $ts.PeriodLabel, [double]$ts.BeforeCount, [double]$ts.AfterCount, [double]$ts.DeltaCount, $gr))
+    }
+    $tsTitle = if ($tsTotalCount -gt 80) {
+        "3. テスト期間中の時系列アクティビティ増分 (上位80件 / 全${tsTotalCount}件・月別/日別/時間帯別)"
+    } else {
+        '3. テスト期間中の時系列アクティビティ増分 (月別・日別・時間帯別の件数推移)'
+    }
+
+    $physTbls = @($Comparison.AllTables | Where-Object { $_.HasDbPhysicalMeta })
+    $s8PhysRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($t in $physTbls) {
+        $aiD = if (-not $t.HasAutoIncrement) { '-' } elseif ($t.AutoIncrementGap -gt 0) { ("+{0:#,##0} (ギャップ {1:#,##0}件)" -f $t.AutoIncrementDelta, $t.AutoIncrementGap) } else { ("{0}{1:#,##0}" -f $(if ($t.AutoIncrementDelta -gt 0) { '+' } else { '' }), $t.AutoIncrementDelta) }
+        $s8PhysRows.Add([object[]]@($t.TableName, [double]$t.BeforeDataLengthKB, [double]$t.AfterDataLengthKB, [double]$t.DataLengthDeltaKB, [double]$t.BeforeIndexLengthKB, [double]$t.AfterIndexLengthKB, [double]$t.IndexLengthDeltaKB, [double]$t.DataFreeDeltaKB, $(if ($t.HasAutoIncrement) { [double]$t.BeforeAutoIncrement } else { '-' }), $(if ($t.HasAutoIncrement) { [double]$t.AfterAutoIncrement } else { '-' }), $aiD))
+    }
+
+    $s8SrvRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($sm in $Comparison.ServerMetricComparisons) {
+        $s8SrvRows.Add([object[]]@($sm.Category, $sm.MetricName, $sm.DisplayBefore, $sm.DisplayAfter, $sm.DisplayDelta, $sm.RatePerSecDisplay, $sm.Severity, $sm.Note))
+    }
+
+    $s8SchRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($sd in $Comparison.DbSchemaDiffs) {
+        $s8SchRows.Add([object[]]@($sd.TableName, $sd.ObjectType, $sd.ObjectName, $sd.ChangeType, $sd.BeforeDef, $sd.AfterDef, $sd.Severity, $sd.Note))
+    }
+
+    $s8JmRows = New-Object System.Collections.Generic.List[object[]]
+    foreach ($jm in $Comparison.JMeterComparisons) {
+        $s8JmRows.Add([object[]]@($jm.Status, $jm.TableName, $jm.KeyColumn, $jm.DataType, [double]$jm.BeforeUnique, [double]$jm.AfterUnique, [double]$jm.UniqueDelta, ("{0} → {1}" -f $jm.BeforeSuitability, $jm.AfterSuitability)))
+    }
+
+    return @{
+        Subtitle       = $subInfo
+        KpiRow1        = $kpiRow1
+        KpiRow2        = $kpiRow2
+        BucketDefs     = $bucketDefs
+        S1Rows         = $s1Rows.ToArray()
+        S1Total        = $s1Total
+        TopChanged     = $topChanged
+        S1TopRows      = $s1TopRows.ToArray()
+        S2Rows         = $s2Rows.ToArray()
+        S2Total        = $s2Total
+        S3Rows         = $s3Rows.ToArray()
+        S3DelRows      = $s3DelRows.ToArray()
+        S4Rows         = $s4Rows.ToArray()
+        S4Total        = $s4Total
+        S5Rows         = $s5Rows.ToArray()
+        S5Total        = $s5Total
+        S6Rows         = $s6Rows.ToArray()
+        S7Rows         = $s7Rows.ToArray()
+        S7Total        = $s7Total
+        S8WarnRows     = $s8WarnRows.ToArray()
+        S8RelRows      = $s8RelRows.ToArray()
+        S8TsRows       = $s8TsRows.ToArray()
+        S8TsItems      = $tsCmps
+        S8TsTitle      = $tsTitle
+        S8PhysItems    = $physTbls
+        S8PhysRows     = $s8PhysRows.ToArray()
+        S8SrvRows      = $s8SrvRows.ToArray()
+        S8SchRows      = $s8SchRows.ToArray()
+        S8JmRows       = $s8JmRows.ToArray()
+    }
+}
+
+function Invoke-ComColumnRuns {
+    param($Sheet, [int]$StartRow, [int]$Col, [string[]]$Keys, [hashtable]$ApplyByKey)
+    $n = $Keys.Length
+    $i = 0
+    while ($i -lt $n) {
+        $k = $Keys[$i]
+        $j = $i + 1
+        while ($j -lt $n -and $Keys[$j] -eq $k) { $j++ }
+        if (-not [string]::IsNullOrEmpty($k) -and $ApplyByKey.ContainsKey($k)) {
+            $rng = if ($j - $i -eq 1) { $Sheet.Cells.Item($StartRow + $i, $Col) } else { $Sheet.Range($Sheet.Cells.Item($StartRow + $i, $Col), $Sheet.Cells.Item($StartRow + $j - 1, $Col)) }
+            & $ApplyByKey[$k] $rng
+        }
+        $i = $j
+    }
+}
+
 function Set-ComparisonRowStyles {
     param(
         $Sheet,
@@ -17426,8 +19451,12 @@ function Set-ComparisonRowStyles {
         [int]$AlertCol = 0,
         [int[]]$SignedDeltaCols = @(),
         [int[]]$WrapTextCols = @(),
-        [object[,]]$DataMatrix = $null
+        [object[,]]$DataMatrix = $null,
+        [scriptblock]$CheckCancellation = $null
     )
+
+    $count = $Items.Count
+    if ($count -eq 0) { return }
 
     $navyOle   = ConvertTo-ExcelOleColor $script:THEME.AccentHex
     $subBgOle  = ConvertTo-ExcelOleColor $script:THEME.AccentLightHex
@@ -17436,82 +19465,72 @@ function Set-ComparisonRowStyles {
     $warnOle   = ConvertTo-ExcelOleColor $script:THEME.WarnHex
     $warnBgOle = ConvertTo-ExcelOleColor $script:THEME.WarnBgHex
 
-    $wrapWidthMap = @{}
-    foreach ($wc in $WrapTextCols) {
-        try { $wrapWidthMap[$wc] = [double]$Sheet.Columns.Item($wc).ColumnWidth } catch { $wrapWidthMap[$wc] = 26.0 }
+    # Set baseline height in one COM call, then adjust only wrapped rows taller than 22pt.
+    $Sheet.Range($Sheet.Rows.Item($StartRow), $Sheet.Rows.Item($StartRow + $count - 1)).RowHeight = 22
+    if ($null -ne $DataMatrix -and $WrapTextCols.Count -gt 0) {
+        $wrapWidths = New-Object 'double[]' $WrapTextCols.Count
+        for ($w = 0; $w -lt $WrapTextCols.Count; $w++) {
+            try { $wrapWidths[$w] = [double]$Sheet.Columns.Item($WrapTextCols[$w]).ColumnWidth } catch { $wrapWidths[$w] = 26.0 }
+        }
+        $wTexts = New-Object 'string[]' $WrapTextCols.Count
+        for ($i = 0; $i -lt $count; $i++) {
+            if (($i % 32) -eq 0 -and $null -ne $CheckCancellation) { & $CheckCancellation }
+            for ($w = 0; $w -lt $WrapTextCols.Count; $w++) {
+                $wTexts[$w] = [string]$DataMatrix[$i, ($WrapTextCols[$w] - 1)]
+            }
+            $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight($wTexts, $wrapWidths, 22.0, 110.0)
+            if ($ht -gt 22.05) { $Sheet.Rows.Item($StartRow + $i).RowHeight = $ht }
+        }
     }
 
-    for ($i = 0; $i -lt $Items.Count; $i++) {
-        $excelRow = $StartRow + $i
-        $it = $Items[$i]
-
-        # Dynamic row height based on visual width of wrapped text columns
-        if ($null -ne $DataMatrix -and $WrapTextCols.Count -gt 0) {
-            $wTexts = New-Object System.Collections.Generic.List[string]
-            $wWidths = New-Object System.Collections.Generic.List[double]
-            foreach ($wc in $WrapTextCols) {
-                $colIdx = $wc - 1
-                $wVal = [string]$DataMatrix[$i, $colIdx]
-                $wTexts.Add($wVal)
-                $wWidths.Add([double]$wrapWidthMap[$wc])
-            }
-            $Sheet.Rows.Item($excelRow).RowHeight = Get-EstimatedRowHeight -Texts $wTexts.ToArray() -ColWidths $wWidths.ToArray() -MinHeight 22.0 -MaxHeight 110.0
+    if ($StatusCol -gt 0) {
+        $stKeys = New-Object 'string[]' $count
+        for ($i = 0; $i -lt $count; $i++) {
+            $st = [string]$Items[$i].PrimaryStatus
+            if ($st -match '(削除|減少)') { $stKeys[$i] = 'del' }
+            elseif ($st -match '^追加') { $stKeys[$i] = 'add' }
+            elseif ($st -match '^更新') { $stKeys[$i] = 'upd' }
+            else { $stKeys[$i] = 'muted' }
         }
-        else {
-            $Sheet.Rows.Item($excelRow).RowHeight = 22
+        Invoke-ComColumnRuns -Sheet $Sheet -StartRow $StartRow -Col $StatusCol -Keys $stKeys -ApplyByKey @{
+            del   = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true; $r.Interior.Color = $warnBgOle }
+            add   = { param($r) $r.Font.Color = $navyOle; $r.Font.Bold = $true; $r.Interior.Color = $subBgOle }
+            upd   = { param($r) $r.Font.Color = $textOle; $r.Font.Bold = $true; $r.Interior.Color = $subBgOle }
+            muted = { param($r) $r.Font.Color = $mutedOle }
         }
+    }
 
-        # Status badge styling (strictly neutral monotone backgrounds; zero same-color-family tint)
-        if ($StatusCol -gt 0) {
-            $sc = $Sheet.Cells.Item($excelRow, $StatusCol)
-            $st = [string]$it.PrimaryStatus
-            if ($st -match '(削除|減少)') {
-                $sc.Font.Color = $warnOle
-                $sc.Font.Bold = $true
-                $sc.Interior.Color = $warnBgOle
-            }
-            elseif ($st -match '^追加') {
-                $sc.Font.Color = $navyOle
-                $sc.Font.Bold = $true
-                $sc.Interior.Color = $subBgOle
-            }
-            elseif ($st -match '^更新') {
-                $sc.Font.Color = $textOle
-                $sc.Font.Bold = $true
-                $sc.Interior.Color = $subBgOle
-            }
-            else {
-                $sc.Font.Color = $mutedOle
-            }
+    if ($AlertCol -gt 0) {
+        $alKeys = New-Object 'string[]' $count
+        for ($i = 0; $i -lt $count; $i++) {
+            $alKeys[$i] = if ($Items[$i].HasAlert) { 'warn' } else { '' }
         }
-
-        # Alert column styling (Burgundy bold on neutral monotone background for actual alerts)
-        if ($AlertCol -gt 0 -and $it.HasAlert) {
-            $ac = $Sheet.Cells.Item($excelRow, $AlertCol)
-            $ac.Font.Color = $warnOle
-            $ac.Font.Bold = $true
-            $ac.Interior.Color = $warnBgOle
+        Invoke-ComColumnRuns -Sheet $Sheet -StartRow $StartRow -Col $AlertCol -Keys $alKeys -ApplyByKey @{
+            warn = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true; $r.Interior.Color = $warnBgOle }
         }
+    }
 
-        # Emphasize signed delta cells (Navy bold for positive, Burgundy bold for negative)
+    if ($null -ne $DataMatrix -and $SignedDeltaCols.Count -gt 0) {
+        $deltaAppliers = @{
+            neg  = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true }
+            pos  = { param($r) $r.Font.Color = $navyOle; $r.Font.Bold = $true }
+            zero = { param($r) $r.Font.Color = $mutedOle }
+        }
         foreach ($dc in $SignedDeltaCols) {
-            if ($null -eq $DataMatrix) { continue }
-            $rawVal = $DataMatrix[$i, ($dc - 1)]
-            if ($rawVal -is [double] -or $rawVal -is [int] -or $rawVal -is [long]) {
-                $dv = [double]$rawVal
-                $cell = $Sheet.Cells.Item($excelRow, $dc)
-                if ($dv -lt -1e-9) {
-                    $cell.Font.Color = $warnOle
-                    $cell.Font.Bold = $true
+            if ($null -ne $CheckCancellation) { & $CheckCancellation }
+            $dKeys = New-Object 'string[]' $count
+            $colIdx = $dc - 1
+            for ($i = 0; $i -lt $count; $i++) {
+                $rawVal = $DataMatrix[$i, $colIdx]
+                if ($rawVal -is [double] -or $rawVal -is [int] -or $rawVal -is [long] -or $rawVal -is [decimal]) {
+                    $dv = [double]$rawVal
+                    if ($dv -lt -1e-9) { $dKeys[$i] = 'neg' }
+                    elseif ($dv -gt 1e-9) { $dKeys[$i] = 'pos' }
+                    else { $dKeys[$i] = 'zero' }
                 }
-                elseif ($dv -gt 1e-9) {
-                    $cell.Font.Color = $navyOle
-                    $cell.Font.Bold = $true
-                }
-                else {
-                    $cell.Font.Color = $mutedOle
-                }
+                else { $dKeys[$i] = '' }
             }
+            Invoke-ComColumnRuns -Sheet $Sheet -StartRow $StartRow -Col $dc -Keys $dKeys -ApplyByKey $deltaAppliers
         }
     }
 }
@@ -17562,7 +19581,7 @@ function Write-ComparisonTotalRow {
         $cell = $Sheet.Cells.Item($Row, $c)
         if ($CenterCols -contains $c) { $cell.HorizontalAlignment = -4108 }
         elseif ($RightCols -contains $c) { $cell.HorizontalAlignment = -4152 }
-        if (($Values[$c - 1] -is [double] -or $Values[$c - 1] -is [long]) -and [double]$Values[$c - 1] -lt -1e-9) {
+        if (($Values[$c - 1] -is [double] -or $Values[$c - 1] -is [long] -or $Values[$c - 1] -is [int] -or $Values[$c - 1] -is [decimal]) -and [double]$Values[$c - 1] -lt -1e-9) {
             $cell.Font.Color = $warnOle
         }
     }
@@ -17594,6 +19613,7 @@ function Export-ComparisonToExcelCom {
 
     $excel = $null
     $excelPid = 0
+    $origSheetsInNew = $null
     $wb = $null
     $sheetsToRelease = New-Object System.Collections.Generic.List[object]
 
@@ -17609,6 +19629,7 @@ function Export-ComparisonToExcelCom {
         $excel.ScreenUpdating = $false
         try { $excel.EnableEvents = $false } catch { }
         $targetCmpSheets = 8
+        try { $origSheetsInNew = [int]$excel.SheetsInNewWorkbook } catch { $origSheetsInNew = $null }
         $excel.SheetsInNewWorkbook = $targetCmpSheets
         $wb = $excel.Workbooks.Add()
         while ($wb.Worksheets.Count -lt $targetCmpSheets) {
@@ -17633,13 +19654,8 @@ function Export-ComparisonToExcelCom {
             Initialize-ExcelSheetStyle -Sheet $s
         }
 
-        $subInfo = "比較日時: {0}  |  開始前: {1}{2}  |  開始後: {3}{4}  |  照合方式: {5}" -f `
-            $Comparison.ComparedAt.ToString('yyyy/MM/dd HH:mm:ss'), `
-            $Comparison.BeforeFileName, `
-            $(if ($Comparison.BeforeAnalyzedAt) { " ($($Comparison.BeforeAnalyzedAt))" } else { '' }), `
-            $Comparison.AfterFileName, `
-            $(if ($Comparison.AfterAnalyzedAt) { " ($($Comparison.AfterAnalyzedAt))" } else { '' }), `
-            $Comparison.PrecisionLabel
+        $cmpData = Get-ComparisonWorkbookData -Comparison $Comparison
+        $subInfo = $cmpData.Subtitle
 
         $navyOle   = ConvertTo-ExcelOleColor $script:THEME.AccentHex
         $textOle   = ConvertTo-ExcelOleColor $script:THEME.TextHex
@@ -17688,75 +19704,15 @@ function Export-ComparisonToExcelCom {
         Set-ColumnWidths -Sheet $wsSummary -Widths @(21, 22, 18, 13, 13, 13, 12, 14, 15, 24, 28, 32)
         Set-SheetTitleBanner -Sheet $wsSummary -Title '性能試験 テスト開始前・開始後 分析ファイル比較レポート — 比較サマリー' -Subtitle $subInfo -EndCol 12
 
-        $kpiRow1 = @(
-            @{ Col1 = 1;  Col2 = 2;  Label = '比較対象テーブル (変更/不変)'; Value = ("全 {0} (変更 {1} / 不変 {2})" -f $Comparison.TotalUniqueTableCount, $Comparison.ChangedTableCount, $Comparison.UnchangedTableCount); Fmt = '@'; Warn = $false; FontSize = 11.5 },
-            @{ Col1 = 3;  Col2 = 4;  Label = '更新あり / 追加ありテーブル';   Value = ("更新 {0} / 追加 {1}" -f $Comparison.UpdatedSheetCount, $Comparison.AddedSheetCount); Fmt = '@'; Warn = ($Comparison.RowDecreasedCount -gt 0 -or $Comparison.DeletedTableCount -gt 0); FontSize = 12.0 },
-            @{ Col1 = 5;  Col2 = 6;  Label = '総レコード数増減';             Value = [double]$Comparison.TotalRowDelta; Fmt = '+#,##0" 件";-#,##0" 件";0" 件"'; Warn = ($Comparison.TotalRowDelta -lt 0); FontSize = 13.5 },
-            @{ Col1 = 7;  Col2 = 8;  Label = '全カラム照合 (変更/不変)';     Value = ("変更 {0} / 不変 {1} (計{2})" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal, $Comparison.TotalUniqueColumnCount); Fmt = '@'; Warn = ($Comparison.RemovedColumnTotal -gt 0); FontSize = 11.0 },
-            @{ Col1 = 9;  Col2 = 10; Label = '行レベル変動 (挿入/更新/削除)'; Value = $(if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '統計差分照合' }); Fmt = '@'; Warn = ($Comparison.TotalDeletedRows -gt 0); FontSize = 11.0 },
-            @{ Col1 = 11; Col2 = 12; Label = '要注意・警告テーブル';         Value = [double]$Comparison.AlertTableCount; Fmt = '#,##0" テーブル"'; Warn = ($Comparison.AlertTableCount -gt 0); FontSize = 13.5 }
-        )
-        Write-CmpKpiBand -Sheet $wsSummary -LabelRow 4 -Kpis $kpiRow1
+        Write-CmpKpiBand -Sheet $wsSummary -LabelRow 4 -Kpis $cmpData.KpiRow1
         $wsSummary.Rows.Item(6).RowHeight = 8
-
-        $elapsedVal = if ($Comparison.ClockReversed) { $Comparison.ElapsedDisplay } elseif ($Comparison.HasElapsedTime) { ("{0} ({1}{2:0.0}件/分)" -f $Comparison.ElapsedDisplay, $(if ($Comparison.TotalRowsPerMinute -gt 0) { '+' } else { '' }), $Comparison.TotalRowsPerMinute) } else { '時刻同一 / 未計測' }
-        $innoKpiVal = if ($Comparison.HasDbPhysicalMeta) {
-            ("{0}{1:#,##0.0}KB (実Data{2}{3:#,##0.0}/Idx{4}{5:#,##0.0})" -f $(if ($Comparison.TotalInnoDbDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalInnoDbDeltaKB, $(if ($Comparison.TotalDataLengthDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalDataLengthDeltaKB, $(if ($Comparison.TotalIndexLengthDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalIndexLengthDeltaKB)
-        } else {
-            ("{0}{1:#,##0.0} KB" -f $(if ($Comparison.TotalInnoDbDeltaKB -gt 0) { '+' } else { '' }), $Comparison.TotalInnoDbDeltaKB)
-        }
-        $warnDeltaVal = "新規 {0} / 悪化 {1} / 解消 {2}" -f $Comparison.NewWarningCount, $Comparison.WorsenedWarningCount, $Comparison.ResolvedWarningCount
-        $relDeltaVal = if ($Comparison.RelationshipComparisons.Count -gt 0) {
-            "孤立 {0}{1:#,##0}行 (FK {2}件)" -f $(if ($Comparison.OrphanRowDelta -gt 0) { '+' } else { '' }), $Comparison.OrphanRowDelta, $Comparison.RelationshipComparisons.Count
-        } else { 'FK検出なし / 旧形式' }
-        $dbMetaVal = if ($Comparison.DbRestartDetected) { 'DB再起動/FO検出(要注意)' } elseif ($Comparison.HasDbServerStatus) { ("DB負荷 {0}指標 / DDL差分 {1}" -f $Comparison.ServerMetricComparisons.Count, $Comparison.DbSchemaDiffs.Count) } elseif ($Comparison.DbSchemaDiffs.Count -gt 0) { ("DDL/INDEX差分 {0}件" -f $Comparison.DbSchemaDiffs.Count) } else { ("{0}×{1}" -f $Comparison.BeforeSourceMode, $Comparison.AfterSourceMode) }
-
-        $kpiRow2 = @(
-            @{ Col1 = 1;  Col2 = 2;  Label = '計測間隔 / 平均増減速度';     Value = $elapsedVal; Fmt = '@'; Warn = $Comparison.ClockReversed; FontSize = 10.5 },
-            @{ Col1 = 3;  Col2 = 4;  Label = '推定InnoDB / 実DB容量増減';   Value = $innoKpiVal; Fmt = '@'; Warn = $false; FontSize = 10.0 },
-            @{ Col1 = 5;  Col2 = 6;  Label = '性能警告推移 (新規/悪化/解消)'; Value = $warnDeltaVal; Fmt = '@'; Warn = ($Comparison.NewWarningCount -gt 0 -or $Comparison.WorsenedWarningCount -gt 0); FontSize = 11.0 },
-            @{ Col1 = 7;  Col2 = 8;  Label = 'FK孤立行増減 / リレーション'; Value = $relDeltaVal; Fmt = '@'; Warn = ($Comparison.OrphanRowDelta -gt 0); FontSize = 10.5 },
-            @{ Col1 = 9;  Col2 = 10; Label = 'DBサーバー / DDL差分状態';    Value = $dbMetaVal; Fmt = '@'; Warn = ($Comparison.DbRestartDetected -or $Comparison.DbSchemaDiffs.Count -gt 0); FontSize = 10.5 },
-            @{ Col1 = 11; Col2 = 12; Label = '比較照合精度';                Value = $Comparison.PrecisionLabel; Fmt = '@'; Warn = $false; FontSize = 9.5 }
-        )
-        Write-CmpKpiBand -Sheet $wsSummary -LabelRow 7 -Kpis $kpiRow2
+        Write-CmpKpiBand -Sheet $wsSummary -LabelRow 7 -Kpis $cmpData.KpiRow2
         $wsSummary.Rows.Item(9).RowHeight = 10
 
         # Section 1: Category Breakdown Table (Mutually Exclusive -> Sums to 100%)
         Set-SectionHeader -Sheet $wsSummary -Row 10 -StartCol 1 -EndCol 12 -Text '1. 変更区分別サマリー (重複なし内訳 / テスト開始前 vs テスト開始後)'
-        $bucketDefs = @(
-            @{ Status = '追加（新規テーブル）';   Desc = 'テスト開始前になく、開始後に新規追加されたテーブル' },
-            @{ Status = '追加（レコード増加）';   Desc = '既存テーブルでレコード数が増加 (INSERT等)' },
-            @{ Status = '追加・更新';             Desc = 'レコード増加に加え、既存値の更新・削除・スキーマ変更も検出 (更新・追加両シートに掲載)' },
-            @{ Status = '更新（データ更新）';     Desc = 'レコード数変動なしでカラム値ハッシュ・統計・分布・数値・日時・サイズに変化 (UPDATE/行入替等)' },
-            @{ Status = '更新（レコード減少）';   Desc = '既存テーブルでレコード数が減少 (DELETE/パージ等・要注意)' },
-            @{ Status = '削除（テーブル消失）';   Desc = 'テスト開始前に存在したが開始後に未検出 (テーブル削除/出力漏れ・要注意)' },
-            @{ Status = '変更なし';               Desc = 'レコード数・サイズ・全カラム統計・分布・数値・日時統計・内容ハッシュすべて完全一致' }
-        )
-
-        $totalTbl = [Math]::Max(1, $Comparison.TotalUniqueTableCount)
-        $mCat = New-Object 'object[,]' $bucketDefs.Count, 12
-        for ($i = 0; $i -lt $bucketDefs.Count; $i++) {
-            $stName = $bucketDefs[$i].Status
-            $matched = @($Comparison.AllTables | Where-Object { $_.PrimaryStatus -eq $stName })
-            $bRows = 0L; $aRows = 0L; $dRows = 0L; $dSize = 0.0; $dInno = 0.0; $diffCnt = 0
-            foreach ($mt in $matched) {
-                $bRows += $mt.BeforeRows; $aRows += $mt.AfterRows; $dRows += $mt.RowDelta
-                $dSize += $mt.SizeDeltaKB; $dInno += $mt.InnoDbDeltaKB; $diffCnt += $mt.ColumnDiffs.Count
-            }
-            $mCat[$i, 0]  = $stName
-            $mCat[$i, 1]  = [double]$matched.Count
-            $mCat[$i, 2]  = [double]($matched.Count / $totalTbl)
-            $mCat[$i, 3]  = [double]$bRows
-            $mCat[$i, 4]  = [double]$aRows
-            $mCat[$i, 5]  = [double]$dRows
-            $mCat[$i, 6]  = [double]$dSize
-            $mCat[$i, 7]  = [double]$dInno
-            $mCat[$i, 8]  = [double]$diffCnt
-            $mCat[$i, 9]  = if ($stName -match '(削除|減少)' -and $matched.Count -gt 0) { '要注意' } elseif ($stName -eq '変更なし') { '変化なし' } elseif ($matched.Count -gt 0) { '変更検出' } else { '-' }
-            $mCat[$i, 10] = if ($stName -match '^追加') { '04_追加のあったテーブル' } elseif ($stName -match '^更新') { '03_更新のあったテーブル' } elseif ($stName -match '^削除') { '02_全テーブル / 03_更新' } else { '05_変更のなかったテーブル' }
-            $mCat[$i, 11] = $bucketDefs[$i].Desc
-        }
+        $bucketDefs = $cmpData.BucketDefs
+        $mCat = ConvertTo-ReportMatrix -Rows $cmpData.S1Rows -ColumnCount 12
         $catDataStart = 12
         $catEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsSummary -StartRow 11 -StartCol 1 `
             -Headers @('判定区分', 'テーブル数', '構成比', '開始前レコード数', '開始後レコード数', 'レコード増減', 'CSV増減(KB)', 'InnoDB増減(KB)', '検出差分項目数', '状態', '参照シート', '判定基準・説明') `
@@ -17791,49 +19747,36 @@ function Export-ComparisonToExcelCom {
 
         $catTotalRow = $catEnd + 1
         Write-ComparisonTotalRow -Sheet $wsSummary -Row $catTotalRow `
-            -Values @('合計', [double]$Comparison.TotalUniqueTableCount, 1.0, [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.TotalInnoDbDeltaKB, [double]$Comparison.AllColumnDiffs.Count, '', '', '全比較対象テーブル合計') `
+            -Values $cmpData.S1Total `
             -ColumnFormats @{ 2 = '#,##0'; 3 = '0.0%'; 4 = '#,##0'; 5 = '#,##0'; 6 = '+#,##0;-#,##0;0'; 7 = '+#,##0.00;-#,##0.00;0.00'; 8 = '+#,##0.0;-#,##0.0;0.0'; 9 = '#,##0' } `
             -CenterCols @(1) -RightCols @(2, 3, 4, 5, 6, 7, 8, 9)
 
         # Section 2: Top 15 Changed Tables by Absolute Row Delta / Changed Columns
         $topSecRow = $catTotalRow + 2
         Set-SectionHeader -Sheet $wsSummary -Row $topSecRow -StartCol 1 -EndCol 12 -Text '2. 件数推移・変更影響度 TOP15 テーブル (行変動内訳・変更/不変カラム数付き)'
-        $topChanged = @($Comparison.AllTables | Where-Object { -not $_.IsUnchanged } | Sort-Object @{ Expression = { [Math]::Abs($_.RowDelta) }; Descending = $true }, @{ Expression = { $_.ChangedColumnCount }; Descending = $true } | Select-Object -First 15)
-        $mTopC = New-Object 'object[,]' ([Math]::Max(1, $topChanged.Count)), 12
-        for ($i = 0; $i -lt $topChanged.Count; $i++) {
-            $t = $topChanged[$i]
-            $mTopC[$i, 0]  = $i + 1
-            $mTopC[$i, 1]  = $t.TableName
-            $mTopC[$i, 2]  = $t.PrimaryStatus
-            $mTopC[$i, 3]  = [double]$t.BeforeRows
-            $mTopC[$i, 4]  = [double]$t.AfterRows
-            $mTopC[$i, 5]  = [double]$t.RowDelta
-            $mTopC[$i, 6]  = Get-RowGrowthCell -Item $t
-            $mTopC[$i, 7]  = [double]$t.InnoDbDeltaKB
-            $mTopC[$i, 8]  = ("変更{0} / 不変{1}" -f $t.ChangedColumnCount, $t.UnchangedColumnCount)
-            $mTopC[$i, 9]  = [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t)
-            $mTopC[$i, 10] = $t.ChangeDetail
-            $mTopC[$i, 11] = $t.AlertNote
-        }
+        $topChanged = $cmpData.TopChanged
+        $mTopC = ConvertTo-ReportMatrix -Rows $cmpData.S1TopRows -ColumnCount 12
         $topEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsSummary -StartRow ($topSecRow + 1) -StartCol 1 `
             -Headers @('順位', 'テーブル名', '判定区分', '開始前件数', '開始後件数', 'レコード増減', '増減率', 'InnoDB増減(KB)', '変更/不変列', '行変動内訳 (挿入/更新/削除)', '変更内訳', '警告・注意点') `
             -DataMatrix $mTopC -RowCount $topChanged.Count `
             -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 4 = '#,##0'; 5 = '#,##0'; 6 = '+#,##0;-#,##0;0'; 7 = '+0.0%;-0.0%;0.0%'; 8 = '+#,##0.0;-#,##0.0;0.0'; 9 = '@'; 10 = '@'; 11 = '@'; 12 = '@' } `
             -CenterCols @(1, 3, 9) -RightCols @(4, 5, 6, 7, 8) -WrapCols @(10, 11, 12)
         if ($topChanged.Count -gt 0) {
-            Set-ComparisonRowStyles -Sheet $wsSummary -StartRow ($topSecRow + 2) -Items $topChanged -StatusCol 3 -AlertCol 12 -SignedDeltaCols @(6, 7, 8) -WrapTextCols @(10, 11, 12) -DataMatrix $mTopC
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsSummary -StartRow ($topSecRow + 2) -Items $topChanged -StatusCol 3 -AlertCol 12 -SignedDeltaCols @(6, 7, 8) -WrapTextCols @(10, 11, 12) -DataMatrix $mTopC
         }
 
         # Charts on Comparison Summary Sheet (3 Charts: Category Doughnut, Row Delta Bar, Before vs After Transition Bar!)
         $chartTopRow = $topEnd + 2
         $chartTopPt = $wsSummary.Rows.Item($chartTopRow).Top
         $chartHeight = 250.0
-        [void](Add-StyledExcelChart -Sheet $wsSummary -Left 6 -Top $chartTopPt -Width 440 -Height $chartHeight `
-            -ChartType -4120 -Title '変更区分別テーブル数構成' `
-            -CategoryAddress "A${catDataStart}:A${catEnd}" -ValueAddresses @("B${catDataStart}:B${catEnd}") `
-            -SeriesNames @('テーブル数') -ShowLegend $true -ShowDataLabels $true)
-
-        $chartsBottomPt = $chartTopPt + $chartHeight
+        $chartsBottomPt = $chartTopPt
+        if ($Comparison.TotalUniqueTableCount -gt 0) {
+            [void](Add-StyledExcelChart -Sheet $wsSummary -Left 6 -Top $chartTopPt -Width 440 -Height $chartHeight `
+                -ChartType -4120 -Title '変更区分別テーブル数構成' `
+                -CategoryAddress "A${catDataStart}:A${catEnd}" -ValueAddresses @("B${catDataStart}:B${catEnd}") `
+                -SeriesNames @('テーブル数') -ShowLegend $true -ShowDataLabels $true)
+            $chartsBottomPt = $chartTopPt + $chartHeight
+        }
         if ($topChanged.Count -ge 1) {
             $barStart = $topSecRow + 2
             $barEnd = $barStart + $topChanged.Count - 1
@@ -17854,7 +19797,7 @@ function Export-ComparisonToExcelCom {
         }
 
         # Section 3: Comparison Insights (placed dynamically below charts)
-        $insRow = Get-RowBelowPoints -Sheet $wsSummary -StartRow ($chartTopRow + 1) -TargetTopPt ($chartsBottomPt + 16)
+        $insRow = if ($chartsBottomPt -gt $chartTopPt) { Get-RowBelowPoints -Sheet $wsSummary -StartRow ($chartTopRow + 1) -TargetTopPt ($chartsBottomPt + 16) } else { $chartTopRow }
         Set-SectionHeader -Sheet $wsSummary -Row $insRow -StartCol 1 -EndCol 12 -Text '3. テスト前後比較 総合所見・性能試験チェックポイント'
         $insRow++
         foreach ($ins in $Comparison.Insights) {
@@ -17884,46 +19827,16 @@ function Export-ComparisonToExcelCom {
         Set-SheetTitleBanner -Sheet $wsAll -Title '全テーブル テスト開始前・開始後 比較一覧 (件数推移・行変動・変更/不変列数・ハッシュ照合)' -Subtitle $subInfo -EndCol 24
 
         $allItems = @($Comparison.AllTables)
-        $mAll = New-Object 'object[,]' ([Math]::Max(1, $allItems.Count)), 24
-        for ($i = 0; $i -lt $allItems.Count; $i++) {
-            $t = $allItems[$i]
-            $mAll[$i, 0]  = $i + 1
-            $mAll[$i, 1]  = $t.TableName
-            $mAll[$i, 2]  = $t.PrimaryStatus
-            $mAll[$i, 3]  = $t.InferredRole
-            $mAll[$i, 4]  = [double]$t.BeforeRows
-            $mAll[$i, 5]  = [double]$t.AfterRows
-            $mAll[$i, 6]  = [double]$t.RowDelta
-            $mAll[$i, 7]  = Get-RowGrowthCell -Item $t
-            $mAll[$i, 8]  = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
-            $mAll[$i, 9]  = [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t)
-            $mAll[$i, 10] = [double]$t.BeforeCols
-            $mAll[$i, 11] = [double]$t.AfterCols
-            $mAll[$i, 12] = [double]$t.ColDelta
-            $mAll[$i, 13] = [double]$t.ChangedColumnCount
-            $mAll[$i, 14] = [double]$t.UnchangedColumnCount
-            $mAll[$i, 15] = $t.ContentHashStatus
-            $mAll[$i, 16] = [double]$t.BeforeSizeKB
-            $mAll[$i, 17] = [double]$t.AfterSizeKB
-            $mAll[$i, 18] = [double]$t.SizeDeltaKB
-            $mAll[$i, 19] = [double]$t.BeforeInnoDbKB
-            $mAll[$i, 20] = [double]$t.AfterInnoDbKB
-            $mAll[$i, 21] = [double]$t.InnoDbDeltaKB
-            $mAll[$i, 22] = $t.DiffSummary
-            $mAll[$i, 23] = $t.AlertNote
-        }
+        $mAll = ConvertTo-ReportMatrix -Rows $cmpData.S2Rows -ColumnCount 24
         $allEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsAll -StartRow 4 -StartCol 1 `
             -Headers @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始後レコード数', 'レコード増減', '増減率', '増減速度(件/分)', '行変動内訳 (挿入/更新/削除)', '開始前列数', '開始後列数', '列数増減', '変更列数', '不変列数', '内容ハッシュ', '開始前CSV(KB)', '開始後CSV(KB)', 'CSV増減(KB)', '開始前InnoDB(KB)', '開始後InnoDB(KB)', 'InnoDB増減(KB)', '主な変更内容・所見', '警告・注意点') `
             -DataMatrix $mAll -RowCount $allItems.Count `
-            -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 9 = '+#,##0.0;-#,##0.0;0.0'; 10 = '@'; 11 = '#,##0'; 12 = '#,##0'; 13 = '+#,##0;-#,##0;0'; 14 = '#,##0'; 15 = '#,##0'; 16 = '@'; 17 = '#,##0.00'; 18 = '#,##0.00'; 19 = '+#,##0.00;-#,##0.00;0.00'; 20 = '#,##0.0'; 21 = '#,##0.0'; 22 = '+#,##0.0;-#,##0.0;0.0'; 23 = '@'; 24 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 9 = '+#,##0.0;-#,##0.0;0.0'; 11 = '#,##0'; 12 = '#,##0'; 13 = '+#,##0;-#,##0;0'; 14 = '#,##0'; 15 = '#,##0'; 17 = '#,##0.00'; 18 = '#,##0.00'; 19 = '+#,##0.00;-#,##0.00;0.00'; 20 = '#,##0.0'; 21 = '#,##0.0'; 22 = '+#,##0.0;-#,##0.0;0.0' } -ColumnCount 24) `
             -CenterCols @(1, 3, 4, 11, 12, 13, 14, 15, 16) -RightCols @(5, 6, 7, 8, 9, 17, 18, 19, 20, 21, 22) -WrapCols @(10, 23, 24)
         if ($allItems.Count -gt 0) {
-            Set-ComparisonRowStyles -Sheet $wsAll -StartRow 5 -Items $allItems -StatusCol 3 -AlertCol 24 -SignedDeltaCols @(7, 8, 9, 13, 19, 22) -WrapTextCols @(10, 23, 24) -DataMatrix $mAll
-            $totGrowth = if ($Comparison.HasTotalRowGrowthRate) { [double]$Comparison.TotalRowGrowthRate } else { '開始前0件' }
-            $totVel = if ($Comparison.HasElapsedTime) { [double]$Comparison.TotalRowsPerMinute } else { '-' }
-            $totChurn = if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '未計測' }
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsAll -StartRow 5 -Items $allItems -StatusCol 3 -AlertCol 24 -SignedDeltaCols @(7, 8, 9, 13, 19, 22) -WrapTextCols @(10, 23, 24) -DataMatrix $mAll
             Write-ComparisonTotalRow -Sheet $wsAll -Row ($allEnd + 1) `
-                -Values @('', '合計', ("計 {0} テーブル" -f $allItems.Count), '', [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, $totGrowth, $totVel, $totChurn, '', '', '', [double]$Comparison.ChangedColumnTotal, [double]$Comparison.UnchangedColumnTotal, '', [double]$Comparison.BeforeTotalSizeKB, [double]$Comparison.AfterTotalSizeKB, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.BeforeTotalInnoDbKB, [double]$Comparison.AfterTotalInnoDbKB, [double]$Comparison.TotalInnoDbDeltaKB, '', '') `
+                -Values $cmpData.S2Total `
                 -ColumnFormats @{ 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 9 = '+#,##0.0;-#,##0.0;0.0'; 14 = '#,##0'; 15 = '#,##0'; 17 = '#,##0.00'; 18 = '#,##0.00'; 19 = '+#,##0.00;-#,##0.00;0.00'; 20 = '#,##0.0'; 21 = '#,##0.0'; 22 = '+#,##0.0;-#,##0.0;0.0' } `
                 -CenterCols @(3, 14, 15) -RightCols @(5, 6, 7, 8, 9, 17, 18, 19, 20, 21, 22)
         }
@@ -17937,60 +19850,28 @@ function Export-ComparisonToExcelCom {
         Set-SheetTitleBanner -Sheet $wsUpdated -Title '更新のあったテーブル一覧 (既存データ更新・レコード減少・追加＋更新併用 / 変更・不変カラム明示)' -Subtitle $subInfo -EndCol 18
 
         $updItems = @($Comparison.UpdatedTables)
-        $mUpd = New-Object 'object[,]' ([Math]::Max(1, $updItems.Count)), 18
-        for ($i = 0; $i -lt $updItems.Count; $i++) {
-            $t = $updItems[$i]
-            $mUpd[$i, 0]  = $i + 1
-            $mUpd[$i, 1]  = $t.TableName
-            $mUpd[$i, 2]  = $t.PrimaryStatus
-            $mUpd[$i, 3]  = $t.InferredRole
-            $mUpd[$i, 4]  = [double]$t.BeforeRows
-            $mUpd[$i, 5]  = [double]$t.AfterRows
-            $mUpd[$i, 6]  = [double]$t.RowDelta
-            $mUpd[$i, 7]  = [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t)
-            $mUpd[$i, 8]  = $t.ContentHashStatus
-            $mUpd[$i, 9]  = [double]$t.BeforeAvgRowBytes
-            $mUpd[$i, 10] = [double]$t.AfterAvgRowBytes
-            $mUpd[$i, 11] = [double]$t.AvgRowBytesDelta
-            $mUpd[$i, 12] = [double]$t.SizeDeltaKB
-            $mUpd[$i, 13] = [double]$t.ChangedColumnCount
-            $mUpd[$i, 14] = $t.ChangedColumnsSummary
-            $mUpd[$i, 15] = $t.UnchangedColumnsSummary
-            $mUpd[$i, 16] = $t.DiffSummary
-            $mUpd[$i, 17] = $t.AlertNote
-        }
+        $mUpd = ConvertTo-ReportMatrix -Rows $cmpData.S3Rows -ColumnCount 18
         $updEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsUpdated -StartRow 4 -StartCol 1 `
             -Headers @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始後レコード数', 'レコード増減', '行変動内訳 (挿入/更新/削除)', '内容ハッシュ', '開始前平均行長(B)', '開始後平均行長(B)', '平均行長増減(B)', 'CSV増減(KB)', '変化列数', '変更検出カラム', '変更なしカラム', '具体的な変更内容', '警告・注意点') `
             -DataMatrix $mUpd -RowCount $updItems.Count `
-            -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '@'; 9 = '@'; 10 = '#,##0.0'; 11 = '#,##0.0'; 12 = '+#,##0.0;-#,##0.0;0.0'; 13 = '+#,##0.00;-#,##0.00;0.00'; 14 = '#,##0'; 15 = '@'; 16 = '@'; 17 = '@'; 18 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 10 = '#,##0.0'; 11 = '#,##0.0'; 12 = '+#,##0.0;-#,##0.0;0.0'; 13 = '+#,##0.00;-#,##0.00;0.00'; 14 = '#,##0' } -ColumnCount 18) `
             -CenterCols @(1, 3, 4, 9, 14) -RightCols @(5, 6, 7, 10, 11, 12, 13) -WrapCols @(8, 15, 16, 17, 18)
         if ($updItems.Count -gt 0) {
-            Set-ComparisonRowStyles -Sheet $wsUpdated -StartRow 5 -Items $updItems -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7, 12, 13) -WrapTextCols @(8, 15, 16, 17, 18) -DataMatrix $mUpd
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsUpdated -StartRow 5 -Items $updItems -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7, 12, 13) -WrapTextCols @(8, 15, 16, 17, 18) -DataMatrix $mUpd
         }
 
         $updNextRow = $updEnd + 2
         if ($Comparison.DeletedTables.Count -gt 0) {
             Set-SectionHeader -Sheet $wsUpdated -Row $updNextRow -StartCol 1 -EndCol 18 -Text $script:DeletedTablesSectionTitle
             $delItems = @($Comparison.DeletedTables)
-            $mDel = New-Object 'object[,]' $delItems.Count, 8
-            for ($i = 0; $i -lt $delItems.Count; $i++) {
-                $dt = $delItems[$i]
-                $mDel[$i, 0] = $i + 1
-                $mDel[$i, 1] = $dt.TableName
-                $mDel[$i, 2] = $dt.PrimaryStatus
-                $mDel[$i, 3] = $dt.InferredRole
-                $mDel[$i, 4] = [double]$dt.BeforeRows
-                $mDel[$i, 5] = [double]$dt.BeforeCols
-                $mDel[$i, 6] = [double]$dt.BeforeSizeKB
-                $mDel[$i, 7] = $dt.AlertNote
-            }
+            $mDel = ConvertTo-ReportMatrix -Rows $cmpData.S3DelRows -ColumnCount 8
             $delHdrRow = $updNextRow + 1
             $delEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsUpdated -StartRow $delHdrRow -StartCol 1 `
                 -Headers @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始前列数', '開始前CSV(KB)', '警告・注意点') `
                 -DataMatrix $mDel -RowCount $delItems.Count `
-                -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 5 = '#,##0'; 6 = '#,##0'; 7 = '#,##0.00'; 8 = '@' } `
+                -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 5 = '#,##0'; 6 = '#,##0'; 7 = '#,##0.00' } -ColumnCount 8) `
                 -CenterCols @(1, 3, 4, 6) -RightCols @(5, 7) -WrapCols @(8)
-            Set-ComparisonRowStyles -Sheet $wsUpdated -StartRow ($delHdrRow + 1) -Items $delItems -StatusCol 3 -AlertCol 8 -WrapTextCols @(8) -DataMatrix $mDel
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsUpdated -StartRow ($delHdrRow + 1) -Items $delItems -StatusCol 3 -AlertCol 8 -WrapTextCols @(8) -DataMatrix $mDel
             $delHdrMerge = $wsUpdated.Range($wsUpdated.Cells.Item($delHdrRow, 8), $wsUpdated.Cells.Item($delHdrRow, 11))
             $delHdrMerge.Merge()
             $delHdrMerge.Interior.Color = $navyOle
@@ -18013,7 +19894,7 @@ function Export-ComparisonToExcelCom {
             $uChartEnd = 4 + $uChartCnt
             $uChartTop = $wsUpdated.Rows.Item($updNextRow).Top
             [void](Add-StyledExcelChart -Sheet $wsUpdated -Left 6 -Top $uChartTop -Width 540 -Height 245 `
-                -ChartType 57 -Title '更新テーブル別 変更検出カラム数 TOP15' `
+                -ChartType 57 -Title '更新テーブル別 変更検出カラム数 (一覧上位15件)' `
                 -CategoryAddress "B5:B${uChartEnd}" -ValueAddresses @("N5:N${uChartEnd}") `
                 -SeriesNames @('変更検出カラム数') -SeriesColors @('#4D4D4D') -ReverseCategories $true -ShowDataLabels $true)
         }
@@ -18027,42 +19908,17 @@ function Export-ComparisonToExcelCom {
         Set-SheetTitleBanner -Sheet $wsAdded -Title '追加のあったテーブル一覧 (新規テーブル追加 ＆ レコード増加テーブル)' -Subtitle $subInfo -EndCol 18
 
         $addItems = @($Comparison.AddedTables)
-        $mAdd = New-Object 'object[,]' ([Math]::Max(1, $addItems.Count)), 18
-        $sumAddBefore = 0L; $sumAddAfter = 0L; $sumAddDelta = 0L; $sumAddSizeD = 0.0; $sumAddInnoD = 0.0
-        for ($i = 0; $i -lt $addItems.Count; $i++) {
-            $t = $addItems[$i]
-            $sumAddBefore += $t.BeforeRows; $sumAddAfter += $t.AfterRows; $sumAddDelta += $t.RowDelta
-            $sumAddSizeD += $t.SizeDeltaKB; $sumAddInnoD += $t.InnoDbDeltaKB
-            $mAdd[$i, 0]  = $i + 1
-            $mAdd[$i, 1]  = $t.TableName
-            $mAdd[$i, 2]  = $t.AddedType
-            $mAdd[$i, 3]  = $t.InferredRole
-            $mAdd[$i, 4]  = [double]$t.BeforeRows
-            $mAdd[$i, 5]  = [double]$t.AfterRows
-            $mAdd[$i, 6]  = [double]$t.RowDelta
-            $mAdd[$i, 7]  = Get-RowGrowthCell -Item $t
-            $mAdd[$i, 8]  = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
-            $mAdd[$i, 9]  = [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t)
-            $mAdd[$i, 10] = [double]$t.AfterCols
-            $mAdd[$i, 11] = [double]$t.BeforeSizeKB
-            $mAdd[$i, 12] = [double]$t.AfterSizeKB
-            $mAdd[$i, 13] = [double]$t.SizeDeltaKB
-            $mAdd[$i, 14] = [double]$t.InnoDbDeltaKB
-            $mAdd[$i, 15] = if ([string]::IsNullOrEmpty($t.CandidatePks)) { '-' } else { $t.CandidatePks }
-            $mAdd[$i, 16] = $t.DiffSummary
-            $mAdd[$i, 17] = $t.AlertNote
-        }
+        $mAdd = ConvertTo-ReportMatrix -Rows $cmpData.S4Rows -ColumnCount 18
         $addEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsAdded -StartRow 4 -StartCol 1 `
             -Headers @('No', 'テーブル名', '追加種別', '推定役割', '開始前レコード数', '開始後レコード数', '追加レコード数', '増加率', '増加速度(件/分)', '行変動内訳', '列数', '開始前CSV(KB)', '開始後CSV(KB)', 'CSV増加(KB)', 'InnoDB増加(KB)', 'PK/UK候補', '変更サマリー', '警告・注意点') `
             -DataMatrix $mAdd -RowCount $addItems.Count `
-            -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 9 = '+#,##0.0;-#,##0.0;0.0'; 10 = '@'; 11 = '#,##0'; 12 = '#,##0.00'; 13 = '#,##0.00'; 14 = '+#,##0.00;-#,##0.00;0.00'; 15 = '+#,##0.0;-#,##0.0;0.0'; 16 = '@'; 17 = '@'; 18 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 9 = '+#,##0.0;-#,##0.0;0.0'; 11 = '#,##0'; 12 = '#,##0.00'; 13 = '#,##0.00'; 14 = '+#,##0.00;-#,##0.00;0.00'; 15 = '+#,##0.0;-#,##0.0;0.0' } -ColumnCount 18) `
             -CenterCols @(1, 3, 4, 11) -RightCols @(5, 6, 7, 8, 9, 12, 13, 14, 15) -WrapCols @(10, 17, 18)
         $addChartAnchorRow = $addEnd + 2
         if ($addItems.Count -gt 0) {
-            Set-ComparisonRowStyles -Sheet $wsAdded -StartRow 5 -Items $addItems -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7, 8, 9, 14, 15) -WrapTextCols @(10, 17, 18) -DataMatrix $mAdd
-            $addTotGrowth = if ($sumAddBefore -gt 0) { [double]($sumAddDelta / $sumAddBefore) } else { '開始前0件' }
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsAdded -StartRow 5 -Items $addItems -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7, 8, 9, 14, 15) -WrapTextCols @(10, 17, 18) -DataMatrix $mAdd
             Write-ComparisonTotalRow -Sheet $wsAdded -Row ($addEnd + 1) `
-                -Values @('', '合計', ("計 {0} テーブル" -f $addItems.Count), '', [double]$sumAddBefore, [double]$sumAddAfter, [double]$sumAddDelta, $addTotGrowth, '', '', '', '', '', [double]$sumAddSizeD, [double]$sumAddInnoD, '', '', '') `
+                -Values $cmpData.S4Total `
                 -ColumnFormats @{ 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '+0.0%;-0.0%;0.0%'; 14 = '+#,##0.00;-#,##0.00;0.00'; 15 = '+#,##0.0;-#,##0.0;0.0' } `
                 -CenterCols @(3) -RightCols @(5, 6, 7, 8, 14, 15)
             $addChartAnchorRow = $addEnd + 3
@@ -18071,7 +19927,7 @@ function Export-ComparisonToExcelCom {
             $aChartEnd = 4 + $aChartCnt
             $aChartTop = $wsAdded.Rows.Item($addChartAnchorRow).Top
             [void](Add-StyledExcelChart -Sheet $wsAdded -Left 6 -Top $aChartTop -Width 540 -Height 250 `
-                -ChartType 57 -Title 'テーブル別 追加レコード数 TOP15' `
+                -ChartType 57 -Title 'テーブル別 追加レコード数 (一覧上位15件)' `
                 -CategoryAddress "B5:B${aChartEnd}" -ValueAddresses @("G5:G${aChartEnd}") `
                 -SeriesNames @('追加レコード数') -SeriesColors @($script:THEME.AccentHex) -ReverseCategories $true -ShowDataLabels $true)
         }
@@ -18081,39 +19937,20 @@ function Export-ComparisonToExcelCom {
         #  SHEET 5: 05_変更のなかったテーブル
         # ======================================================================
         Write-CmpLog "シート作成中: 05_変更のなかったテーブル..." 78
-        Set-ColumnWidths -Sheet $wsUnchanged -Widths @(5, 24, 14, 15, 16, 13, 8, 14, 15, 12, 11, 20, 20, 30)
-        Set-SheetTitleBanner -Sheet $wsUnchanged -Title '変更のなかったテーブル一覧 (開始前後で件数・サイズ・統計・値ハッシュ完全一致)' -Subtitle $subInfo -EndCol 14
+        Set-ColumnWidths -Sheet $wsUnchanged -Widths @(5, 24, 14, 15, 22, 13, 8, 14, 15, 12, 11, 20, 20, 30)
+        Set-SheetTitleBanner -Sheet $wsUnchanged -Title '変更のなかったテーブル一覧 (開始前後で件数・サイズ・統計・値ハッシュ一致)' -Subtitle $subInfo -EndCol 14
 
         $uncItems = @($Comparison.UnchangedTables)
-        $mUnc = New-Object 'object[,]' ([Math]::Max(1, $uncItems.Count)), 14
-        $sumUncRows = 0L; $sumUncSize = 0.0; $sumUncInno = 0.0
-        for ($i = 0; $i -lt $uncItems.Count; $i++) {
-            $t = $uncItems[$i]
-            $sumUncRows += $t.AfterRows; $sumUncSize += $t.AfterSizeKB; $sumUncInno += $t.AfterInnoDbKB
-            $mUnc[$i, 0]  = $i + 1
-            $mUnc[$i, 1]  = $t.TableName
-            $mUnc[$i, 2]  = $t.PrimaryStatus
-            $mUnc[$i, 3]  = $t.InferredRole
-            $mUnc[$i, 4]  = if ($t.ContentHashStatus -eq '一致') { 'ハッシュ完全一致' } else { '全統計一致' }
-            $mUnc[$i, 5]  = [double]$t.AfterRows
-            $mUnc[$i, 6]  = [double]$t.AfterCols
-            $mUnc[$i, 7]  = [double]$t.AfterSizeKB
-            $mUnc[$i, 8]  = [double]$t.AfterInnoDbKB
-            $mUnc[$i, 9]  = [double]$t.AfterAvgRowBytes
-            $mUnc[$i, 10] = [double]$t.AfterAvgNullRate
-            $mUnc[$i, 11] = if ([string]::IsNullOrEmpty($t.CandidatePks)) { '-' } else { $t.CandidatePks }
-            $mUnc[$i, 12] = if ([string]::IsNullOrEmpty($t.DateColumns)) { '-' } else { $t.DateColumns }
-            $mUnc[$i, 13] = $t.AfterWarning
-        }
+        $mUnc = ConvertTo-ReportMatrix -Rows $cmpData.S5Rows -ColumnCount 14
         $uncEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsUnchanged -StartRow 4 -StartCol 1 `
             -Headers @('No', 'テーブル名', '判定区分', '推定役割', '照合根拠', 'レコード数', '列数', 'CSVサイズ(KB)', '推定InnoDB(KB)', '平均行長(B)', '平均NULL率', 'PK/UK候補', '日時カラム', '既存警告・注意点') `
             -DataMatrix $mUnc -RowCount $uncItems.Count `
-            -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 5 = '@'; 6 = '#,##0'; 7 = '#,##0'; 8 = '#,##0.00'; 9 = '#,##0.0'; 10 = '#,##0.0'; 11 = '0.0%'; 12 = '@'; 13 = '@'; 14 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 6 = '#,##0'; 7 = '#,##0'; 8 = '#,##0.00'; 9 = '#,##0.0'; 10 = '#,##0.0'; 11 = '0.0%' } -ColumnCount 14) `
             -CenterCols @(1, 3, 4, 5, 7) -RightCols @(6, 8, 9, 10, 11) -WrapCols @(12, 13, 14) -WarnCheckCols @(14)
         if ($uncItems.Count -gt 0) {
-            Set-ComparisonRowStyles -Sheet $wsUnchanged -StartRow 5 -Items $uncItems -StatusCol 3 -WrapTextCols @(12, 13, 14) -DataMatrix $mUnc
+            Set-ComparisonRowStyles -CheckCancellation $checkReport -Sheet $wsUnchanged -StartRow 5 -Items $uncItems -StatusCol 3 -WrapTextCols @(12, 13, 14) -DataMatrix $mUnc
             Write-ComparisonTotalRow -Sheet $wsUnchanged -Row ($uncEnd + 1) `
-                -Values @('', '合計', ("計 {0} テーブル" -f $uncItems.Count), '', '', [double]$sumUncRows, '', [Math]::Round($sumUncSize, 2), [Math]::Round($sumUncInno, 1), '', '', '', '', '') `
+                -Values $cmpData.S5Total `
                 -ColumnFormats @{ 6 = '#,##0'; 8 = '#,##0.00'; 9 = '#,##0.0' } `
                 -CenterCols @(3) -RightCols @(6, 8, 9)
         }
@@ -18127,37 +19964,30 @@ function Export-ComparisonToExcelCom {
         Set-SheetTitleBanner -Sheet $wsDiffs -Title 'カラム・分布・数値・日時・DDL・ハッシュ 統計差分詳細一覧 (変更検出の根拠データ)' -Subtitle $subInfo -EndCol 8
 
         $diffs = @($Comparison.AllColumnDiffs)
-        $mDif = New-Object 'object[,]' ([Math]::Max(1, $diffs.Count)), 8
-        for ($i = 0; $i -lt $diffs.Count; $i++) {
-            $d = $diffs[$i]
-            $mDif[$i, 0] = $d.TableName
-            $mDif[$i, 1] = $d.ColumnName
-            $mDif[$i, 2] = $d.Category
-            $mDif[$i, 3] = $d.MetricName
-            $mDif[$i, 4] = $d.BeforeValue
-            $mDif[$i, 5] = $d.AfterValue
-            $mDif[$i, 6] = $d.DeltaSummary
-            $mDif[$i, 7] = $d.Severity
-        }
+        $mDif = ConvertTo-ReportMatrix -Rows $cmpData.S6Rows -ColumnCount 8
         $difEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsDiffs -StartRow 4 -StartCol 1 `
             -Headers @('テーブル名', 'カラム名', '差分カテゴリ', '指標名', 'テスト開始前', 'テスト開始後', '差分・変化内容', '重要度') `
             -DataMatrix $mDif -RowCount $diffs.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@'; 8 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{} -ColumnCount 8) `
             -CenterCols @(3, 8) -WrapCols @(5, 6, 7)
 
-        for ($i = 0; $i -lt $diffs.Count; $i++) {
-            $rIdx = 5 + $i
-            $sev = $diffs[$i].Severity
-            if ($sev -eq '警告' -or $sev -eq '注意') {
-                $cs = $wsDiffs.Cells.Item($rIdx, 8)
-                $cs.Font.Color = $warnOle; $cs.Font.Bold = $true; $cs.Interior.Color = $warnBgOle
-                if ($sev -eq '警告') {
-                    $cc = $wsDiffs.Cells.Item($rIdx, 3)
-                    $cc.Font.Color = $warnOle; $cc.Font.Bold = $true
+        if ($diffs.Count -gt 0) {
+            $sevKeys = New-Object 'string[]' $diffs.Count
+            $catKeys = New-Object 'string[]' $diffs.Count
+            for ($i = 0; $i -lt $diffs.Count; $i++) {
+                $sev = $diffs[$i].Severity
+                if ($sev -eq '警告' -or $sev -eq '注意') {
+                    $sevKeys[$i] = 'warn'
+                    $catKeys[$i] = if ($sev -eq '警告') { 'warn' } else { '' }
                 }
+                else { $sevKeys[$i] = 'muted'; $catKeys[$i] = '' }
             }
-            else {
-                $wsDiffs.Cells.Item($rIdx, 8).Font.Color = $mutedOle
+            Invoke-ComColumnRuns -Sheet $wsDiffs -StartRow 5 -Col 8 -Keys $sevKeys -ApplyByKey @{
+                warn  = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true; $r.Interior.Color = $warnBgOle }
+                muted = { param($r) $r.Font.Color = $mutedOle }
+            }
+            Invoke-ComColumnRuns -Sheet $wsDiffs -StartRow 5 -Col 3 -Keys $catKeys -ApplyByKey @{
+                warn = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true }
             }
         }
         Format-ExcelSheetCommon -Sheet $wsDiffs -FreezeRow 4 -AutoFilterRange "A4:H$difEnd" -Landscape $true
@@ -18170,73 +20000,46 @@ function Export-ComparisonToExcelCom {
         Set-SheetTitleBanner -Sheet $wsAllCols -Title '全カラム 変更あり・変更なし 比較マトリクス (オートフィルタで変更あり/変更なしを即座に抽出可能)' -Subtitle $subInfo -EndCol 19
 
         $colCmps = @($Comparison.AllColumnComparisons)
-        $mColC = New-Object 'object[,]' ([Math]::Max(1, $colCmps.Count)), 19
-        for ($i = 0; $i -lt $colCmps.Count; $i++) {
-            $c = $colCmps[$i]
-            $mColC[$i, 0]  = $i + 1
-            $mColC[$i, 1]  = $c.TableName
-            $mColC[$i, 2]  = $c.ColumnName
-            $mColC[$i, 3]  = $c.TableStatus
-            $mColC[$i, 4]  = $c.ColumnStatus
-            $mColC[$i, 5]  = $c.ContentHashStatus
-            $mColC[$i, 6]  = $c.TypeDisplay
-            $mColC[$i, 7]  = $c.DdlKeyDisplay
-            $mColC[$i, 8]  = [double]$c.NonNullDelta
-            $mColC[$i, 9]  = $c.NullChangeDisplay
-            $mColC[$i, 10] = $c.DistinctChangeDisplay
-            $mColC[$i, 11] = $c.ByteLenDisplay
-            $mColC[$i, 12] = $c.MinValDisplay
-            $mColC[$i, 13] = $c.MaxValDisplay
-            $mColC[$i, 14] = $c.Top1Display
-            $mColC[$i, 15] = $c.NumericSumDeltaDisplay
-            $mColC[$i, 16] = [double]$c.DiffCount
-            $mColC[$i, 17] = $c.ChangeSummary
-            $mColC[$i, 18] = $c.Severity
-        }
+        $mColC = ConvertTo-ReportMatrix -Rows $cmpData.S7Rows -ColumnCount 19
         $colCmpEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsAllCols -StartRow 4 -StartCol 1 `
             -Headers @('No', 'テーブル名', 'カラム名', 'テーブル判定', 'カラム判定', '内容ハッシュ', '推定データ型 (前→後)', 'DDL型 / キー・役割', '有効件数増減', 'NULL件数 (前→後)', 'ユニーク数 (前→後)', 'バイト長 (平均/最大)', '最小値/最古 (前→後)', '最大値/最新 (前→後)', '最頻値Top1 (前→後)', '数値合計増減', '差分件数', '変更内容サマリー / 無変更根拠', '重要度') `
             -DataMatrix $mColC -RowCount $colCmps.Count `
-            -ColumnFormats @{ 1 = '#,##0'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@'; 8 = '@'; 9 = '+#,##0;-#,##0;0'; 10 = '@'; 11 = '@'; 12 = '@'; 13 = '@'; 14 = '@'; 15 = '@'; 16 = '@'; 17 = '#,##0'; 18 = '@'; 19 = '@' } `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 1 = '#,##0'; 9 = '+#,##0;-#,##0;0'; 17 = '#,##0' } -ColumnCount 19) `
             -CenterCols @(1, 4, 5, 6, 17, 19) -RightCols @(9, 16) -WrapCols @(7, 8, 12, 13, 14, 15, 18)
 
-        for ($i = 0; $i -lt $colCmps.Count; $i++) {
-            $rIdx = 5 + $i
-            $c = $colCmps[$i]
-            $cSt = $wsAllCols.Cells.Item($rIdx, 5)
-            if ($c.ColumnStatus -match '削除') {
-                $cSt.Font.Color = $warnOle; $cSt.Font.Bold = $true; $cSt.Interior.Color = $warnBgOle
-            }
-            elseif ($c.ColumnStatus -match '^追加') {
-                $cSt.Font.Color = $navyOle; $cSt.Font.Bold = $true; $cSt.Interior.Color = $subBgOle
-            }
-            elseif ($c.IsChanged) {
-                $cSt.Font.Color = $textOle; $cSt.Font.Bold = $true; $cSt.Interior.Color = $subBgOle
-            }
-            else {
-                $cSt.Font.Color = $mutedOle
-            }
-            if ($c.ContentHashStatus -eq '変化') {
-                $cH = $wsAllCols.Cells.Item($rIdx, 6); $cH.Font.Color = $navyOle; $cH.Font.Bold = $true
-            }
-            elseif ($c.ContentHashStatus -eq '一致') {
-                $wsAllCols.Cells.Item($rIdx, 6).Font.Color = $mutedOle
-            }
-            $cNn = $wsAllCols.Cells.Item($rIdx, 9)
-            if ($c.NonNullDelta -lt 0) { $cNn.Font.Color = $warnOle; $cNn.Font.Bold = $true }
-            elseif ($c.NonNullDelta -gt 0) { $cNn.Font.Color = $navyOle; $cNn.Font.Bold = $true }
-            else { $cNn.Font.Color = $mutedOle }
-
-            $cSev = $wsAllCols.Cells.Item($rIdx, 19)
-            if ($c.Severity -eq '警告' -or $c.Severity -eq '注意') {
-                $cSev.Font.Color = $warnOle; $cSev.Font.Bold = $true; $cSev.Interior.Color = $warnBgOle
-            }
-            else {
-                $cSev.Font.Color = $mutedOle
-            }
-        }
         if ($colCmps.Count -gt 0) {
+            $csKeys = New-Object 'string[]' $colCmps.Count
+            $chKeys = New-Object 'string[]' $colCmps.Count
+            $nnKeys = New-Object 'string[]' $colCmps.Count
+            $svKeys = New-Object 'string[]' $colCmps.Count
+            for ($i = 0; $i -lt $colCmps.Count; $i++) {
+                $c = $colCmps[$i]
+                $csKeys[$i] = if ($c.ColumnStatus -match '削除') { 'del' } elseif ($c.ColumnStatus -match '^追加') { 'add' } elseif ($c.IsChanged) { 'upd' } else { 'muted' }
+                $chKeys[$i] = if ($c.ContentHashStatus -eq '変化') { 'chg' } elseif ($c.ContentHashStatus -eq '一致') { 'same' } else { '' }
+                $nnKeys[$i] = if ($c.NonNullDelta -lt 0) { 'neg' } elseif ($c.NonNullDelta -gt 0) { 'pos' } else { 'zero' }
+                $svKeys[$i] = if ($c.Severity -eq '警告' -or $c.Severity -eq '注意') { 'warn' } else { 'muted' }
+            }
+            Invoke-ComColumnRuns -Sheet $wsAllCols -StartRow 5 -Col 5 -Keys $csKeys -ApplyByKey @{
+                del   = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true; $r.Interior.Color = $warnBgOle }
+                add   = { param($r) $r.Font.Color = $navyOle; $r.Font.Bold = $true; $r.Interior.Color = $subBgOle }
+                upd   = { param($r) $r.Font.Color = $textOle; $r.Font.Bold = $true; $r.Interior.Color = $subBgOle }
+                muted = { param($r) $r.Font.Color = $mutedOle }
+            }
+            Invoke-ComColumnRuns -Sheet $wsAllCols -StartRow 5 -Col 6 -Keys $chKeys -ApplyByKey @{
+                chg  = { param($r) $r.Font.Color = $navyOle; $r.Font.Bold = $true }
+                same = { param($r) $r.Font.Color = $mutedOle }
+            }
+            Invoke-ComColumnRuns -Sheet $wsAllCols -StartRow 5 -Col 9 -Keys $nnKeys -ApplyByKey @{
+                neg  = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true }
+                pos  = { param($r) $r.Font.Color = $navyOle; $r.Font.Bold = $true }
+                zero = { param($r) $r.Font.Color = $mutedOle }
+            }
+            Invoke-ComColumnRuns -Sheet $wsAllCols -StartRow 5 -Col 19 -Keys $svKeys -ApplyByKey @{
+                warn  = { param($r) $r.Font.Color = $warnOle; $r.Font.Bold = $true; $r.Interior.Color = $warnBgOle }
+                muted = { param($r) $r.Font.Color = $mutedOle }
+            }
             Write-ComparisonTotalRow -Sheet $wsAllCols -Row ($colCmpEnd + 1) `
-                -Values @('', '合計', ("計 {0} カラム" -f $Comparison.TotalUniqueColumnCount), '', ("変更 {0} 列 / 不変 {1} 列" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal), '', '', ("追加 {0} / 削除 {1} / DDL変更 {2}" -f $Comparison.AddedColumnTotal, $Comparison.RemovedColumnTotal, $Comparison.SchemaChangedColumnTotal), '', '', '', '', '', '', '', '', [double]$Comparison.AllColumnDiffs.Count, '全テーブルの全カラム照合集計', '') `
+                -Values $cmpData.S7Total `
                 -ColumnFormats @{ 17 = '#,##0' } -CenterCols @(5, 17) -RightCols @()
         }
         Format-ExcelSheetCommon -Sheet $wsAllCols -FreezeRow 4 -AutoFilterRange "A4:S$colCmpEnd" -Landscape $true
@@ -18253,22 +20056,10 @@ function Export-ComparisonToExcelCom {
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text ("1. 性能リスク・警告の推移 (新規発生 {0} / 悪化 {1} / 解消 {2} / 継続 {3})" -f $Comparison.NewWarningCount, $Comparison.WorsenedWarningCount, $Comparison.ResolvedWarningCount, $Comparison.OngoingWarningCount)
         $pRow++
         $wCmps = @($Comparison.WarningComparisons)
-        $mW = New-Object 'object[,]' ([Math]::Max(1, $wCmps.Count)), 8
-        for ($i = 0; $i -lt $wCmps.Count; $i++) {
-            $w = $wCmps[$i]
-            $mW[$i, 0] = $w.Status
-            $mW[$i, 1] = $w.Severity
-            $mW[$i, 2] = $w.Category
-            $mW[$i, 3] = $w.TableName
-            $mW[$i, 4] = $w.ColumnName
-            $mW[$i, 5] = $w.BeforeMetric
-            $mW[$i, 6] = $w.AfterMetric
-            $mW[$i, 7] = if ([string]::IsNullOrEmpty($w.PerfImpact)) { $w.Recommendation } else { ("【影響】{0} / 【対策】{1}" -f $w.PerfImpact, $w.Recommendation) }
-        }
         $wEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('変化状態', '重要度', 'カテゴリ', 'テーブル名', 'カラム名', '開始前指標', '開始後指標', '影響・推奨アクション') `
-            -DataMatrix $mW -RowCount $wCmps.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@'; 8 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8WarnRows -ColumnCount 8) -RowCount $wCmps.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{} -ColumnCount 8) `
             -CenterCols @(1, 2, 3) -WrapCols @(6, 7, 8)
         for ($i = 0; $i -lt $wCmps.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18287,24 +20078,10 @@ function Export-ComparisonToExcelCom {
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text ("2. テーブル間リレーション・FK参照整合性・1:Nファンアウト変化 (孤立行増減: {0}{1:#,##0}行)" -f $(if ($Comparison.OrphanRowDelta -gt 0) { '+' } else { '' }), $Comparison.OrphanRowDelta)
         $pRow++
         $rCmps = @($Comparison.RelationshipComparisons)
-        $mR = New-Object 'object[,]' ([Math]::Max(1, $rCmps.Count)), 10
-        for ($i = 0; $i -lt $rCmps.Count; $i++) {
-            $r = $rCmps[$i]
-            $mR[$i, 0] = $r.Status
-            $mR[$i, 1] = $r.RelationKey
-            $mR[$i, 2] = [double]$r.BeforeMatchRate
-            $mR[$i, 3] = [double]$r.AfterMatchRate
-            $mR[$i, 4] = [double]$r.BeforeOrphanRows
-            $mR[$i, 5] = [double]$r.AfterOrphanRows
-            $mR[$i, 6] = [double]$r.OrphanDelta
-            $mR[$i, 7] = ("{0:#,##0} → {1:#,##0}" -f $r.BeforeFanOutMax, $r.AfterFanOutMax)
-            $mR[$i, 8] = ("{0} → {1}" -f $r.BeforeRisk, $r.AfterRisk)
-            $mR[$i, 9] = $r.Note
-        }
         $rEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('変化状態', 'リレーション (親.PK → 子.FK)', '開始前一致率', '開始後一致率', '開始前孤立行', '開始後孤立行', '孤立行増減', '最大ファンアウト(前→後)', 'リスク変化', '所見') `
-            -DataMatrix $mR -RowCount $rCmps.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '0.0%'; 4 = '0.0%'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '@'; 9 = '@'; 10 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8RelRows -ColumnCount 10) -RowCount $rCmps.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 3 = '0.0%'; 4 = '0.0%'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0' } -ColumnCount 10) `
             -CenterCols @(1, 8, 9) -RightCols @(3, 4, 5, 6, 7) -WrapCols @(2, 9, 10)
         for ($i = 0; $i -lt $rCmps.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18312,67 +20089,45 @@ function Export-ComparisonToExcelCom {
             if ($rc.HasAlert) {
                 $c1 = $wsPerfDb.Cells.Item($rr, 1); $c1.Font.Color = $warnOle; $c1.Font.Bold = $true; $c1.Interior.Color = $warnBgOle
             }
-            if ($rc.OrphanDelta -gt 0) {
-                $c7 = $wsPerfDb.Cells.Item($rr, 7); $c7.Font.Color = $warnOle; $c7.Font.Bold = $true; $c7.Interior.Color = $warnBgOle
-            }
-            elseif ($rc.OrphanDelta -lt 0) {
-                $c7 = $wsPerfDb.Cells.Item($rr, 7); $c7.Font.Color = $navyOle; $c7.Font.Bold = $true
+            if (-not $rc.CountsUnknown) {
+                if ($rc.OrphanDelta -gt 0) {
+                    $c7 = $wsPerfDb.Cells.Item($rr, 7); $c7.Font.Color = $warnOle; $c7.Font.Bold = $true; $c7.Interior.Color = $warnBgOle
+                }
+                elseif ($rc.OrphanDelta -lt 0) {
+                    $c7 = $wsPerfDb.Cells.Item($rr, 7); $c7.Font.Color = $navyOle; $c7.Font.Bold = $true
+                }
             }
         }
         $pRow = $rEnd + 2
 
         # Section 3: Time-Series Activity Deltas
-        Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '3. テスト期間中の時系列アクティビティ増分 (月別・日別・時間帯別の件数推移)'
+        Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text $cmpData.S8TsTitle
         $pRow++
-        $tsCmps = @($Comparison.TimeSeriesDeltas | Select-Object -First 80)
-        $mTs = New-Object 'object[,]' ([Math]::Max(1, $tsCmps.Count)), 7
-        for ($i = 0; $i -lt $tsCmps.Count; $i++) {
-            $ts = $tsCmps[$i]
-            $mTs[$i, 0] = $ts.Granularity
-            $mTs[$i, 1] = $ts.TableColumn
-            $mTs[$i, 2] = $ts.PeriodLabel
-            $mTs[$i, 3] = [double]$ts.BeforeCount
-            $mTs[$i, 4] = [double]$ts.AfterCount
-            $mTs[$i, 5] = [double]$ts.DeltaCount
-            $mTs[$i, 6] = if ($ts.HasGrowthRate) { [double]$ts.GrowthRate } else { '新規' }
-        }
+        $tsCmps = $cmpData.S8TsItems
         $tsEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('粒度', '対象テーブル.日時カラム', '期間・時間帯', '開始前件数', '開始後件数', '増減件数', '増減率') `
-            -DataMatrix $mTs -RowCount $tsCmps.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '#,##0'; 5 = '#,##0'; 6 = '+#,##0;-#,##0;0'; 7 = '+0.0%;-0.0%;0.0%' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8TsRows -ColumnCount 7) -RowCount $tsCmps.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 4 = '#,##0'; 5 = '#,##0'; 6 = '+#,##0;-#,##0;0'; 7 = '+0.0%;-0.0%;0.0%' } -ColumnCount 7) `
             -CenterCols @(1, 3) -RightCols @(4, 5, 6, 7)
         for ($i = 0; $i -lt $tsCmps.Count; $i++) {
             $rr = $pRow + 1 + $i
             $c6 = $wsPerfDb.Cells.Item($rr, 6)
             if ($tsCmps[$i].DeltaCount -gt 0) { $c6.Font.Color = $navyOle; $c6.Font.Bold = $true }
             elseif ($tsCmps[$i].DeltaCount -lt 0) { $c6.Font.Color = $warnOle; $c6.Font.Bold = $true }
+            if ($tsCmps[$i].HasGrowthRate -and $tsCmps[$i].GrowthRate -lt -1e-9) {
+                $c7 = $wsPerfDb.Cells.Item($rr, 7); $c7.Font.Color = $warnOle; $c7.Font.Bold = $true
+            }
         }
         $pRow = $tsEnd + 2
 
         # Section 4A: DirectDB Physical InnoDB Sizes & AUTO_INCREMENT
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '4A. Aurora / MySQL 実物理容量 (Data/Index/断片化) ＆ AUTO_INCREMENT 推移 (DB直接分析時)'
         $pRow++
-        $physTbls = @($Comparison.AllTables | Where-Object { $_.HasDbPhysicalMeta })
-        $mPh = New-Object 'object[,]' ([Math]::Max(1, $physTbls.Count)), 11
-        for ($i = 0; $i -lt $physTbls.Count; $i++) {
-            $t = $physTbls[$i]
-            $aiDeltaTxt = if (-not $t.HasAutoIncrement) { '-' } elseif ($t.AutoIncrementGap -gt 0) { ("+{0:#,##0} (ギャップ {1:#,##0}件)" -f $t.AutoIncrementDelta, $t.AutoIncrementGap) } else { ("{0}{1:#,##0}" -f $(if ($t.AutoIncrementDelta -gt 0) { '+' } else { '' }), $t.AutoIncrementDelta) }
-            $mPh[$i, 0]  = $t.TableName
-            $mPh[$i, 1]  = [double]$t.BeforeDataLengthKB
-            $mPh[$i, 2]  = [double]$t.AfterDataLengthKB
-            $mPh[$i, 3]  = [double]$t.DataLengthDeltaKB
-            $mPh[$i, 4]  = [double]$t.BeforeIndexLengthKB
-            $mPh[$i, 5]  = [double]$t.AfterIndexLengthKB
-            $mPh[$i, 6]  = [double]$t.IndexLengthDeltaKB
-            $mPh[$i, 7]  = [double]$t.DataFreeDeltaKB
-            $mPh[$i, 8]  = if ($t.HasAutoIncrement) { [double]$t.BeforeAutoIncrement } else { '-' }
-            $mPh[$i, 9]  = if ($t.HasAutoIncrement) { [double]$t.AfterAutoIncrement } else { '-' }
-            $mPh[$i, 10] = $aiDeltaTxt
-        }
+        $physTbls = $cmpData.S8PhysItems
         $phEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('テーブル名', '実Data前(KB)', '実Data後(KB)', 'Data増減(KB)', '実Index前(KB)', '実Index後(KB)', 'Index増減(KB)', '断片化空き増減(KB)', 'AI開始前', 'AI開始後', 'AUTO_INCREMENT増減/ギャップ') `
-            -DataMatrix $mPh -RowCount $physTbls.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '#,##0.0'; 3 = '#,##0.0'; 4 = '+#,##0.0;-#,##0.0;0.0'; 5 = '#,##0.0'; 6 = '#,##0.0'; 7 = '+#,##0.0;-#,##0.0;0.0'; 8 = '+#,##0.0;-#,##0.0;0.0'; 9 = '#,##0'; 10 = '#,##0'; 11 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8PhysRows -ColumnCount 11) -RowCount $physTbls.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 2 = '#,##0.0'; 3 = '#,##0.0'; 4 = '+#,##0.0;-#,##0.0;0.0'; 5 = '#,##0.0'; 6 = '#,##0.0'; 7 = '+#,##0.0;-#,##0.0;0.0'; 8 = '+#,##0.0;-#,##0.0;0.0'; 9 = '#,##0'; 10 = '#,##0' } -ColumnCount 11) `
             -CenterCols @(11) -RightCols @(2, 3, 4, 5, 6, 7, 8, 9, 10) -WrapCols @(11)
         for ($i = 0; $i -lt $physTbls.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18386,22 +20141,10 @@ function Export-ComparisonToExcelCom {
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '4B. Aurora / MySQL サーバー負荷統計差分 (SHOW GLOBAL STATUS テスト前後比較)'
         $pRow++
         $srvItems = @($Comparison.ServerMetricComparisons)
-        $mSrv = New-Object 'object[,]' ([Math]::Max(1, $srvItems.Count)), 8
-        for ($i = 0; $i -lt $srvItems.Count; $i++) {
-            $sm = $srvItems[$i]
-            $mSrv[$i, 0] = $sm.Category
-            $mSrv[$i, 1] = $sm.MetricName
-            $mSrv[$i, 2] = $sm.DisplayBefore
-            $mSrv[$i, 3] = $sm.DisplayAfter
-            $mSrv[$i, 4] = $sm.DisplayDelta
-            $mSrv[$i, 5] = $sm.RatePerSecDisplay
-            $mSrv[$i, 6] = $sm.Severity
-            $mSrv[$i, 7] = $sm.Note
-        }
         $srvEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('カテゴリ', 'サーバー指標', '開始前', '開始後', 'テスト期間増分', '平均レート(/秒)', '判定', '性能試験上の意味・所見') `
-            -DataMatrix $mSrv -RowCount $srvItems.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@'; 8 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8SrvRows -ColumnCount 8) -RowCount $srvItems.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{} -ColumnCount 8) `
             -CenterCols @(1, 7) -RightCols @(3, 4, 5, 6) -WrapCols @(8)
         for ($i = 0; $i -lt $srvItems.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18415,22 +20158,10 @@ function Export-ComparisonToExcelCom {
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '4C. DDLスキーマ・インデックス・統計設定・外部キー制約 変更一覧 (DB接続分析時)'
         $pRow++
         $schItems = @($Comparison.DbSchemaDiffs)
-        $mSch = New-Object 'object[,]' ([Math]::Max(1, $schItems.Count)), 8
-        for ($i = 0; $i -lt $schItems.Count; $i++) {
-            $sd = $schItems[$i]
-            $mSch[$i, 0] = $sd.TableName
-            $mSch[$i, 1] = $sd.ObjectType
-            $mSch[$i, 2] = $sd.ObjectName
-            $mSch[$i, 3] = $sd.ChangeType
-            $mSch[$i, 4] = $sd.BeforeDef
-            $mSch[$i, 5] = $sd.AfterDef
-            $mSch[$i, 6] = $sd.Severity
-            $mSch[$i, 7] = $sd.Note
-        }
         $schEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('テーブル名', '種別', '対象名', '変更区分', '開始前定義', '開始後定義', '重要度', '備考') `
-            -DataMatrix $mSch -RowCount $schItems.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '@'; 6 = '@'; 7 = '@'; 8 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8SchRows -ColumnCount 8) -RowCount $schItems.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{} -ColumnCount 8) `
             -CenterCols @(2, 4, 7) -WrapCols @(5, 6, 8)
         for ($i = 0; $i -lt $schItems.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18444,22 +20175,10 @@ function Export-ComparisonToExcelCom {
         Set-SectionHeader -Sheet $wsPerfDb -Row $pRow -StartCol 1 -EndCol 11 -Text '5. JMeter 並列適性・一意キー候補の変化'
         $pRow++
         $jmItems = @($Comparison.JMeterComparisons)
-        $mJmC = New-Object 'object[,]' ([Math]::Max(1, $jmItems.Count)), 8
-        for ($i = 0; $i -lt $jmItems.Count; $i++) {
-            $jm = $jmItems[$i]
-            $mJmC[$i, 0] = $jm.Status
-            $mJmC[$i, 1] = $jm.TableName
-            $mJmC[$i, 2] = $jm.KeyColumn
-            $mJmC[$i, 3] = $jm.DataType
-            $mJmC[$i, 4] = [double]$jm.BeforeUnique
-            $mJmC[$i, 5] = [double]$jm.AfterUnique
-            $mJmC[$i, 6] = [double]$jm.UniqueDelta
-            $mJmC[$i, 7] = ("{0} → {1}" -f $jm.BeforeSuitability, $jm.AfterSuitability)
-        }
         $jmEnd = Write-StyledTable -CheckCancellation $checkReport -Sheet $wsPerfDb -StartRow $pRow -StartCol 1 `
             -Headers @('変化状態', 'テーブル名', 'キーカラム', 'データ型', '開始前キー数', '開始後キー数', 'キー数増減', 'JMeter並列適性 (前→後)') `
-            -DataMatrix $mJmC -RowCount $jmItems.Count `
-            -ColumnFormats @{ 1 = '@'; 2 = '@'; 3 = '@'; 4 = '@'; 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0'; 8 = '@' } `
+            -DataMatrix (ConvertTo-ReportMatrix -Rows $cmpData.S8JmRows -ColumnCount 8) -RowCount $jmItems.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats @{ 5 = '#,##0'; 6 = '#,##0'; 7 = '+#,##0;-#,##0;0' } -ColumnCount 8) `
             -CenterCols @(1, 4) -RightCols @(5, 6, 7) -WrapCols @(8)
         for ($i = 0; $i -lt $jmItems.Count; $i++) {
             $rr = $pRow + 1 + $i
@@ -18497,6 +20216,7 @@ function Export-ComparisonToExcelCom {
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch { }
         }
         if ($null -ne $excel) {
+            if ($null -ne $origSheetsInNew) { try { $excel.SheetsInNewWorkbook = $origSheetsInNew } catch { } }
             try { $excel.Quit() } catch { }
             try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) } catch { }
         }
@@ -18506,6 +20226,7 @@ function Export-ComparisonToExcelCom {
         [GC]::WaitForPendingFinalizers()
 
         if ($excelPid -gt 0) {
+            $ep = $null
             try {
                 $ep = [System.Diagnostics.Process]::GetProcessById($excelPid)
                 if ($null -ne $ep -and -not $ep.HasExited) {
@@ -18516,6 +20237,7 @@ function Export-ComparisonToExcelCom {
                 }
             }
             catch { }
+            finally { if ($null -ne $ep) { try { $ep.Dispose() } catch { } } }
         }
         try { if ([IO.File]::Exists($stagingPath)) { [IO.File]::Delete($stagingPath) } } catch { }
     }
