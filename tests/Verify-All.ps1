@@ -60,11 +60,31 @@ function Get-IndexSheetRows([string]$Path) {
     finally { $zip.Dispose() }
 }
 
+function Test-ReadOnlyQuerySequence([string[]]$Queries) {
+    # Each session: SET NAMES, SET SESSION TRANSACTION READ ONLY, START TRANSACTION READ ONLY, then only
+    # SELECT / SHOW, ending with COMMIT. File-writing or locking reads are rejected.
+    $denied = '(?i)\bINTO\s+(OUT|DUMP)FILE\b|\bFOR\s+(UPDATE|SHARE)\b|\bLOCK\b'
+    $q = @($Queries)
+    if ($q.Count -lt 4) { return $false }
+    $i = 0
+    while ($i -lt $q.Count) {
+        if ($i + 2 -ge $q.Count) { return $false }
+        if ($q[$i] -ne 'SET NAMES utf8mb4' -or $q[$i + 1] -ne 'SET SESSION TRANSACTION READ ONLY' -or $q[$i + 2] -ne 'START TRANSACTION READ ONLY') { return $false }
+        $i += 3
+        $committed = $false
+        while ($i -lt $q.Count -and $q[$i] -ne 'SET NAMES utf8mb4') {
+            if ($committed) { return $false }
+            if ($q[$i] -eq 'COMMIT') { $committed = $true }
+            elseif ($q[$i] -notmatch '^(SELECT |SHOW )' -or $q[$i].Contains(';') -or $q[$i] -match $denied) { return $false }
+            $i++
+        }
+        if (-not $committed) { return $false }
+    }
+    return $true
+}
+
 function Assert-ReadOnlyQueries([string[]]$Queries, [string]$Mode) {
-    $unexpected = @($Queries | Where-Object {
-        $_ -notin 'SET NAMES utf8mb4', 'SET SESSION TRANSACTION READ ONLY' -and ($_ -notmatch '^(SELECT |SHOW )' -or $_.Contains(';'))
-    })
-    Assert-True ($Queries[0] -eq 'SET NAMES utf8mb4' -and $Queries[1] -eq 'SET SESSION TRANSACTION READ ONLY' -and $unexpected.Count -eq 0) "$Mode sets read-only before reading and issues only SELECT and SHOW afterwards"
+    Assert-True (Test-ReadOnlyQuerySequence $Queries) "$Mode reads inside START TRANSACTION READ ONLY (after SET SESSION TRANSACTION READ ONLY), issues only SELECT and SHOW, and ends with COMMIT"
 }
 
 function Get-ContentSha256 {
@@ -225,6 +245,12 @@ namespace AuroraTestMock
         public string RowEstimate { get; set; }
         public bool BinaryMemo { get; set; }
         public bool LimitMetadata { get; set; }
+        // Declares mock_orders.user_id -> mock_users.id in information_schema.KEY_COLUMN_USAGE.
+        public bool DeclareForeignKey { get; set; }
+        // Sends the memo column with BLOB / character set 63 metadata (raw bytes).
+        public bool MemoBinaryMeta { get; set; }
+        // True when the client asked for the server RSA public key (0x02) during full authentication.
+        public bool PublicKeyRequested { get; private set; }
         public string LastError { get; private set; }
         private readonly object _sqlSync = new object();
         private readonly List<string> _executedSqls = new List<string>();
@@ -388,7 +414,8 @@ namespace AuroraTestMock
             {
                 WritePkt(ns, new byte[] { 0x01, 0x04 }, ref seq); // perform_full_authentication
                 byte[] reqKey = ReadPkt(ns, ref seq);
-                if (reqKey.Length != 1 || reqKey[0] != 0x02) throw new Exception("Expected 0x02 public key request");
+                PublicKeyRequested = reqKey.Length == 1 && reqKey[0] == 0x02;
+                if (!PublicKeyRequested) throw new Exception("Expected 0x02 public key request");
                 byte[] pemBytes = Encoding.ASCII.GetBytes(_rsaPem);
                 byte[] keyPkt = new byte[1 + pemBytes.Length];
                 keyPkt[0] = 0x01;
@@ -448,9 +475,22 @@ namespace AuroraTestMock
                     QueriesServed++;
                     string sql = Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1).Trim();
                     lock (_sqlSync) { _executedSqls.Add(sql); }
-                    if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase))
+                    if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase) || sql.StartsWith("START TRANSACTION", StringComparison.OrdinalIgnoreCase) || sql == "COMMIT")
                     {
                         WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+                    }
+                    else if (sql.IndexOf("KEY_COLUMN_USAGE", StringComparison.OrdinalIgnoreCase) >= 0 && sql.IndexOf("'PRIMARY'", StringComparison.Ordinal) >= 0)
+                    {
+                        // mock_orders has a two-column primary key; mock_users has none.
+                        SendResultSet(ns, new string[] { "TABLE_NAME", "COLUMN_NAME" }, new string[][] {
+                            new string[] { "mock_orders", "order_id" },
+                            new string[] { "mock_orders", "user_id" }
+                        }, ref seq, false);
+                    }
+                    else if (sql.IndexOf("KEY_COLUMN_USAGE", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        SendResultSet(ns, new string[] { "CONSTRAINT_NAME", "TABLE_NAME", "COLUMN_NAME", "REFERENCED_TABLE_NAME", "REFERENCED_COLUMN_NAME" },
+                            DeclareForeignKey ? new string[][] { new string[] { "fk_orders_user", "mock_orders", "user_id", "mock_users", "id" } } : new string[0][], ref seq, false);
                     }
                     else if (sql.IndexOf("SHOW FULL TABLES", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
@@ -525,7 +565,10 @@ namespace AuroraTestMock
                     WriteLenStr(ms, "def"); WriteLenStr(ms, "mockdb"); WriteLenStr(ms, "t"); WriteLenStr(ms, "t");
                     WriteLenStr(ms, col); WriteLenStr(ms, col);
                     ms.WriteByte(0x0C);
-                    ms.Write(new byte[] { 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 12);
+                    if (MemoBinaryMeta && col == "memo")
+                        ms.Write(new byte[] { 0x3F, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFC, 0x90, 0x00, 0x00, 0x00, 0x00 }, 0, 12); // BLOB, binary (63)
+                    else
+                        ms.Write(new byte[] { 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 12);
                     WritePkt(ns, ms.ToArray(), ref seq);
                 }
             }
@@ -609,7 +652,7 @@ namespace AuroraTestMock
             $cfg = @{
                 ServerName = '127.0.0.1'; Port = $mock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'SuperSecret84!'
                 UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
-                SslMode = 'Disabled'; SslCaCert = ''
+                SslMode = 'Disabled'; SslCaCert = ''; AllowPublicKeyRetrieval = ($authMode -eq 'rsa')
             }
             $exFiles = @(Invoke-AuroraBulkCsvExport -ConnConfig $cfg -ExportFolder $expDir)
             Assert-True ($mock.AuthSucceeded -and $exFiles.Count -eq 2) "MySQL 8.4.7 protocol ($authMode auth) connected and bulk-exported 2 tables cleanly"
@@ -633,7 +676,7 @@ namespace AuroraTestMock
             }
             if ($authMode -eq 'rsa' -and -not $PortableOnly) {
                 # Full two-stage .bat -> .ps1 ExportAndAnalyze by A5M2 Registered DB Name!
-                $mockRegConn = "__ConnectionType=Internal;ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mock.Port);Database=mockdb;UserName=tester;UseSSL=False"
+                $mockRegConn = "__ConnectionType=Internal;ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mock.Port);Database=mockdb;UserName=tester;UseSSL=False;AllowPublicKeyRetrieval=True"
                 New-ItemProperty -Path $dsKey -Name 'Mock_Aurora_84' -Value $mockRegConn -PropertyType String -Force | Out-Null
                 $fullExpDir = Join-Path $workDir 'full_bat_export'
                 $fullOutXlsx = Join-Path $workDir 'full_bat_report.xlsx'
@@ -713,7 +756,7 @@ namespace AuroraTestMock
         $resumeCfg = @{
             ServerName = '127.0.0.1'; Port = $mockResume.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'SuperSecret84!'
             UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
-            SslMode = 'Disabled'; SslCaCert = ''
+            SslMode = 'Disabled'; SslCaCert = ''; AllowPublicKeyRetrieval = $true
         }
 
         # Baseline fresh export+analyze for parity verification
@@ -873,7 +916,7 @@ namespace AuroraTestMock
 
         # Case C: CLI two-stage .bat -Mode ExportAndAnalyze -NoGui -Resume
         $batResumeList = Join-Path $workDir 'bat_resume.a5dblist'
-        [IO.File]::WriteAllLines($batResumeList, @('[DatabaseList]', "続行検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mockResume.Port);Database=mockdb;UserName=tester;UseSSL=False"), [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllLines($batResumeList, @('[DatabaseList]', "続行検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mockResume.Port);Database=mockdb;UserName=tester;UseSSL=False;AllowPublicKeyRetrieval=True"), [Text.Encoding]::UTF8)
         $batResumeDir = Join-Path $workDir 'bat_resume_csv'
         $batResumeXlsx = Join-Path $workDir 'bat_resume.xlsx'
         New-Item -ItemType Directory -Path $batResumeDir -Force | Out-Null
@@ -1120,9 +1163,9 @@ namespace AuroraTestMock
 
     $auditTargets = @(
         @{ Name = 'Excel COM (Default 4-sheet)';      Path = $outCom;       Detailed = $false; MinCharts = 5 },
-        @{ Name = 'OpenXML Fallback (Default 4-sheet)'; Path = $outXml;     Detailed = $false; MinCharts = 1 },
+        @{ Name = 'OpenXML Fallback (Default 4-sheet)'; Path = $outXml;     Detailed = $false; MinCharts = 2 },
         @{ Name = 'Excel COM (Detailed 9-sheet)';     Path = $outComDetail; Detailed = $true;  MinCharts = 9 },
-        @{ Name = 'OpenXML Fallback (Detailed 9-sheet)'; Path = $outXmlDetail; Detailed = $true; MinCharts = 1 }
+        @{ Name = 'OpenXML Fallback (Detailed 9-sheet)'; Path = $outXmlDetail; Detailed = $true; MinCharts = 8 }
     )
     foreach ($pair in $auditTargets) {
         $z = [System.IO.Compression.ZipFile]::OpenRead($pair.Path)
@@ -1261,7 +1304,7 @@ namespace AuroraTestMock
     $guiDirectMock = New-Object AuroraTestMock.MockMySql84Server('rsa', 'SuperSecret84!')
     try {
         $guiDirectList = Join-Path $workDir 'gui_direct.a5dblist'
-        [IO.File]::WriteAllLines($guiDirectList, @('[DatabaseList]', "直接検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($guiDirectMock.Port);Database=mockdb;UserName=tester;UseSSL=False"), [Text.Encoding]::UTF8)
+        [IO.File]::WriteAllLines($guiDirectList, @('[DatabaseList]', "直接検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($guiDirectMock.Port);Database=mockdb;UserName=tester;UseSSL=False;AllowPublicKeyRetrieval=True"), [Text.Encoding]::UTF8)
         $directNotice = @{ Caption = ''; Text = '' }
         $recordDirectNotice = {
             param($owner, $text, $caption, $icon)
@@ -1446,7 +1489,7 @@ namespace AuroraTestMock
         '04_追加のあったテーブル', '05_変更のなかったテーブル', '06_カラム・統計差分詳細',
         '07_全カラム比較一覧', '08_性能・DB・時系列・品質変化'
     )
-    foreach ($pair in @(@{ Name = 'Compare COM'; Path = $diffComOut; MinCharts = 5 }, @{ Name = 'Compare OpenXML'; Path = $diffXmlOut; MinCharts = 1 })) {
+    foreach ($pair in @(@{ Name = 'Compare COM'; Path = $diffComOut; MinCharts = 5 }, @{ Name = 'Compare OpenXML'; Path = $diffXmlOut; MinCharts = 3 })) {
         $z = [System.IO.Compression.ZipFile]::OpenRead($pair.Path)
         try {
             $wbSr = New-Object System.IO.StreamReader($z.GetEntry('xl/workbook.xml').Open()); $wbText = $wbSr.ReadToEnd(); $wbSr.Dispose()
@@ -1893,10 +1936,15 @@ namespace AuroraTestMock
         private volatile bool _stop;
         public int Port { get; private set; }
         public string Phase { get; set; } // "before" or "after"
+        // DATA_LENGTH of m_master (rows and values stay the same).
+        public string MasterDataLength { get; set; }
+        // STATISTICS reports CARDINALITY NULL for orders.idx_orders_user.
+        public bool NullCardinality { get; set; }
 
         public RichDirectDbMockServer()
         {
             Phase = "before";
+            MasterDataLength = "16384";
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -1964,7 +2012,7 @@ namespace AuroraTestMock
                 string sql = Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1).Trim();
                 bool isAfter = string.Equals(Phase, "after", StringComparison.OrdinalIgnoreCase);
 
-                if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase))
+                if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase) || sql.StartsWith("START TRANSACTION", StringComparison.OrdinalIgnoreCase) || sql == "COMMIT")
                 {
                     WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
                 }
@@ -2029,13 +2077,13 @@ namespace AuroraTestMock
                     string[] cols = new string[] { "TABLE_NAME", "ENGINE", "ROW_FORMAT", "TABLE_ROWS", "AVG_ROW_LENGTH", "DATA_LENGTH", "INDEX_LENGTH", "DATA_FREE", "AUTO_INCREMENT", "CREATE_TIME", "UPDATE_TIME", "TABLE_COLLATION", "TABLE_COMMENT", "CREATE_OPTIONS" };
                     string[][] rows = isAfter ? new string[][] {
                         new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "", "" },
-                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
+                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", MasterDataLength, "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
                         new string[] { "new_audit", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-11-24 15:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "", "" },
                         new string[] { "orders", "InnoDB", "Dynamic", "13", "256", "49152", "32768", "4096", "18", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "注文", "stats_auto_recalc=0" },
                         new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "16384", "0", "6", "2026-01-01 00:00:00", "2026-11-24 15:10:00", "utf8mb4_0900_ai_ci", "会員", "" }
                     } : new string[][] {
                         new string[] { "config_settings", "InnoDB", "Dynamic", "4", "128", "16384", "0", "0", "5", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "", "" },
-                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", "16384", "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
+                        new string[] { "m_master", "InnoDB", "Dynamic", "3", "96", MasterDataLength, "0", "0", "4", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "マスタ", "" },
                         new string[] { "orders", "InnoDB", "Dynamic", "10", "240", "16384", "16384", "0", "11", "2026-01-01 00:00:00", "2026-11-24 11:00:00", "utf8mb4_0900_ai_ci", "注文", "stats_auto_recalc=0" },
                         new string[] { "temp_work", "InnoDB", "Dynamic", "2", "64", "16384", "0", "0", "3", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "", "" },
                         new string[] { "users", "InnoDB", "Dynamic", "5", "180", "16384", "0", "0", "6", "2026-01-01 00:00:00", "2026-01-01 00:00:00", "utf8mb4_0900_ai_ci", "会員", "" }
@@ -2079,7 +2127,7 @@ namespace AuroraTestMock
                     string[] cols = new string[] { "TABLE_NAME", "INDEX_NAME", "NON_UNIQUE", "SEQ_IN_INDEX", "COLUMN_NAME", "CARDINALITY", "INDEX_TYPE" };
                     List<string[]> rows = new List<string[]>();
                     rows.Add(new string[] { "orders", "PRIMARY", "0", "1", "id", isAfter ? "13" : "10", "BTREE" });
-                    rows.Add(new string[] { "orders", "idx_orders_user", "1", "1", "user_id", isAfter ? "6" : "5", "BTREE" });
+                    rows.Add(new string[] { "orders", "idx_orders_user", "1", "1", "user_id", NullCardinality ? null : (isAfter ? "6" : "5"), "BTREE" });
                     rows.Add(new string[] { "users", "PRIMARY", "0", "1", "id", "5", "BTREE" });
                     if (isAfter) rows.Add(new string[] { "users", "idx_users_status", "1", "1", "status", "2", "BTREE" });
                     SendResultSet(ns, cols, rows.ToArray(), ref seq);
@@ -2455,6 +2503,10 @@ namespace AuroraTestMock
         private volatile bool _stop;
         public int Port { get; private set; }
         public string Phase { get; set; }
+        private readonly object _sqlSync = new object();
+        private readonly List<string> _executedSqls = new List<string>();
+        public string[] GetExecutedSqls() { lock (_sqlSync) { return _executedSqls.ToArray(); } }
+        public void ClearExecutedSqls() { lock (_sqlSync) { _executedSqls.Clear(); } }
 
         public IndexStatsDiffMockServer()
         {
@@ -2525,8 +2577,9 @@ namespace AuroraTestMock
                 if (cmd[0] != 0x03) continue;
                 string sql = Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1).Trim();
                 bool isAfter = string.Equals(Phase, "after", StringComparison.OrdinalIgnoreCase);
+                lock (_sqlSync) { _executedSqls.Add(sql); }
 
-                if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase))
+                if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase) || sql.StartsWith("START TRANSACTION", StringComparison.OrdinalIgnoreCase) || sql == "COMMIT")
                 {
                     WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
                 }
@@ -2783,6 +2836,8 @@ namespace AuroraTestMock
         $idxMock.Phase = 'after'
         $resDirAfter = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -ExcelOutputPath $idxDirectAfterCom -Engine 'Com'
         $resExpAfter = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -CsvFolder $idxCsvA -ExcelOutputPath $idxExpAfterXml -Engine 'OpenXml'
+        $statsSqls = @($idxMock.GetExecutedSqls() | Where-Object { $_ -match 'information_schema\.STATISTICS' })
+        Assert-True ($statsSqls.Count -ge 1 -and @($statsSqls | Where-Object { $_ -notmatch "TABLE_NAME IN \(" -or $_ -match 't_excluded' -or $_ -notmatch "'t_orders'" -or $_ -notmatch "'t_archive'" }).Count -eq 0) "03-#7 information_schema.STATISTICS is limited to the selected tables (TABLE_NAME IN with t_orders / t_archive, never t_excluded)"
 
         # Verify target-table filtering, PRIMARY-first sorting, SEQ_IN_INDEX ordering, composite functional Columns integrity, MyISAM, STATS_SAMPLE_PAGES=0, lowercase normalization, and Summary insight
         $tOrdMeta = ($resDirBefore.Analysis.Tables | Where-Object { $_.TableName -eq 't_orders' }).DbMeta
@@ -2822,8 +2877,785 @@ namespace AuroraTestMock
         Copy-WithOldSnapshotSchema $idxDirectBeforeXml $oldSchemaXml
         $oldVsNewCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($oldSchemaXml, $idxDirectBeforeXml)
         Assert-True ($oldVsNewCmp.TotalUniqueTableCount -eq 2 -and $oldVsNewCmp.UnchangedTableCount -eq 2 -and $oldVsNewCmp.ChangedTableCount -eq 0 -and $oldVsNewCmp.DbSchemaDiffs.Count -eq 0) "Older CustomXML snapshot (without parts/visible/stats* attrs) vs New snapshot yields 0 false positives"
+        $oldUnverified = @($oldVsNewCmp.AllTables | Where-Object { $_.UnverifiedNote -match '未照合' -and $_.UnverifiedNote -match 'INDEX' })
+        Assert-True ($oldUnverified.Count -ge 1 -and @($oldVsNewCmp.AllTables | Where-Object { $_.TableName -eq 't_orders' -and $_.DiffSummary -match '未照合' }).Count -eq 1) "Attributes recorded on one side only are reported as 未照合 (not as 完全一致) without becoming differences"
     }
     finally { $idxMock.Dispose() }
+
+    Write-Host "`n=== 11. Review Regression Tests (engine accuracy, protocol, read-only session, SSH arguments, report output) ===" -ForegroundColor Cyan
+    $revDir = Join-Path $workDir 'review_regression'
+    New-Item -ItemType Directory -Path $revDir -Force | Out-Null
+    $revUtf8 = New-Object System.Text.UTF8Encoding($false)
+
+    function Write-RevCsv([string]$Dir, [string]$Name, $Lines) {
+        if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+        [IO.File]::WriteAllLines((Join-Path $Dir $Name), [string[]]@($Lines), $revUtf8)
+    }
+    function Get-RevZipNames([string]$Path) {
+        $z = [IO.Compression.ZipFile]::OpenRead($Path)
+        try { return @($z.Entries | ForEach-Object { $_.FullName }) } finally { $z.Dispose() }
+    }
+    function Read-RevZipText([string]$Path, [string]$Entry) {
+        $z = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $e = $z.GetEntry($Entry)
+            if ($null -eq $e) { return '' }
+            $sr = New-Object IO.StreamReader($e.Open())
+            try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+        }
+        finally { $z.Dispose() }
+    }
+    # Cells of one worksheet (found by sheet name) with shared / inline strings resolved.
+    function Get-RevSheetCells([string]$Path, [string]$SheetName) {
+        $z = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $ns = New-Object Xml.XmlNamespaceManager (New-Object Xml.NameTable)
+            $ns.AddNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
+            $load = {
+                param([string]$Name)
+                $sr = New-Object IO.StreamReader($z.GetEntry($Name).Open())
+                try { $d = New-Object Xml.XmlDocument; $d.LoadXml($sr.ReadToEnd()); return $d } finally { $sr.Dispose() }
+            }
+            $wbDoc = & $load 'xl/workbook.xml'
+            $relDoc = & $load 'xl/_rels/workbook.xml.rels'
+            $sheetNode = @($wbDoc.SelectNodes('//x:sheets/x:sheet', $ns) | Where-Object { $_.GetAttribute('name') -ceq $SheetName })
+            if ($sheetNode.Count -eq 0) { return @() }
+            $rid = $sheetNode[0].GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+            $target = @($relDoc.DocumentElement.ChildNodes | Where-Object { $_.GetAttribute('Id') -ceq $rid })[0].GetAttribute('Target')
+            $part = [Uri]::new([Uri]'http://workbook/xl/workbook.xml', $target).AbsolutePath.TrimStart('/')
+            $sst = @()
+            if ($null -ne $z.GetEntry('xl/sharedStrings.xml')) { $sst = @((& $load 'xl/sharedStrings.xml').SelectNodes('//x:si', $ns) | ForEach-Object { $_.InnerText }) }
+            $sheetDoc = & $load $part
+            $cells = New-Object System.Collections.Generic.List[object]
+            foreach ($c in $sheetDoc.SelectNodes('//x:sheetData/x:row/x:c', $ns)) {
+                $ref = $c.GetAttribute('r')
+                $kind = $c.GetAttribute('t')
+                $text = if ($kind -eq 's') { $sst[[int]$c.InnerText] } else { $c.InnerText }
+                $cells.Add([PSCustomObject]@{ Ref = $ref; Row = [int]($ref -replace '^[A-Z]+', ''); Col = ($ref -replace '\d+$', ''); Text = [string]$text; IsNumber = ($kind -ne 's' -and $kind -ne 'inlineStr' -and $kind -ne 'str' -and $c.InnerText -ne '') })
+            }
+            return $cells.ToArray()
+        }
+        finally { $z.Dispose() }
+    }
+    function Get-RevRowTexts($Cells, [int]$Row) { return @($Cells | Where-Object { $_.Row -eq $Row } | ForEach-Object { $_.Text }) }
+
+    # ---- 11.1 Engine accuracy (01: #1 #4 #5 #6 #8 #16 #17 #18 #19 / 03: exact dictionary below the cap) ----
+    $engDir = Join-Path $revDir 'engine'
+    $prefix120 = 'x' * 120
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('id,payload')
+    for ($i = 1; $i -le 100; $i++) { $rowsL.Add("$i,${prefix120}A") }
+    for ($i = 101; $i -le 200; $i++) { $rowsL.Add("$i,${prefix120}B") }
+    Write-RevCsv $engDir 'longkeys.csv' $rowsL
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('id,happened_at')
+    for ($i = 1; $i -le 95; $i++) { $rowsL.Add("$i,2026-05-01 10:00:00") }
+    for ($i = 96; $i -le 100; $i++) { $rowsL.Add("$i,unknown") }
+    Write-RevCsv $engDir 'dates_mixed.csv' $rowsL
+    Write-RevCsv $engDir 'exact_nums.csv' @('id,big,dec', '1,9007199254740993,0.10', '2,5,0.10', '3,7,0.10')
+    Write-RevCsv $engDir 'emails.csv' @('email,name', 'a@example.jp,A', 'b@example.jp,B', 'c@example.jp,C')
+    Write-RevCsv $engDir 'people.csv' @('id,birth_date', '1,1960-01-01', '2,1985-06-15', '3,2001-12-31')
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('id,side,skewed')
+    for ($i = 1; $i -le 100; $i++) { $rowsL.Add(('{0},{1},{2}' -f $i, $(if ($i -le 50) { 'A' } else { 'B' }), $(if ($i -le 98) { 'A' } else { 'B' }))) }
+    Write-RevCsv $engDir 'two_values.csv' $rowsL
+    $sbSjis = New-Object System.Text.StringBuilder
+    [void]$sbSjis.Append("id,note`r`n")
+    $nSjis = 1
+    while ($sbSjis.Length -lt 70000) { [void]$sbSjis.Append("$nSjis,ascii_value_$nSjis`r`n"); $nSjis++ }
+    [void]$sbSjis.Append("$nSjis,日本語テキスト`r`n")
+    [IO.File]::WriteAllText((Join-Path $engDir 'late_sjis.csv'), $sbSjis.ToString(), [Text.Encoding]::GetEncoding(932))
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('code')
+    for ($i = 1; $i -le 20001; $i++) { $rowsL.Add("c$i") }
+    Write-RevCsv $engDir 'p95_over.csv' $rowsL
+    $rowsL.RemoveAt($rowsL.Count - 1)
+    Write-RevCsv $engDir 'p95_limit.csv' $rowsL
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('metric')
+    for ($i = 1; $i -le 50000; $i++) { $rowsL.Add('0') }
+    $rowsL.Add('100000')
+    Write-RevCsv $engDir 'spike.csv' $rowsL
+    $rowsL = New-Object System.Collections.Generic.List[string]; $rowsL.Add('seq,grp')
+    $grpCounts = @{}
+    for ($i = 1; $i -le 3000; $i++) {
+        $g = 'g' + (($i * $i) % 37)
+        $rowsL.Add("$i,$g")
+        $grpCounts[$g] = $(if ($grpCounts.ContainsKey($g)) { $grpCounts[$g] } else { 0 }) + 1
+    }
+    Write-RevCsv $engDir 'groups.csv' $rowsL
+
+    $revAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($engDir)
+    function Get-RevCol([string]$Table, [string]$Column) {
+        $tbl = @($revAn.Tables | Where-Object { $_.TableName -eq $Table })
+        if ($tbl.Count -eq 0) { return $null }
+        return @($tbl[0].Columns | Where-Object { $_.ColumnName -eq $Column })[0]
+    }
+    $cLong = Get-RevCol 'longkeys' 'payload'
+    Assert-True ($cLong.DistinctCount -eq 2 -and [Math]::Abs($cLong.Top1Share - 0.5) -lt 1e-9) "01-#1 Values differing only at character 121 stay distinct (distinct=$($cLong.DistinctCount), Top1=$($cLong.Top1Share))"
+    $cEmail = Get-RevCol 'emails' 'email'
+    $cPeopleId = Get-RevCol 'people' 'id'
+    Assert-True ((-not $cEmail.IsCandidatePk) -and $cPeopleId.IsCandidatePk) "01-#4 A unique first column (email) is not a PK candidate; a column named id still is"
+    $cDates = Get-RevCol 'dates_mixed' 'happened_at'
+    Assert-True ($cDates.IsDateTime -and [Math]::Abs($cDates.AvgPerDay - 95) -lt 1e-9) "01-#5 Average per appearing day uses rows parsed as dates (95 / 1 day = $($cDates.AvgPerDay))"
+    $cBig = Get-RevCol 'exact_nums' 'big'
+    $cDec = Get-RevCol 'exact_nums' 'dec'
+    Assert-True ($cBig.NumMaxText -eq '9007199254740993' -and $cBig.NumericPrecisionLimited -and $cDec.NumSumText -eq '0.30') "01-#6 Integers beyond 2^53 keep their exact text and decimals sum exactly (max=$($cBig.NumMaxText), sum=$($cDec.NumSumText))"
+    $cP95Over = Get-RevCol 'p95_over' 'code'
+    $cP95Limit = Get-RevCol 'p95_limit' 'code'
+    Assert-True ($cP95Over.P95ByteLenSampled -and -not $cP95Limit.P95ByteLenSampled) "01-#8 Byte-length P95 is flagged as a sample estimate above 20,000 values only"
+    $cSpike = Get-RevCol 'spike' 'metric'
+    Assert-True ($cSpike.NumericPercentilesSampled -and $cSpike.OutlierRate -gt 0 -and $cSpike.OutlierCount -ge 1) "01-#16 A full-data maximum outside the sampled fences keeps the outlier rate above 0% (rate=$($cSpike.OutlierRate))"
+    $cBirth = Get-RevCol 'people' 'birth_date'
+    Assert-True ($cBirth.IsDateTime -and $null -ne $cBirth.MinDate -and $cBirth.MinDate.Year -eq 1960) "01-#17 1960-01-01 appears as the oldest date"
+    $tSjis = @($revAn.Tables | Where-Object { $_.TableName -eq 'late_sjis' })[0]
+    $cSjisNote = Get-RevCol 'late_sjis' 'note'
+    Assert-True ($tSjis.EncodingName -eq 'Shift-JIS (CP932)' -and -not $tSjis.EncodingReplaced -and $cSjisNote.MaxByteLen -eq 21) "01-#18 CP932 text after an ASCII-only first 64KB is not decoded as UTF-8 (encoding=$($tSjis.EncodingName))"
+    $cSide = Get-RevCol 'two_values' 'side'
+    $cSkewed = Get-RevCol 'two_values' 'skewed'
+    Assert-True ($cSide.SkewRisk -notlike '要注意*' -and $cSkewed.SkewRisk -like '要注意*') "01-#19 A balanced two-value column is not 要注意; a 98/2 column still is ($($cSide.SkewRisk) / $($cSkewed.SkewRisk))"
+    $cGrp = Get-RevCol 'groups' 'grp'
+    $ascCounts = @($grpCounts.Values | Sort-Object)
+    $ndG = [double]$ascCounts.Count; $sumW = 0.0; $sumV = 0.0
+    for ($i = 0; $i -lt $ascCounts.Count; $i++) { $sumW += ($i + 1) * $ascCounts[$i]; $sumV += $ascCounts[$i] }
+    $expectGini = [Math]::Max(0.0, [Math]::Min(1.0, (2.0 * $sumW) / ($ndG * $sumV) - ($ndG + 1.0) / $ndG))
+    $expectTop1 = ($ascCounts[-1]) / 3000.0
+    Assert-True (-not $cGrp.FrequencyCapped -and $cGrp.DistinctCount -eq $grpCounts.Count -and [Math]::Abs($cGrp.GiniCoefficient - $expectGini) -lt 1e-9 -and [Math]::Abs($cGrp.Top1Share - $expectTop1) -lt 1e-12) "03-#1 Below the distinct cap, Gini and Top1 equal the exact-dictionary values (gini=$($cGrp.GiniCoefficient) expected=$expectGini)"
+
+    # ---- 11.2 Distinct cap: selectivity, capped comparison, FK beyond the map limit (01: #2 #3 #15) ----
+    $capB = Join-Path $revDir 'cap_before'
+    $capA = Join-Path $revDir 'cap_after'
+    foreach ($phase in 'before', 'after') {
+        $dir = if ($phase -eq 'before') { $capB } else { $capA }
+        $rowsC = New-Object System.Collections.Generic.List[string]
+        $rowsC.Add('id,code,grp')
+        for ($i = 1; $i -le 400000; $i++) {
+            $code = if ($phase -eq 'after' -and $i -gt 399000) { "z$i" } else { "k$i" }
+            $grp = if ($phase -eq 'after') { if ($i % 4 -eq 0) { 'B' } else { 'A' } } else { if ($i % 2 -eq 0) { 'B' } else { 'A' } }
+            $rowsC.Add("$i,$code,$grp")
+        }
+        Write-RevCsv $dir 'cap_parent.csv' $rowsC
+        $rowsC = New-Object System.Collections.Generic.List[string]
+        $rowsC.Add('child_id,cap_parent_id')
+        for ($i = 1; $i -le 50; $i++) { $rowsC.Add("$i,$($i * 3)") }
+        Write-RevCsv $dir 'cap_child.csv' $rowsC
+    }
+    $capXlsxB = Join-Path $revDir 'cap_before.xlsx'
+    $capXlsxA = Join-Path $revDir 'cap_after.xlsx'
+    $capResB = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $capB -ExcelOutputPath $capXlsxB -Engine 'OpenXml'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $capA -ExcelOutputPath $capXlsxA -Engine 'OpenXml'
+    $capCode = @(@($capResB.Analysis.Tables | Where-Object { $_.TableName -eq 'cap_parent' })[0].Columns | Where-Object { $_.ColumnName -eq 'code' })[0]
+    Assert-True ($capCode.DistinctCapped -and $capCode.SelectivityRating -notmatch '高選択性' -and $capCode.SelectivityRating -match '未確定') "01-#15 A column with twice the distinct cap is not 高選択性 (>=50%) ($($capCode.SelectivityRating))"
+    $capCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($capXlsxB, $capXlsxA)
+    $capGini = @($capCmp.AllColumnDiffs | Where-Object { $_.TableName -eq 'cap_parent' -and $_.ColumnName -eq 'code' -and $_.MetricName -match 'ジニ|エントロピー|Top1占有率' })
+    $grpGini = @($capCmp.AllColumnDiffs | Where-Object { $_.TableName -eq 'cap_parent' -and $_.ColumnName -eq 'grp' -and $_.MetricName -eq 'ジニ係数' })
+    Assert-True ($capGini.Count -eq 0 -and $grpGini.Count -eq 1) "01-#2 Capped columns get no Gini / entropy / Top1-share differences; an uncapped column's Gini change is still detected"
+    $capRel = @($capResB.Analysis.Relationships | Where-Object { $_.ChildTable -eq 'cap_child' -and $_.ParentTable -eq 'cap_parent' })
+    Assert-True ($capRel.Count -eq 0 -or (@($capRel | Where-Object { -not $_.StatsAvailable -and ($_.RiskLevel -eq '正常' -or $_.OrphanRows -eq 0) }).Count -eq 0)) "01-#3 A name-inferred relationship without key maps is never reported as 正常 with 0 orphan rows"
+
+    # Declared FK whose parent has more than 100,000 keys (below the distinct cap): it stays in the relationship list.
+    $fkDir = Join-Path $revDir 'declared_fk'
+    $rowsF = New-Object System.Collections.Generic.List[string]; $rowsF.Add('id,label')
+    for ($i = 1; $i -le 120000; $i++) { $rowsF.Add("$i,L$i") }
+    Write-RevCsv $fkDir 'fk_parent.csv' $rowsF
+    $rowsF = New-Object System.Collections.Generic.List[string]; $rowsF.Add('ref,owner')
+    for ($i = 1; $i -le 200; $i++) { $rowsF.Add("$i,$($i * 500)") }
+    $rowsF.Add('201,999999')
+    Write-RevCsv $fkDir 'fk_child.csv' $rowsF
+    $fkExport = New-Object AuroraAnalyzer.CsvExportAnalysis
+    $fkMeta = New-Object AuroraAnalyzer.DbTableMetadata
+    $fkMeta.TableName = 'fk_child'
+    $fkDecl = New-Object AuroraAnalyzer.DbForeignKeyMetadata
+    $fkDecl.ConstraintName = 'fk_child_owner'; $fkDecl.ColumnName = 'owner'; $fkDecl.ReferencedTableName = 'fk_parent'; $fkDecl.ReferencedColumnName = 'id'
+    $fkMeta.DeclaredFks.Add($fkDecl)
+    $fkExport.RegisterForeignKeyTargets($fkMeta)
+    $fkExport.TableMetadataByFile[(Join-Path $fkDir 'fk_child.csv')] = $fkMeta
+    $fkHandle = [AuroraAnalyzer.BackgroundTaskLauncher]::StartAnalyzeFolder($fkDir, $null, $null, $fkExport)
+    $fkAn = Wait-BackgroundTask -Handle $fkHandle
+    $fkRel = @($fkAn.Relationships | Where-Object { $_.ChildTable -eq 'fk_child' -and $_.ChildColumn -eq 'owner' -and $_.ParentTable -eq 'fk_parent' })
+    Assert-True ($fkRel.Count -eq 1 -and $fkRel[0].Basis -eq '宣言' -and $fkRel[0].StatsAvailable -and $fkRel[0].OrphanRows -eq 1) "01-#3 A declared FK to a parent with 120,000 keys stays in the relationship list with counted orphans (orphans=$(if ($fkRel.Count -gt 0) { $fkRel[0].OrphanRows } else { 'n/a' }))"
+
+    # ---- 11.3 Comparison accuracy (01: #10 #11 #13 / 02: #3) ----
+    $revB = Join-Path $revDir 'rev_before'
+    $revA = Join-Path $revDir 'rev_after'
+    $revA2 = Join-Path $revDir 'rev_after_changed'
+    $rowsN = New-Object System.Collections.Generic.List[string]; $rowsN.Add('amount')
+    for ($i = 1; $i -le 60000; $i++) { $rowsN.Add([string](($i * 7919) % 100003)) }
+    Write-RevCsv $revB 'measures.csv' $rowsN
+    $rowsRev = New-Object System.Collections.Generic.List[string]; $rowsRev.Add('amount')
+    for ($i = $rowsN.Count - 1; $i -ge 1; $i--) { $rowsRev.Add($rowsN[$i]) }
+    Write-RevCsv $revA 'measures.csv' $rowsRev
+    $rowsRev[100] = '100004'
+    Write-RevCsv $revA2 'measures.csv' $rowsRev
+    # Bottom-K sketch: 2,100 rows before, 6,000 entirely new rows after
+    $rowsK = New-Object System.Collections.Generic.List[string]; $rowsK.Add('id,val')
+    for ($i = 1; $i -le 2100; $i++) { $rowsK.Add("$i,v$i") }
+    Write-RevCsv $revB 'churn.csv' $rowsK
+    $rowsK = New-Object System.Collections.Generic.List[string]; $rowsK.Add('id,val')
+    for ($i = 5001; $i -le 11000; $i++) { $rowsK.Add("$i,v$i") }
+    Write-RevCsv $revA 'churn.csv' $rowsK
+    Write-RevCsv $revA2 'churn.csv' $rowsK
+    # key with a NULL: content changes, so the row churn must explain why it was not measured
+    Write-RevCsv $revB 'nullkey.csv' @('id,val', '1,a', '2,b', ',c', '4,d')
+    Write-RevCsv $revA 'nullkey.csv' @('id,val', '1,a', '2,B', ',c', '4,d')
+    Write-RevCsv $revA2 'nullkey.csv' @('id,val', '1,a', '2,B', ',c', '4,d')
+    $revXlsxB = Join-Path $revDir 'rev_before.xlsx'; $revXlsxA = Join-Path $revDir 'rev_after.xlsx'; $revXlsxA2 = Join-Path $revDir 'rev_after_changed.xlsx'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $revB -ExcelOutputPath $revXlsxB -Engine 'OpenXml'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $revA -ExcelOutputPath $revXlsxA -Engine 'OpenXml'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $revA2 -ExcelOutputPath $revXlsxA2 -Engine 'OpenXml'
+    $revCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($revXlsxB, $revXlsxA)
+    $revCmp2 = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($revXlsxB, $revXlsxA2)
+    $mSame = @($revCmp.AllTables | Where-Object { $_.TableName -eq 'measures' })[0]
+    $mChanged = @($revCmp2.AllTables | Where-Object { $_.TableName -eq 'measures' })[0]
+    Assert-True ($mSame.PrimaryStatus -eq '変更なし' -and $mChanged.PrimaryStatus -match '^更新') "01-#10 The same 60,000 numbers in reverse order are 変更なし; one changed value is 更新 ($($mSame.PrimaryStatus) / $($mChanged.PrimaryStatus))"
+    $kChurn = @($revCmp.AllTables | Where-Object { $_.TableName -eq 'churn' })[0]
+    Assert-True ($kChurn.HasRowChurn -and $kChurn.DeletedRows -le 2100 -and ($kChurn.InsertedRows - $kChurn.DeletedRows) -eq $kChurn.RowDelta) "01-#13 Estimated deletions never exceed the 2,100 starting rows and inserted - deleted = row delta (+$($kChurn.InsertedRows) / -$($kChurn.DeletedRows) / delta $($kChurn.RowDelta))"
+    $nk = @($revCmp.AllTables | Where-Object { $_.TableName -eq 'nullkey' })[0]
+    $nkCell = [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($nk)
+    Assert-True ($nk.ContentHashStatus -eq '変化' -and $nkCell -notmatch '無変更' -and $nkCell -match '未計測') "02-#3 A key with a NULL and changed content shows why row churn was not measured ($nkCell)"
+    $brokenXlsx = Join-Path $revDir 'rev_broken_customxml.xlsx'
+    $srcZ = [IO.Compression.ZipFile]::OpenRead($revXlsxA)
+    $dstZ = [IO.Compression.ZipFile]::Open($brokenXlsx, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($e in $srcZ.Entries) {
+            $ne = $dstZ.CreateEntry($e.FullName)
+            if ($e.FullName -eq 'customXml/item1.xml') {
+                $sw = New-Object IO.StreamWriter($ne.Open(), $revUtf8)
+                try { $sw.Write('<auroraAnalysisSnapshot><broken') } finally { $sw.Dispose() }
+            }
+            else {
+                $inS = $e.Open(); $outS = $ne.Open()
+                try { $inS.CopyTo($outS) } finally { $inS.Dispose(); $outS.Dispose() }
+            }
+        }
+    }
+    finally { $srcZ.Dispose(); $dstZ.Dispose() }
+    $brokenErr = ''
+    try { $null = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($revXlsxB, $brokenXlsx) } catch { $brokenErr = $_.Exception.GetBaseException().Message }
+    Assert-True ($brokenErr -ne '') "01-#11 A workbook with a damaged CustomXML snapshot is rejected instead of being re-read from sheets ($brokenErr)"
+
+    # ---- 11.4 AnalyzeOnly filters and case-sensitive table names (01: #20 #23) ----
+    $filtDir = Join-Path $revDir 'filter_two_files'
+    Write-RevCsv $filtDir 'alpha.csv' @('id,v', '1,a', '2,b')
+    Write-RevCsv $filtDir 'beta.csv' @('id,v', '1,a')
+    $filtRes = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $filtDir -IncTables 'alpha' -ExcelOutputPath (Join-Path $revDir 'filter.xlsx') -Engine 'OpenXml'
+    Assert-True ($filtRes.Analysis.TableCount -eq 1 -and $filtRes.Analysis.Tables[0].TableName -eq 'alpha') "01-#20 AnalyzeOnly applies -IncludeTables to the CSV files (tables=$($filtRes.Analysis.TableCount))"
+    $caseSel = @(Select-TableNamesByFilter -Names @('Users', 'users', 'orders') -IncludeTables @('users'))
+    $caseExc = @(Select-TableNamesByFilter -Names @('Users', 'users') -ExcludeTables @('Users'))
+    Assert-True ($caseSel.Count -eq 1 -and $caseSel[0] -ceq 'users' -and $caseExc.Count -eq 1 -and $caseExc[0] -ceq 'users') "01-#23 Include / exclude match table names case-sensitively when the server returns Users and users"
+
+    # ---- 11.5 Row limit ordering, binary columns, read-only allow-list (01: #7 #24 #26) ----
+    Assert-True ((New-AuroraSelectSql -TableName 'mock_orders' -MaxRows 2 -PrimaryKeyColumns @('order_id', 'user_id')) -ceq 'SELECT * FROM `mock_orders` ORDER BY `order_id`, `user_id` LIMIT 2' -and (New-AuroraSelectSql -TableName 'we`ird' -MaxRows 0 -PrimaryKeyColumns @('id')) -ceq 'SELECT * FROM `we``ird`') "01-#24 A row limit orders by both primary key columns in key order; identifiers are backquoted"
+    $limitMock = New-Object AuroraTestMock.MockMySql84Server('fast', 'pw')
+    try {
+        $limitMock.MemoBinaryMeta = $true
+        $limitMock.BinaryMemo = $true
+        $limitCfg = @{
+            ServerName = '127.0.0.1'; Port = $limitMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'pw'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $limitDir = Join-Path $revDir 'limit_export'
+        $null = @(Invoke-AuroraBulkCsvExport -ConnConfig $limitCfg -ExportFolder $limitDir -MaxRowsPerTable 2)
+        $limitSqls = $limitMock.GetExecutedSqls()
+        Assert-True (@($limitSqls | Where-Object { $_ -ceq 'SELECT * FROM `mock_orders` ORDER BY `order_id`, `user_id` LIMIT 2' }).Count -eq 1 -and @($limitSqls | Where-Object { $_ -ceq 'SELECT * FROM `mock_users` LIMIT 2' }).Count -eq 1) "01-#24 The exporter sends ORDER BY primary key before LIMIT, and LIMIT alone for a table without a primary key"
+        $usersHex = Get-Content -LiteralPath (Join-Path $limitDir 'mock_users.csv') -Raw -Encoding UTF8
+        Assert-True ($usersHex -match '0xFF2C') "01-#7 A BLOB / binary column (character set 63) is exported as 0x hexadecimal"
+        $limitMock.ClearExecutedSqls()
+        $limitDirect = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $limitCfg -MaxRows 2 -ExcelOutputPath (Join-Path $revDir 'limit_direct.xlsx') -Engine 'OpenXml'
+        $noPkTable = @($limitDirect.Analysis.Tables | Where-Object { $_.TableName -eq 'mock_users' })[0]
+        $pkTable = @($limitDirect.Analysis.Tables | Where-Object { $_.TableName -eq 'mock_orders' })[0]
+        $limitSheet2 = Read-RevZipText (Join-Path $revDir 'limit_direct.xlsx') 'xl/worksheets/sheet2.xml'
+        Assert-True ($noPkTable.SourceNote -eq '行数上限は返却順（主キーなし）' -and [string]::IsNullOrEmpty($pkTable.SourceNote) -and $limitSheet2 -match '行数上限は返却順（主キーなし）') "01-#24 A limited table without a primary key is labelled 行数上限は返却順（主キーなし） in 02_テーブル一覧"
+        Assert-ReadOnlyQueries $limitMock.GetExecutedSqls() 'DirectAnalyze with a row limit'
+    }
+    finally { $limitMock.Dispose() }
+    $okSeq = @('SET NAMES utf8mb4', 'SET SESSION TRANSACTION READ ONLY', 'START TRANSACTION READ ONLY', 'SHOW FULL TABLES', 'SELECT * FROM `t`', 'COMMIT')
+    Assert-True ((Test-ReadOnlyQuerySequence $okSeq) -and -not (Test-ReadOnlyQuerySequence (@($okSeq[0..4]) + 'SELECT * FROM `t` INTO OUTFILE ''/tmp/x''' + 'COMMIT')) -and -not (Test-ReadOnlyQuerySequence (@($okSeq[0..4]) + 'SELECT * FROM `t` FOR UPDATE' + 'COMMIT')) -and -not (Test-ReadOnlyQuerySequence (@($okSeq[0..2]) + 'LOCK TABLES t READ' + 'COMMIT')) -and -not (Test-ReadOnlyQuerySequence @($okSeq[0..4]))) "01-#26 The read-only allow-list accepts START TRANSACTION READ ONLY and COMMIT only, and rejects INTO OUTFILE, FOR UPDATE and LOCK"
+
+    # ---- 11.5b DB-direct analysis progress uses the TABLE_ROWS estimate like the CSV export (03-#8) ----
+    $progMock = New-Object AuroraTestMock.MockMySql84Server('fast', 'pw')
+    try {
+        $progCfg = @{
+            ServerName = '127.0.0.1'; Port = $progMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'pw'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $progLog = New-Object System.Collections.Generic.List[string]
+        $progCb = { param($m, $p) $progLog.Add([string]$m) }.GetNewClosure()
+        $progMock.RowDelayMs = 150
+        $progMock.DataRepeats = 4
+        $progMock.RowEstimate = '6'
+        $progRes = Invoke-AuroraDirectAnalysis -ConnConfig $progCfg -IncludeTables mock_users -LogCallback $progCb
+        $progText = $progLog -join "`n"
+        Assert-True ($progText -match 'DB直接分析 \d+%\s+\(推定\) mock_users\s+[\d,]+ 件読込 / 推定 6 件' -and $progRes.TotalRows -eq 12) "03-#8 DB-direct analysis reports intermediate percentages from the TABLE_ROWS estimate and still counts every row read (rows=$($progRes.TotalRows))"
+        $progLog.Clear()
+        $progMock.RowEstimate = $null
+        $null = Invoke-AuroraDirectAnalysis -ConnConfig $progCfg -IncludeTables mock_users -LogCallback $progCb
+        Assert-True (($progLog -join "`n") -match '総件数不明') "03-#8 Without an estimate, DB-direct analysis shows the live row count and 総件数不明"
+    }
+    finally { $progMock.Dispose() }
+
+    # ---- 11.6 Protocol edge cases (01: #22 / 02: #4) ----
+    $packetMockCs = @'
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace AuroraTestMock
+{
+    public class PacketEdgeMockServer : IDisposable
+    {
+        private TcpListener _listener;
+        private Thread _thread;
+        private volatile bool _stop;
+        public int Port { get; private set; }
+        public long LastPayloadLength { get; private set; }
+        public bool SawEmptyTrailer { get; private set; }
+
+        public PacketEdgeMockServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _thread = new Thread(RunLoop);
+            _thread.IsBackground = true;
+            _thread.Start();
+        }
+
+        private void RunLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    if (!_listener.Pending()) { Thread.Sleep(15); continue; }
+                    using (TcpClient client = _listener.AcceptTcpClient())
+                    {
+                        try { HandleClient(client); }
+                        catch (IOException) { }
+                        catch (SocketException) { }
+                    }
+                }
+                catch { break; }
+            }
+        }
+
+        private void HandleClient(TcpClient client)
+        {
+            NetworkStream ns = client.GetStream();
+            byte seq = 0;
+            byte[] nonce = Encoding.ASCII.GetBytes("12345678901234567890");
+            using (MemoryStream ms = new MemoryStream())
+            {
+                ms.WriteByte(0x0A);
+                byte[] ver = Encoding.ASCII.GetBytes("8.4.7-aurora-packet\0");
+                ms.Write(ver, 0, ver.Length);
+                ms.Write(new byte[] { 1, 0, 0, 0 }, 0, 4);
+                ms.Write(nonce, 0, 8);
+                ms.WriteByte(0x00);
+                ushort lowCaps = 0xA20D;
+                ms.WriteByte((byte)(lowCaps & 0xFF)); ms.WriteByte((byte)(lowCaps >> 8));
+                ms.WriteByte(255);
+                ms.Write(new byte[] { 2, 0 }, 0, 2);
+                ushort hiCaps = 0x000A;
+                ms.WriteByte((byte)(hiCaps & 0xFF)); ms.WriteByte((byte)(hiCaps >> 8));
+                ms.WriteByte(21);
+                ms.Write(new byte[10], 0, 10);
+                ms.Write(nonce, 8, 12);
+                ms.WriteByte(0x00);
+                byte[] plug = Encoding.ASCII.GetBytes("caching_sha2_password\0");
+                ms.Write(plug, 0, plug.Length);
+                WritePkt(ns, ms.ToArray(), ref seq);
+            }
+            int len;
+            ReadPkt(ns, ref seq, out len);
+            WritePkt(ns, new byte[] { 0x01, 0x03 }, ref seq);
+            WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+            while (!_stop)
+            {
+                byte[] first;
+                try { first = ReadPkt(ns, ref seq, out len); }
+                catch { break; }
+                if (len == 0 || first[0] == 0x01) break;
+                long total = len;
+                bool trailer = false;
+                string head = Encoding.ASCII.GetString(first, 1, Math.Min(len - 1, 16));
+                while (len == 0xFFFFFF)
+                {
+                    ReadPkt(ns, ref seq, out len);
+                    total += len;
+                    if (len == 0) trailer = true;
+                }
+                LastPayloadLength = total;
+                SawEmptyTrailer = trailer;
+                if (head.StartsWith("SELECT 'skip'", StringComparison.Ordinal))
+                {
+                    WritePkt(ns, new byte[] { 1 }, ref seq);
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        foreach (string s in new string[] { "def", "db", "t", "t", "v", "v" }) { byte[] b = Encoding.ASCII.GetBytes(s); ms.WriteByte((byte)b.Length); ms.Write(b, 0, b.Length); }
+                        ms.WriteByte(0x0C);
+                        ms.Write(new byte[] { 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0, 12);
+                        WritePkt(ns, ms.ToArray(), ref seq);
+                    }
+                    WritePkt(ns, new byte[] { 0xFE, 0x00, 0x00, 0x02, 0x00 }, ref seq);
+                    seq++; // one sequence id is skipped
+                    WritePkt(ns, new byte[] { 1, (byte)'x' }, ref seq);
+                    WritePkt(ns, new byte[] { 0xFE, 0x00, 0x00, 0x02, 0x00 }, ref seq);
+                }
+                else
+                {
+                    WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+                }
+            }
+        }
+
+        private static byte[] ReadPkt(NetworkStream ns, ref byte seq, out int len)
+        {
+            byte[] hdr = new byte[4];
+            int off = 0;
+            while (off < 4) { int r = ns.Read(hdr, off, 4 - off); if (r <= 0) throw new EndOfStreamException(); off += r; }
+            len = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16);
+            seq = (byte)(hdr[3] + 1);
+            byte[] body = new byte[len];
+            off = 0;
+            while (off < len) { int r = ns.Read(body, off, len - off); if (r <= 0) throw new EndOfStreamException(); off += r; }
+            return body;
+        }
+
+        private static void WritePkt(NetworkStream ns, byte[] body, ref byte seq)
+        {
+            byte[] hdr = new byte[] { (byte)(body.Length & 0xFF), (byte)((body.Length >> 8) & 0xFF), (byte)((body.Length >> 16) & 0xFF), seq++ };
+            ns.Write(hdr, 0, 4);
+            ns.Write(body, 0, body.Length);
+            ns.Flush();
+        }
+
+        public void Dispose()
+        {
+            _stop = true;
+            try { _listener.Stop(); } catch { }
+        }
+    }
+}
+'@
+    if (-not ([System.Management.Automation.PSTypeName]'AuroraTestMock.PacketEdgeMockServer').Type) {
+        Add-Type -TypeDefinition $packetMockCs -ReferencedAssemblies @('System', 'System.Core')
+    }
+    $packetMock = New-Object AuroraTestMock.PacketEdgeMockServer
+    $packetClient = New-Object AuroraAnalyzer.MySql84Client
+    try {
+        $packetClient.Connect('127.0.0.1', $packetMock.Port, '127.0.0.1', 'tester', 'pw', 'db', 'Disabled', '', 10)
+        $bigSql = "SELECT '" + ('x' * (0xFFFFFE - 9)) + "'"
+        $packetCancel = New-Object AuroraAnalyzer.OperationCancelState
+        $bigHandle = [AuroraAnalyzer.BackgroundTaskLauncher]::StartExecuteQuery($packetClient, $bigSql, $packetCancel)
+        $bigDone = $false
+        for ($w = 0; $w -lt 300 -and -not $bigDone; $w++) { $bigDone = $bigHandle.WaitStep(100) }
+        if (-not $bigDone) { $packetCancel.Cancel() }
+        $bigErr = ''
+        try { $null = $bigHandle.GetResult() } catch { $bigErr = $_.Exception.GetBaseException().Message }
+        Assert-True ($bigDone -and $bigErr -eq '' -and $packetMock.LastPayloadLength -eq 0xFFFFFF -and $packetMock.SawEmptyTrailer) "01-#22 A 0xFFFFFF-byte command is followed by an empty packet and the query completes (payload=$($packetMock.LastPayloadLength), trailer=$($packetMock.SawEmptyTrailer))"
+        $skipErr = ''
+        $skipRows = -1
+        try { $skipRes = $packetClient.ExecuteQuery("SELECT 'skip'"); $skipRows = $skipRes.Rows.Count } catch { $skipErr = $_.Exception.GetBaseException().Message }
+        Assert-True ($skipErr -ne '' -and $skipRows -eq -1) "01-#22 A response that skips a sequence id is rejected instead of returning rows ($skipErr)"
+    }
+    finally { $packetClient.Dispose(); $packetMock.Dispose() }
+
+    $pkMock = New-Object AuroraTestMock.MockMySql84Server('rsa', 'SuperSecret84!')
+    try {
+        $pkCfg = @{
+            ServerName = '127.0.0.1'; Port = $pkMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'SuperSecret84!'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $pkErr = ''
+        try { $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $pkCfg -ExcelOutputPath (Join-Path $revDir 'pk_denied.xlsx') -Engine 'OpenXml' } catch { $pkErr = $_.Exception.GetBaseException().Message }
+        Start-Sleep -Milliseconds 200
+        Assert-True ($pkErr -match 'TLS' -and $pkErr -match '公開鍵' -and -not $pkMock.PublicKeyRequested -and -not $pkMock.AuthSucceeded) "02-#4 Full authentication without TLS does not request the server RSA key (0x02) unless AllowPublicKeyRetrieval is set"
+    }
+    finally { $pkMock.Dispose() }
+    $a5Identity = Parse-A5ConnectionString -DbName 'v1' -RawConnectionString 'ProviderName=MySQL;ServerName=db.example;Database=d;UserName=u;SSLMode=verify_identity'
+    $a5Full = Parse-A5ConnectionString -DbName 'v2' -RawConnectionString 'ProviderName=MySQL;ServerName=db.example;Database=d;UserName=u;SSLMode=VerifyFull;AllowPublicKeyRetrieval=True'
+    $a5Ca = Parse-A5ConnectionString -DbName 'v3' -RawConnectionString 'ProviderName=MySQL;ServerName=db.example;Database=d;UserName=u;SSLMode=verify_ca'
+    Assert-True ($a5Identity.SslMode -eq 'VerifyIdentity' -and $a5Full.SslMode -eq 'VerifyIdentity' -and $a5Ca.SslMode -eq 'VerifyCA' -and $a5Full.AllowPublicKeyRetrieval -and -not $a5Identity.AllowPublicKeyRetrieval) "02-#4 verify_identity / VerifyFull stay VerifyIdentity (host name checked); verify_ca stays VerifyCA; key retrieval is opt-in"
+
+    # ---- 11.7 SSH tunnel arguments and secrets (01: #27 / 02: #5) ----
+    $sshArgs = @(New-SshTunnelArgumentList -LocalPort 40001 -RemoteDbHost 'aurora.internal' -RemoteDbPort 3306 -SshPort 22 -SshKeyPath 'C:\keys\id_ed25519')
+    $sshArgsKh = @(New-SshTunnelArgumentList -LocalPort 40001 -RemoteDbHost 'aurora.internal' -KnownHostsFile 'C:\keys\known_hosts')
+    $sshArgsDefault = @(New-SshTunnelArgumentList -LocalPort 40001 -RemoteDbHost 'aurora.internal')
+    Assert-True (($sshArgs -contains '-n') -and ($sshArgs -contains 'IdentitiesOnly=yes') -and ($sshArgs -contains 'C:\keys\id_ed25519') -and ($sshArgs -contains 'StrictHostKeyChecking=accept-new')) "01-#27 SSH tunnel arguments include -n and IdentitiesOnly=yes with a key file"
+    Assert-True (($sshArgsKh -contains 'UserKnownHostsFile=C:\keys\known_hosts') -and ($sshArgsKh -contains 'StrictHostKeyChecking=yes') -and -not ($sshArgsKh -match 'accept-new') -and ($sshArgsDefault -contains 'StrictHostKeyChecking=accept-new') -and -not ($sshArgsDefault -contains 'IdentitiesOnly=yes')) "02-#5 A known_hosts file is the only trust source (no accept-new); the default stays accept-new"
+    $secretMock = New-Object AuroraTestMock.MockMySql84Server('native', 'Pw%SystemRoot%&^"!x')
+    try {
+        $secretLog = New-Object System.Collections.Generic.List[string]
+        $secretCb = { param($m, $p) $secretLog.Add([string]$m) }.GetNewClosure()
+        $secretCfg = @{
+            ServerName = '127.0.0.1'; Port = $secretMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'Pw%SystemRoot%&^"!x'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = 'Passphrase-Not-Logged'
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $secretXlsx = Join-Path $revDir 'secret_check.xlsx'
+        $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $secretCfg -ExcelOutputPath $secretXlsx -Engine 'OpenXml' -LogCallback $secretCb
+        $secretXmlText = ''
+        foreach ($en in (Get-RevZipNames $secretXlsx)) { $secretXmlText += (Read-RevZipText $secretXlsx $en) }
+        Assert-True ($secretLog.Count -gt 0 -and @($secretLog | Where-Object { $_ -match [regex]::Escape('Pw%SystemRoot%') -or $_ -match 'Passphrase-Not-Logged' }).Count -eq 0 -and $secretXmlText -notmatch [regex]::Escape('Pw%SystemRoot%')) "02-#5 Passwords and passphrases do not appear in progress logs or in the workbook"
+
+        # 01-#21: a secret from AURORA_DB_PASSWORD reaches the script unchanged through the .bat (no -DbPassword on the cmd.exe line)
+        $secretList = Join-Path $revDir 'secret.a5dblist'
+        [IO.File]::WriteAllLines($secretList, @('[DatabaseList]', "環境変数DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($secretMock.Port);Database=mockdb;UserName=tester;UseSSL=False"), [Text.Encoding]::UTF8)
+        $secretOutDir = Join-Path $revDir 'secret_bat'
+        New-Item -ItemType Directory -Path $secretOutDir -Force | Out-Null
+        $env:AURORA_DB_PASSWORD = 'Pw%SystemRoot%&^"!x'
+        try {
+            $secretBatOut = & $batPath -Mode DirectAnalyze -NoGui -A5DbListPath $secretList -A5DbName '環境変数DB' -OutputPath (Join-Path $secretOutDir 'env_secret.xlsx') -ExcelEngine OpenXml
+            $secretExit = $LASTEXITCODE
+        }
+        finally { Remove-Item Env:\AURORA_DB_PASSWORD -ErrorAction SilentlyContinue }
+        Assert-True ($secretExit -eq 0 -and (Test-Path -LiteralPath (Join-Path $secretOutDir 'env_secret.xlsx'))) "01-#21 A password with %SystemRoot%, &, ^ and quotes passed through AURORA_DB_PASSWORD authenticates unchanged via the .bat"
+        if ($secretExit -ne 0) { Write-Host ($secretBatOut -join "`n") -ForegroundColor Red }
+    }
+    finally { $secretMock.Dispose() }
+
+    # 01-#21: -DbPassword on the .bat command line is not expanded a second time (%* is not reparsed).
+    $pctPass = 'sec%SystemRoot%Z'
+    $pctMock = New-Object AuroraTestMock.MockMySql84Server('native', $pctPass)
+    try {
+        $pctList = Join-Path $revDir 'pct.a5dblist'
+        [IO.File]::WriteAllLines($pctList, @('[DatabaseList]', "pctdb=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($pctMock.Port);Database=mockdb;UserName=tester;UseSSL=False"), [Text.Encoding]::UTF8)
+        $pctOut = Join-Path $revDir 'pct_secret.xlsx'
+        $pctBatOut = & $batPath -Mode DirectAnalyze -NoGui -A5DbListPath $pctList -A5DbName 'pctdb' -DbPassword $pctPass -OutputPath $pctOut -ExcelEngine OpenXml
+        $pctExit = $LASTEXITCODE
+        Assert-True ($pctExit -eq 0 -and (Test-Path -LiteralPath $pctOut) -and $pctMock.AuthSucceeded) "01-#21 -DbPassword containing %SystemRoot% reaches the script unchanged (exit=$pctExit)"
+        if ($pctExit -ne 0) { Write-Host ($pctBatOut -join "`n") -ForegroundColor Red }
+    }
+    finally { $pctMock.Dispose() }
+
+    # ---- 11.8 Report output (04: #1 #2 #3 #4 #7 #8 #9 / 02: #2) for OpenXML and Excel COM ----
+    $repDir = Join-Path $revDir 'report_fixtures'
+    Write-RevCsv $repDir 'events.csv' @('id,created_at,status,amount', '1,2026-05-01 10:00:00,A,1', '2,2026-05-01 10:30:00,B,2', '3,2026-05-01 10:30:00,A,3', '4,2026-05-01 10:00:00,A,1', '5,2026-05-01 10:00:00,B,2', '6,2026-05-01 10:30:00,A,3', '7,2026-05-01 10:00:00,A,1', '8,2026-05-01 10:30:00,C,2', '9,2026-05-01 10:00:00,A,3', '10,2026-05-01 10:30:00,A,1', '11,2026-05-01 10:00:00,A,2')
+    Write-RevCsv $repDir 'header_only.csv' @('id,name,score')
+    $rowsB = New-Object System.Collections.Generic.List[string]; $rowsB.Add('id,logged_at')
+    $bid = 0
+    for ($d = 1; $d -le 10; $d++) { $bid++; $rowsB.Add(('{0},2026-06-{1:00} 09:00:00' -f $bid, $d)) }
+    for ($k = 1; $k -le 60; $k++) { $bid++; $rowsB.Add(('{0},2026-06-11 09:{1:00}:00' -f $bid, ($k % 60))) }
+    Write-RevCsv $repDir 'burst_log.csv' $rowsB
+    # ten small tables with many rows and one table with few rows that holds most of the bytes
+    for ($k = 1; $k -le 10; $k++) {
+        $rowsS = New-Object System.Collections.Generic.List[string]; $rowsS.Add('id,v')
+        for ($i = 1; $i -le 30; $i++) { $rowsS.Add("$i,s") }
+        Write-RevCsv $repDir ('small_{0:00}.csv' -f $k) $rowsS
+    }
+    $rowsS = New-Object System.Collections.Generic.List[string]; $rowsS.Add('id,payload')
+    for ($i = 1; $i -le 5; $i++) { $rowsS.Add("$i," + ('P' * 900)) }
+    Write-RevCsv $repDir 'zz_heavy.csv' $rowsS
+    $repAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($repDir)
+    $repStdXml = Join-Path $revDir 'report_std_openxml.xlsx'
+    $repDetXml = Join-Path $revDir 'report_detail_openxml.xlsx'
+    $repDetCom = Join-Path $revDir 'report_detail_com.xlsx'
+    Export-AnalysisToOpenXml -Analysis $repAn -OutputPath $repStdXml
+    Export-AnalysisToOpenXml -Analysis $repAn -OutputPath $repDetXml -DetailedAnalysis
+    $comAvailable = $true
+    try { Export-AnalysisToExcelCom -Analysis $repAn -OutputPath $repDetCom -DetailedAnalysis } catch { $comAvailable = $false; Write-Host "    (Excel COM unavailable: $($_.Exception.Message))" -ForegroundColor Yellow }
+
+    $stdCharts = @(Get-RevZipNames $repStdXml | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
+    $stdCt = Read-RevZipText $repStdXml '[Content_Types].xml'
+    Assert-True ($stdCharts.Count -ge 2 -and ([regex]::Matches($stdCt, 'drawingml\.chart\+xml')).Count -eq $stdCharts.Count) "04-#4 OpenXML standard workbook declares $($stdCharts.Count) chart parts (>= 2) in [Content_Types].xml"
+    $detailBooks = @(@{ Name = 'OpenXML'; Path = $repDetXml })
+    if ($comAvailable) { $detailBooks += @{ Name = 'Excel COM'; Path = $repDetCom } }
+    foreach ($bk in $detailBooks) {
+        $bkCharts = @(Get-RevZipNames $bk.Path | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
+        $bkWb = Read-RevZipText $bk.Path 'xl/workbook.xml'
+        $bkNames = @([regex]::Matches($bkWb, '<sheet [^>]*name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+        Assert-True (($bkNames -join '|') -ceq ($allSheets -join '|') -and $bkCharts.Count -ge 8) "04-#4 [$($bk.Name)] Detailed workbook keeps the 9 sheet names in order with charts on 01/03/04/05/06 (charts=$($bkCharts.Count))"
+        $s6 = @(Get-RevSheetCells $bk.Path '06_時系列分析')
+        $s6Texts = @($s6 | ForEach-Object { $_.Text })
+        $evRow = @($s6 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'created_at' })
+        $evTexts = if ($evRow.Count -gt 0) { Get-RevRowTexts $s6 $evRow[0].Row } else { @() }
+        Assert-True (($s6Texts -contains '期間') -and ($s6Texts -contains '出現日あたり平均') -and ($evTexts -contains '30.0分') -and -not ($evTexts -contains '0.0') -and -not ($evTexts -contains '0')) "04-#1 [$($bk.Name)] 10:00 and 10:30 on one day read 30.0分 under 期間 (not 0.0 days)"
+        Assert-True (@($s6Texts | Where-Object { $_ -match '時間帯別' }).Count -ge 1 -and ($s6Texts -contains '00:00') -and ($s6Texts -contains '月曜')) "04-#4 [$($bk.Name)] 06 has the hourly (00-23) and Monday-first weekday tables"
+        $s5 = @(Get-RevSheetCells $bk.Path '05_数値統計・ヒストグラム')
+        $binCells = @($s5 | Where-Object { $_.Col -eq 'A' -and $_.Text -eq 'events.amount' })
+        $s5Texts = @($s5 | ForEach-Object { $_.Text })
+        Assert-True ($binCells.Count -eq 10 -and ($s5Texts -contains '件数') -and -not ($s5Texts -contains '推定件数') -and -not ($s5Texts -contains '抽出推定件数')) "04-#2 [$($bk.Name)] A 3-value numeric column gets 10 histogram bins under 件数 (bins=$($binCells.Count))"
+        $s3 = @(Get-RevSheetCells $bk.Path '03_カラム分析')
+        $hdrRow3 = @($s3 | Where-Object { $_.Text -eq '値の選択性' })
+        $p95Col = @($s3 | Where-Object { $_.Text -eq 'P95長(B)' -and $_.Row -eq 4 })
+        $giniCol = @($s3 | Where-Object { $_.Text -eq 'ジニ係数' -and $_.Row -eq 4 })
+        $hoRows = @($s3 | Where-Object { $_.Col -eq 'A' -and $_.Text -eq 'header_only' } | ForEach-Object { $_.Row })
+        $hoP95 = @($s3 | Where-Object { $p95Col.Count -gt 0 -and $_.Col -eq $p95Col[0].Col -and $hoRows -contains $_.Row })
+        $hoGini = @($s3 | Where-Object { $giniCol.Count -gt 0 -and $_.Col -eq $giniCol[0].Col -and $hoRows -contains $_.Row })
+        Assert-True ($hdrRow3.Count -ge 1 -and $hoRows.Count -eq 3 -and @($hoP95 | Where-Object { $_.Text -eq '0' -or $_.IsNumber }).Count -eq 0 -and @($hoGini | Where-Object { $_.Text -eq '0' -or $_.IsNumber }).Count -eq 0 -and @($hoP95 | Where-Object { $_.Text -eq '未算出' }).Count -eq 3) "04-#7 [$($bk.Name)] A header-only CSV shows 未算出 for P95 and Gini instead of 0"
+        $s2 = @(Get-RevSheetCells $bk.Path '02_テーブル一覧')
+        $s2Texts = @($s2 | ForEach-Object { $_.Text })
+        Assert-True (@($s2Texts | Where-Object { $_ -match '^表の単純平均 ' }).Count -eq 1 -and @($s2Texts | Where-Object { $_ -match '^セル加重 ' }).Count -eq 1 -and @($s2Texts | Where-Object { $_ -match '^最小 ' }).Count -eq 1 -and ($s2Texts -contains '実Data(KB)') -and @($s2 | Where-Object { $_.Text -eq '未取得' }).Count -ge 4) "04-#3 / 02-#2 [$($bk.Name)] The total row names each operation and CSV-only tables show 未取得 for measured storage"
+        $burstRow = @($s2 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'burst_log' })
+        $burstTexts = if ($burstRow.Count -gt 0) { Get-RevRowTexts $s2 $burstRow[0].Row } else { @() }
+        Assert-True (@($burstTexts | Where-Object { $_ -match 'バースト' }).Count -ge 1) "04-#3 [$($bk.Name)] A time-series burst warning is listed in the table's warning column"
+        $s1 = @(Get-RevSheetCells $bk.Path '01_サマリー')
+        $capTitle = @($s1 | Where-Object { $_.Text -like '1-2. データ容量構成比*' })
+        $heavyRow = @($s1 | Where-Object { $capTitle.Count -gt 0 -and $_.Col -eq 'B' -and $_.Text -eq 'zz_heavy' -and $_.Row -gt $capTitle[0].Row } | Sort-Object Row | Select-Object -First 1)
+        $heavyTexts = if ($heavyRow.Count -gt 0) { @($s1 | Where-Object { $_.Row -eq $heavyRow[0].Row }) } else { @() }
+        $heavyShare = @($heavyTexts | Where-Object { $_.Col -eq 'D' -and $_.IsNumber })
+        Assert-True ($heavyShare.Count -eq 1 -and [double]$heavyShare[0].Text -ge 0.5 -and @($s1 | Where-Object { $_.Text -match '^その他 \(\d+テーブル\)' }).Count -eq 1) "04-#8 [$($bk.Name)] The size doughnut table carries the 11th table that holds half of all bytes (share=$(if ($heavyShare.Count -gt 0) { $heavyShare[0].Text } else { 'n/a' }))"
+        $s8 = @(Get-RevSheetCells $bk.Path '08_性能試験ガイド・警告')
+        Assert-True (@($s8 | Where-Object { $_.Text -match 'JMeter CSV Data Set' }).Count -ge 1) "04-#9 [$($bk.Name)] 08 has the JMeter CSV Data Set candidate section"
+    }
+    $capSheet3 = @(Get-RevSheetCells $capXlsxB '03_カラム分析')
+    $capCodeRow = @($capSheet3 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'code' })
+    $capCodeTexts = if ($capCodeRow.Count -gt 0) { Get-RevRowTexts $capSheet3 $capCodeRow[0].Row } else { @() }
+    Assert-True (($capCodeTexts -contains '20万以上（打切り）') -and -not ($capCodeTexts -contains '200000') -and ($capCodeTexts -contains '未算出')) "04-#3 A capped column shows 20万以上（打切り） and 未算出 instead of the integer 200000"
+
+    # Comparison workbooks: charts, deleted-table section, start-at-zero growth and negative growth colour (04: #4 #6 #9)
+    $cmpB = Join-Path $revDir 'cmp_before'
+    $cmpA = Join-Path $revDir 'cmp_after'
+    Write-RevCsv $cmpB 'orders.csv' @('order_id,amount', '1,10', '2,20', '3,30')
+    Write-RevCsv $cmpA 'orders.csv' @('order_id,amount', '1,10', '2,20', '3,30', '4,40')
+    Write-RevCsv $cmpB 'legacy_temp.csv' @('id,v', '1,a', '2,b')
+    Write-RevCsv $cmpB 'queue.csv' @('id,job')
+    Write-RevCsv $cmpA 'queue.csv' @('id,job', '1,x', '2,y')
+    Write-RevCsv $cmpB 'members.csv' @('member_id,name', '1,a', '2,b', '3,c', '4,d')
+    Write-RevCsv $cmpA 'members.csv' @('member_id,name', '1,a', '2,b')
+    $cmpXlsxB = Join-Path $revDir 'cmp_before.xlsx'; $cmpXlsxA = Join-Path $revDir 'cmp_after.xlsx'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpB -ExcelOutputPath $cmpXlsxB -Engine 'OpenXml'
+    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpA -ExcelOutputPath $cmpXlsxA -Engine 'OpenXml'
+    $cmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($cmpXlsxB, $cmpXlsxA)
+    $cmpOutXml = Join-Path $revDir 'cmp_report_openxml.xlsx'
+    Export-ComparisonToOpenXml -Comparison $cmpRes -OutputPath $cmpOutXml
+    $cmpCharts = @(Get-RevZipNames $cmpOutXml | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
+    $cmpCt = Read-RevZipText $cmpOutXml '[Content_Types].xml'
+    Assert-True ($cmpCharts.Count -ge 3 -and ([regex]::Matches($cmpCt, 'drawingml\.chart\+xml')).Count -eq $cmpCharts.Count) "04-#4 OpenXML comparison workbook declares $($cmpCharts.Count) chart parts (>= 3)"
+    $cmp3 = @(Get-RevSheetCells $cmpOutXml '03_更新のあったテーブル')
+    Assert-True (@($cmp3 | Where-Object { $_.Text -match '削除（テーブル消失）' -and $_.Text -match '一覧' }).Count -eq 1 -and @($cmp3 | Where-Object { $_.Text -eq 'legacy_temp' }).Count -eq 1) "04-#9 OpenXML comparison has a separate 削除（テーブル消失） section for the deleted table"
+    $cmp2 = @(Get-RevSheetCells $cmpOutXml '02_全テーブル比較一覧')
+    $queueRow = @($cmp2 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'queue' })
+    Assert-True ($queueRow.Count -eq 1 -and (Get-RevRowTexts $cmp2 $queueRow[0].Row) -contains '開始前0件') "04-#6 A table that started with 0 rows shows 開始前0件 as its growth rate"
+    $cmp2Xml = Read-RevZipText $cmpOutXml 'xl/worksheets/sheet2.xml'
+    $cmpStyles = Read-RevZipText $cmpOutXml 'xl/styles.xml'
+    $xf50 = @([regex]::Matches(($cmpStyles -split '<cellXfs')[1], '<xf [^>]*>'))[50].Value
+    Assert-True ($cmp2Xml -match '<c r="H\d+" s="50"><v>-0\.5</v>' -and $xf50 -match 'fontId="4"') "04-#9 A negative growth rate keeps its sign and uses the burgundy style in OpenXML"
+
+    # ---- 11.9 DB-backed report and comparison (02: #2 / 01: #9 #25 / 03: #7) ----
+    $rich2 = New-Object AuroraTestMock.RichDirectDbMockServer
+    try {
+        $rich2Cfg = @{
+            ServerName = '127.0.0.1'; Port = $rich2.Port; Database = 'richdb'; UserName = 'tester'; Password = 'pw'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''
+        }
+        $r2Base = Join-Path $revDir 'rich2_base.xlsx'
+        $r2Grown = Join-Path $revDir 'rich2_datalength.xlsx'
+        $r2NullCard = Join-Path $revDir 'rich2_nullcard.xlsx'
+        $rich2.Phase = 'before'
+        $r2Res = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $rich2Cfg -ExcelOutputPath $r2Base -Engine 'OpenXml' -DetailedAnalysis
+        $rich2.MasterDataLength = '65536'
+        $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $rich2Cfg -ExcelOutputPath $r2Grown -Engine 'OpenXml'
+        $rich2.MasterDataLength = '16384'
+        $rich2.NullCardinality = $true
+        $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $rich2Cfg -ExcelOutputPath $r2NullCard -Engine 'OpenXml'
+        $r2s2 = @(Get-RevSheetCells $r2Base '02_テーブル一覧')
+        $dataHdr = @($r2s2 | Where-Object { $_.Row -eq 4 -and $_.Text -eq '実Data(KB)' })
+        $ordersRow = @($r2s2 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'orders' })
+        $ordersData = @($r2s2 | Where-Object { $dataHdr.Count -gt 0 -and $ordersRow.Count -gt 0 -and $_.Row -eq $ordersRow[0].Row -and $_.Col -eq $dataHdr[0].Col })
+        $r2s7 = @(Get-RevSheetCells $r2Base '07_リレーション・ファンアウト')
+        Assert-True ($ordersData.Count -eq 1 -and $ordersData[0].IsNumber -and [double]$ordersData[0].Text -eq 16.0 -and @($r2s7 | Where-Object { $_.Text -eq '宣言' }).Count -ge 1 -and @($r2s7 | Where-Object { $_.Row -eq 4 -and $_.Text -eq '根拠' }).Count -eq 1) "02-#2 DB-backed OpenXML workbook shows measured DATA_LENGTH (16 KB) and the declared FK basis 宣言"
+        $r2s1 = Read-RevZipText $r2Base 'xl/worksheets/sheet1.xml'
+        Assert-True ($r2s1 -match '実測換算ACU' -and $r2s1 -match 'Buffer Pool換算でありCPU使用率ではない' -and $r2s1 -match '推定ACU目安') "04-#5 Measured-size ACU is a separate card labelled as a Buffer Pool conversion (not CPU)"
+        $r2s9 = @(Get-RevSheetCells $r2Base '09_インデックス・統計設定')
+        $cardHdr = @($r2s9 | Where-Object { $_.Row -eq 4 -and $_.Text -match 'カーディナリティ' })
+        Assert-True ($cardHdr.Count -eq 1 -and $cardHdr[0].Col -eq 'L' -and @($r2s9 | Where-Object { $_.Col -eq 'L' -and $_.Text -eq '10' }).Count -ge 1) "02-#2 09 sheet lists index cardinality in column L"
+        $dlCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($r2Base, $r2Grown)
+        $dlMaster = @($dlCmp.AllTables | Where-Object { $_.TableName -eq 'm_master' })[0]
+        Assert-True ($dlMaster.PrimaryStatus -ne '変更なし' -and @($dlCmp.UnchangedTables | Where-Object { $_.TableName -eq 'm_master' }).Count -eq 0) "01-#9 A table whose rows and statistics match but whose DATA_LENGTH grew is not counted as 変更なし ($($dlMaster.PrimaryStatus))"
+        $ncCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($r2NullCard, $r2Base)
+        $ncOrders = @($ncCmp.AllTables | Where-Object { $_.TableName -eq 'orders' })[0]
+        $ncDiffs = @($ncCmp.DbSchemaDiffs | Where-Object { $_.ObjectName -match 'idx_orders_user' })
+        Assert-True ($ncDiffs.Count -eq 0 -and @($ncOrders.ColumnDiffs | Where-Object { $_.BeforeValue -eq '0' -and $_.MetricName -match 'カーディナリティ|濃度' }).Count -eq 0 -and $ncOrders.PrimaryStatus -eq '変更なし') "01-#25 A NULL index CARDINALITY is not compared as a change from 0"
+    }
+    finally { $rich2.Dispose() }
+
+    # ---- 11.10 Refactoring equivalence (02-#6): the split FinalizeColumn reproduces the pre-split engine ----
+    # Golden lines were produced by the engine before FinalizeColumn was split, on this fixture (which none of the
+    # behaviour fixes touch). The 10-bin histogram is the one intended change and is not part of the lines.
+    $eqDir = Join-Path $revDir 'equivalence'
+    New-Item -ItemType Directory -Path $eqDir -Force | Out-Null
+    $eqUsers = New-Object System.Collections.Generic.List[string]
+    $eqUsers.Add('user_id,name,plan,score,signup_at,region')
+    $eqPlans = @('FREE', 'STANDARD', 'PRO', 'ENTERPRISE')
+    $eqRegions = @('tokyo', 'osaka', 'nagoya', 'fukuoka', 'sapporo', 'sendai')
+    for ($i = 1; $i -le 800; $i++) {
+        $eqUsers.Add(('{0},user_{0},{1},{2},2026-{3:00}-{4:00} {5:00}:{6:00}:00,{7}' -f $i, $eqPlans[($i * 7) % 4], (($i * 37) % 997), (($i % 12) + 1), (($i % 28) + 1), ($i % 24), (($i * 13) % 60), $eqRegions[($i * 5) % 6]))
+    }
+    [IO.File]::WriteAllLines((Join-Path $eqDir 'users.csv'), $eqUsers, $revUtf8)
+    $eqOrders = New-Object System.Collections.Generic.List[string]
+    $eqOrders.Add('order_id,user_id,amount,status,ordered_at,note')
+    $eqStatus = @('PAID', 'PENDING', 'CANCELLED', 'REFUNDED', 'SHIPPED')
+    for ($i = 1; $i -le 3000; $i++) {
+        $uid = if ($i % 50 -eq 0) { 9000 + $i } else { (($i * 31) % 800) + 1 }
+        $note = if ($i % 9 -eq 0) { '' } else { 'n' + (($i * 17) % 211) }
+        $eqOrders.Add(('{0},{1},{2},{3},2026-{4:00}-{5:00} {6:00}:{7:00}:00,{8}' -f $i, $uid, ((($i * 7919) % 50000) - 300), $eqStatus[($i * 3) % 5], (($i % 12) + 1), (($i % 28) + 1), (($i * 7) % 24), ($i % 60), $note))
+    }
+    [IO.File]::WriteAllLines((Join-Path $eqDir 'orders.csv'), $eqOrders, $revUtf8)
+    $eqItems = New-Object System.Collections.Generic.List[string]
+    $eqItems.Add('item_id,order_id,sku,qty,price')
+    for ($i = 1; $i -le 6000; $i++) {
+        $eqItems.Add(('{0},{1},SKU-{2:0000},{3},{4}.{5:00}' -f $i, ((($i * 13) % 3000) + 1), (($i * 101) % 640), (($i % 9) + 1), ((($i * 53) % 900) + 10), ($i % 100)))
+    }
+    [IO.File]::WriteAllLines((Join-Path $eqDir 'order_items.csv'), $eqItems, $revUtf8)
+    $eqAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($eqDir)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $eqLines = New-Object System.Collections.Generic.List[string]
+    foreach ($t in ($eqAn.Tables | Sort-Object TableName)) {
+        $eqLines.Add(('T|{0}|rows={1}|bytes={2}|inno={3}|pages={4}|minRow={5}|avgRow={6}|maxRow={7}|nullRate={8}|card={9}|role={10}|pks={11}' -f $t.TableName, $t.RowCount, $t.FileSizeBytes, $t.EstInnoDbBytes, $t.EstInnoDbPages, $t.MinRowBytes, $t.AvgRowBytes.ToString('R', $inv), $t.MaxRowBytes, $t.AvgNullRate.ToString('R', $inv), $t.AvgCardinalityRate.ToString('R', $inv), $t.InferredRole, $t.CandidatePks))
+        foreach ($c in $t.Columns) {
+            $f = @(
+                $c.InferredType, $c.TotalRows, $c.NonNullCount, $c.NullCount, $c.DistinctCount, $c.CardinalityRate.ToString('R', $inv), $c.IsCandidatePk, $c.KeyRole,
+                $c.MinByteLen, $c.AvgByteLen.ToString('R', $inv), $c.P95ByteLen, $c.MaxByteLen, $c.MinCharLen, $c.MaxCharLen,
+                $c.Top1Value, $c.Top1Count, $c.Top1Share.ToString('R', $inv), $c.Top3Share.ToString('R', $inv), $c.Top5Share.ToString('R', $inv),
+                $c.GiniCoefficient.ToString('R', $inv), $c.NormalizedEntropy.ToString('R', $inv), $c.SkewRisk, $c.IsCategorical,
+                $c.NumMin.ToString('R', $inv), $c.NumMax.ToString('R', $inv), $c.NumMean.ToString('R', $inv), $c.NumMedian.ToString('R', $inv), $c.NumP25.ToString('R', $inv), $c.NumP75.ToString('R', $inv), $c.NumP95.ToString('R', $inv), $c.NumP99.ToString('R', $inv), $c.NumStdDev.ToString('R', $inv), $c.NumSum.ToString('R', $inv),
+                $c.ZeroRate.ToString('R', $inv), $c.NegativeRate.ToString('R', $inv), $c.OutlierRate.ToString('R', $inv), $c.OutlierCount,
+                $(if ($c.MinDate) { $c.MinDate.ToString('s') } else { '-' }), $(if ($c.MaxDate) { $c.MaxDate.ToString('s') } else { '-' }), $c.DateSpanDays.ToString('R', $inv), $c.AvgPerDay.ToString('R', $inv), $c.PeakDay, $c.PeakDayCount,
+                (($c.TopValues | ForEach-Object { '{0}={1}' -f $_.Value, $_.Count }) -join ';')
+            )
+            $eqLines.Add(('C|{0}.{1}|{2}' -f $t.TableName, $c.ColumnName, ($f -join '|')))
+        }
+    }
+    foreach ($r in ($eqAn.Relationships | Sort-Object ParentTable, ChildTable, ChildColumn)) {
+        $eqLines.Add(('R|{0}.{1}->{2}.{3}|parents={4}|child={5}|match={6}|orphans={7}|avg={8}|p95={9}|max={10}' -f $r.ParentTable, $r.ParentColumn, $r.ChildTable, $r.ChildColumn, $r.ParentDistinctCount, $r.ChildNonNullRows, $r.MatchRate.ToString('R', $inv), $r.OrphanRows, $r.FanOutAvg.ToString('R', $inv), $r.FanOutP95.ToString('R', $inv), $r.FanOutMax))
+    }
+    $eqLines.Add(('A|tables={0}|rows={1}|cols={2}|bytes={3}|inno={4}|nullRate={5}|acu={6}|warnings={7}' -f $eqAn.TableCount, $eqAn.TotalRows, $eqAn.TotalColumns, $eqAn.TotalFileBytes, $eqAn.TotalEstInnoDbBytes, $eqAn.OverallAvgNullRate.ToString('R', $inv), $eqAn.EstMinAcuCurrent, $eqAn.TotalWarningCount))
+    $eqGolden = @'
+T|order_items|rows=6000|bytes=170100|inno=409600|pages=25|minRow=17|avgRow=22.344666666666665|maxRow=23|nullRate=0|card=0.35163333333333335|role=中間・関連テーブル|pks=item_id
+C|order_items.item_id|整数 (Integer)|6000|6000|0|6000|1|True|PK/UK候補|1|3.8155|4|4|1|4|1|1|0.00016666666666666666|0.0005|0.00083333333333333328|0|1.0000000000000508|正常|False|1|6000|3000.5|3000.5|1500.75|4500.25|5700.05|5940.01|1732.1951391226105|18003000|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
+C|order_items.order_id|整数 (Integer)|6000|6000|0|3000|0.5|False|FK候補|1|3.631|4|4|1|4|1|2|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.4999999999975|1500.5|750.75|2250.25|2850.05|2970.01|866.09753347390517|9003000|0|0|0|0|-|-|0|0||0|1=2;10=2;100=2;1000=2;1001=2;1002=2;1003=2;1004=2;1005=2;1006=2;1007=2;1008=2;1009=2;101=2;1010=2;1011=2;1012=2;1013=2;1014=2;1015=2
+C|order_items.sku|文字列 (VARCHAR)|6000|6000|0|640|0.10666666666666667|False|一般|8|8|8|8|8|8|SKU-0022|10|0.0016666666666666668|0.005|0.0083333333333333332|0.025000000000000133|0.99979536976633265|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|SKU-0022=10;SKU-0023=10;SKU-0024=10;SKU-0025=10;SKU-0026=10;SKU-0027=10;SKU-0028=10;SKU-0029=10;SKU-0030=10;SKU-0031=10;SKU-0032=10;SKU-0033=10;SKU-0055=10;SKU-0056=10;SKU-0057=10;SKU-0058=10;SKU-0059=10;SKU-0060=10;SKU-0061=10;SKU-0062=10
+C|order_items.qty|整数 (Integer)|6000|6000|0|9|0.0015|False|カテゴリ区分|1|1|1|1|1|1|2|667|0.11116666666666666|0.3335|0.55583333333333329|0.00033333333333329662|0.99999988620111924|正常|True|1|9|4.9995000000000012|5|3|7|9|9|2.5815261241214662|29997|0|0|0|0|-|-|0|0||0|2=667;3=667;4=667;5=667;6=667;7=667;1=666;8=666;9=666
+C|order_items.price|小数 (Decimal/Float)|6000|6000|0|900|0.15|False|一般|5|5.8981666666666666|6|6|5|6|11.17|7|0.0011666666666666668|0.0035000000000000005|0.0058333333333333336|0.033333333333333437|0.99962587290065952|正常|False|10|909.83|458.9450000000005|458.16|234.08|683.41|864.18|899.14170000000024|259.84305082140747|2753670|0|0|0|0|-|-|0|0||0|11.17=7;116.02=7;117.19=7;118.36=7;119.53=7;12.34=7;120.70=7;121.87=7;122.04=7;123.21=7;124.38=7;125.55=7;126.72=7;127.89=7;128.06=7;129.23=7;13.51=7;130.40=7;131.57=7;132.74=7
+T|orders|rows=3000|bytes=142231|inno=278528|pages=17|minRow=32|avgRow=40.394333333333336|maxRow=44|nullRate=0.0185|card=0.44035251843519552|role=中間・関連テーブル|pks=order_id
+C|orders.order_id|整数 (Integer)|3000|3000|0|3000|1|True|PK/UK候補|1|3.631|4|4|1|4|1|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.0499999999997|2970.0099999999998|866.16972932560975|4501500|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
+C|orders.user_id|整数 (Integer)|3000|3000|0|844|0.28133333333333332|False|FK候補|1|2.9013333333333335|3|5|1|5|10|4|0.0013333333333333333|0.004|0.0066666666666666662|0.096606635071089908|0.99495889790712289|正常|False|2|12000|602.54666666666458|408|203.75|613|776.04999999999973|10500.499999999989|1441.3090988617632|1807640|0|0|0.02|60|-|-|0|0||0|10=4;100=4;102=4;103=4;104=4;105=4;106=4;108=4;109=4;11=4;110=4;111=4;112=4;115=4;116=4;117=4;118=4;12=4;121=4;122=4
+C|orders.amount|整数 (Integer)|3000|3000|0|3000|1|False|一般|2|4.769333333333333|5|5|2|5|-102|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|-283|49686|24692.833333333285|24684.5|12193.75|37192.25|47200.7|49174.17|14436.888517113872|74078500|0|0.006|0|0|-|-|0|0||0|-102=1;-116=1;-133=1;-150=1;-167=1;-184=1;-20=1;-201=1;-215=1;-232=1;-249=1;-266=1;-283=1;-3=1;-34=1;-51=1;-68=1;-85=1;10009=1;1001=1
+C|orders.status|文字列 (VARCHAR)|3000|3000|0|5|0.0016666666666666668|False|カテゴリ区分|4|7|9|9|4|9|CANCELLED|600|0.2|0.60000000000000009|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|CANCELLED=600;PAID=600;PENDING=600;REFUNDED=600;SHIPPED=600
+C|orders.ordered_at|日時 (DateTime)|3000|3000|0|840|0.28|False|日時軸|19|19|19|19|19|19|2026-01-01 00:36:00|4|0.0013333333333333333|0.004|0.0066666666666666662|0.0685714285714285|0.99855004359145461|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:00:00|2026-12-28T17:59:00|361.74930555555557|35.714285714285715|2026-02-02|36|2026-01-01 00:36:00=4;2026-01-01 00:48:00=4;2026-01-01 12:00:00=4;2026-01-01 12:12:00=4;2026-01-01 12:24:00=4;2026-01-05 00:00:00=4;2026-01-05 00:12:00=4;2026-01-05 00:24:00=4;2026-01-05 12:00:00=4;2026-01-05 12:36:00=4;2026-01-05 12:48:00=4;2026-01-09 00:00:00=4;2026-01-09 00:36:00=4;2026-01-09 00:48:00=4;2026-01-09 12:12:00=4;2026-01-09 12:24:00=4;2026-01-09 12:36:00=4;2026-01-13 00:12:00=4;2026-01-13 00:24:00=4;2026-01-13 00:36:00=4
+C|orders.note|文字列 (VARCHAR)|3000|2667|333|211|0.0791151106111736|False|一般|2|3.4788151481064866|4|4|2|4|n10|14|0.0052493438320209973|0.015748031496062992|0.026246719160104987|0.024629622718961075|0.99978328124432425|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|n10=14;n105=14;n115=14;n136=14;n146=14;n163=14;n173=14;n20=14;n204=14;n30=14;n47=14;n51=14;n68=14;n78=14;n88=14;n0=13;n100=13;n102=13;n104=13;n109=13
+T|users|rows=800|bytes=41535|inno=81920|pages=5|minRow=37|avgRow=44.86625|maxRow=50|nullRate=0|card=0.66875000000000007|role=トランザクション系|pks=user_id
+C|users.user_id|整数 (Integer)|800|800|0|800|1|True|PK/UK候補|1|2.865|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|800|400.5|400.5|200.75|600.25|760.05|792.01|231.08440016582685|320400|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;101=1;102=1;103=1;104=1;105=1;106=1;107=1;108=1;109=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1
+C|users.name|文字列 (VARCHAR)|800|800|0|800|1|False|一般|6|7.865|8|8|6|8|user_1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|user_1=1;user_10=1;user_100=1;user_101=1;user_102=1;user_103=1;user_104=1;user_105=1;user_106=1;user_107=1;user_108=1;user_109=1;user_11=1;user_110=1;user_111=1;user_112=1;user_113=1;user_114=1;user_115=1;user_116=1
+C|users.plan|文字列 (VARCHAR)|800|800|0|4|0.005|False|カテゴリ区分|3|6.25|10|10|3|10|ENTERPRISE|200|0.25|0.75|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|ENTERPRISE=200;FREE=200;PRO=200;STANDARD=200
+C|users.score|整数 (Integer)|800|800|0|800|1|False|一般|1|2.885|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|996|492.85625000000005|491.5|242.75|741.25|941.05|981.01|286.90571045956096|394285|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;102=1;104=1;106=1;108=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1;117=1;118=1;119=1;12=1;120=1
+C|users.signup_at|日時 (DateTime)|800|800|0|800|1|False|日時軸|19|19|19|19|19|19|2026-01-01 00:12:00|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:12:00|2026-12-28T23:59:00|361.99097222222218|9.5238095238095237|2026-02-02|10|2026-01-01 00:12:00=1;2026-01-01 00:24:00=1;2026-01-01 00:36:00=1;2026-01-01 00:48:00=1;2026-01-01 12:00:00=1;2026-01-01 12:12:00=1;2026-01-01 12:24:00=1;2026-01-01 12:36:00=1;2026-01-01 12:48:00=1;2026-01-05 00:00:00=1;2026-01-05 00:12:00=1;2026-01-05 00:24:00=1;2026-01-05 00:36:00=1;2026-01-05 12:00:00=1;2026-01-05 12:12:00=1;2026-01-05 12:24:00=1;2026-01-05 12:36:00=1;2026-01-05 12:48:00=1;2026-01-09 00:00:00=1;2026-01-09 00:12:00=1
+C|users.region|文字列 (VARCHAR)|800|800|0|6|0.0075|False|カテゴリ区分|5|6.00125|7|7|5|7|sapporo|134|0.1675|0.50125|0.83375|0.0016666666666664831|0.99999651470453688|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|sapporo=134;sendai=134;fukuoka=133;nagoya=133;osaka=133;tokyo=133
+R|orders.order_id->order_items.order_id|parents=3000|child=6000|match=1|orphans=0|avg=2|p95=2|max=2
+R|users.user_id->orders.user_id|parents=800|child=3000|match=0.98|orphans=60|avg=3.75|p95=4|max=4
+A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.0063068181818181817|acu=0.5|warnings=1
+'@ -split "`r?`n"
+    $eqMismatch = @(for ($i = 0; $i -lt [Math]::Max($eqGolden.Count, $eqLines.Count); $i++) {
+        $g = if ($i -lt $eqGolden.Count) { $eqGolden[$i] } else { '<none>' }
+        $a = if ($i -lt $eqLines.Count) { $eqLines[$i] } else { '<none>' }
+        if ($g -cne $a) { "line $($i + 1): expected [$g] actual [$a]" }
+    })
+    Assert-True ($eqMismatch.Count -eq 0) "02-#6 / 03 After splitting FinalizeColumn and the optimisations, counts, Gini, Top-N, percentiles, dates and relationships equal the pre-split engine ($($eqLines.Count) lines)"
+    if ($eqMismatch.Count -gt 0) { $eqMismatch | Select-Object -First 5 | ForEach-Object { Write-Host "    $_" -ForegroundColor Red } }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
     Write-Host "VERIFICATION SUMMARY: PASS = $passCount, FAIL = $failCount" -ForegroundColor $(if ($failCount -eq 0) { 'Green' } else { 'Red' })
