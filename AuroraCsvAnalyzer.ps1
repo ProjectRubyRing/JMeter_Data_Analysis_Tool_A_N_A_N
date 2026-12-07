@@ -19191,7 +19191,9 @@ function Get-ComparisonWorkbookData {
     $s1Rows = New-Object System.Collections.Generic.List[object[]]
     foreach ($bd in $bucketDefs) {
         $stName = $bd.Status
-        $matched = if ($byStatus.ContainsKey($stName)) { $byStatus[$stName] } else { $null }
+        # Assign inside the branch so PowerShell's pipeline does not unroll a 1-item List[object] under StrictMode.
+        $matched = $null
+        if ($byStatus.ContainsKey($stName)) { $matched = $byStatus[$stName] }
         $mCnt = if ($null -ne $matched) { $matched.Count } else { 0 }
         $bR = 0L; $aR = 0L; $dR = 0L; $dS = 0.0; $dI = 0.0; $dc = 0
         if ($null -ne $matched) {
@@ -19401,7 +19403,13 @@ function Invoke-ComColumnRuns {
         $j = $i + 1
         while ($j -lt $n -and $Keys[$j] -eq $k) { $j++ }
         if (-not [string]::IsNullOrEmpty($k) -and $ApplyByKey.ContainsKey($k)) {
-            $rng = if ($j - $i -eq 1) { $Sheet.Cells.Item($StartRow + $i, $Col) } else { $Sheet.Range($Sheet.Cells.Item($StartRow + $i, $Col), $Sheet.Cells.Item($StartRow + $j - 1, $Col)) }
+            # Assign inside each branch so PowerShell's pipeline does not enumerate Excel Range (IEnumerable) into Object[].
+            if ($j - $i -eq 1) {
+                $rng = $Sheet.Cells.Item($StartRow + $i, $Col)
+            }
+            else {
+                $rng = $Sheet.Range($Sheet.Cells.Item($StartRow + $i, $Col), $Sheet.Cells.Item($StartRow + $j - 1, $Col))
+            }
             & $ApplyByKey[$k] $rng
         }
         $i = $j

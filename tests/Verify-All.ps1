@@ -3612,6 +3612,103 @@ namespace AuroraTestMock
     $emptyCharts = @(Get-RevZipNames $emptyCmpXml | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
     Assert-True ($emptyCharts.Count -eq 0) "04-#4 Empty 0-table OpenXML comparison emits 0 chart parts (no empty doughnut chart)"
 
+    # Regression: PowerShell if-expression assignment unrolls IEnumerable values (Excel COM Range -> Object[], 1-item List -> scalar)
+    $edgeData = Get-ComparisonWorkbookData -Comparison $edgeCmp
+    $edgeUnchCnt = -1
+    foreach ($s1r in $edgeData.S1Rows) {
+        if ($s1r[0] -eq '変更なし') { $edgeUnchCnt = [int]$s1r[1] }
+    }
+    Assert-True ($edgeUnchCnt -eq 1) "Get-ComparisonWorkbookData preserves single-item status bucket count under StrictMode"
+
+    if (-not ('AuroraTestMock.FakeComSheet' -as [type])) {
+        $fakeComRangeCs = @'
+using System.Collections;
+
+namespace AuroraTestMock
+{
+    public class FakeComFont
+    {
+        public int Color { get; set; }
+        public bool Bold { get; set; }
+    }
+
+    public class FakeComInterior
+    {
+        public int Color { get; set; }
+    }
+
+    public class FakeComRange : IEnumerable
+    {
+        private readonly FakeComSheet _sheet;
+        public int Row1 { get; private set; }
+        public int Row2 { get; private set; }
+        public int Col { get; private set; }
+        public FakeComFont Font { get; private set; }
+        public FakeComInterior Interior { get; private set; }
+
+        public FakeComRange(FakeComSheet sheet, int row1, int row2, int col)
+        {
+            _sheet = sheet;
+            Row1 = row1;
+            Row2 = row2;
+            Col = col;
+            Font = new FakeComFont();
+            Interior = new FakeComInterior();
+        }
+
+        public IEnumerator GetEnumerator()
+        {
+            _sheet.EnumerateCalls++;
+            for (int r = Row1; r <= Row2; r++)
+            {
+                yield return new FakeComRange(_sheet, r, r, Col);
+            }
+        }
+    }
+
+    public class FakeComCells
+    {
+        private readonly FakeComSheet _sheet;
+        public FakeComCells(FakeComSheet sheet) { _sheet = sheet; }
+        public FakeComRange Item(int row, int col) { return new FakeComRange(_sheet, row, row, col); }
+    }
+
+    public class FakeComSheet
+    {
+        public int EnumerateCalls { get; set; }
+        public int MultiRangeCalls { get; set; }
+        public FakeComCells Cells { get; private set; }
+        public FakeComSheet() { Cells = new FakeComCells(this); }
+        public FakeComRange Range(FakeComRange c1, FakeComRange c2)
+        {
+            MultiRangeCalls++;
+            return new FakeComRange(this, c1.Row1, c2.Row2, c1.Col);
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $fakeComRangeCs
+    }
+    $fakeSheet = New-Object AuroraTestMock.FakeComSheet
+    $appliedRuns = New-Object System.Collections.Generic.List[object]
+    $testWarnOle = ConvertTo-ExcelOleColor '#800020'
+    $testNavyOle = ConvertTo-ExcelOleColor '#1A2B4C'
+    $testMutedOle = ConvertTo-ExcelOleColor '#595959'
+    $testBgOle = ConvertTo-ExcelOleColor '#F5F5F5'
+    Invoke-ComColumnRuns -Sheet $fakeSheet -StartRow 5 -Col 3 -Keys @('del', 'del', '', 'add', 'muted', 'muted', 'muted') -ApplyByKey @{
+        del   = { param($r) $r.Font.Color = $testWarnOle; $r.Font.Bold = $true; $r.Interior.Color = $testBgOle; $appliedRuns.Add($r) }
+        add   = { param($r) $r.Font.Color = $testNavyOle; $r.Font.Bold = $true; $appliedRuns.Add($r) }
+        muted = { param($r) $r.Font.Color = $testMutedOle; $appliedRuns.Add($r) }
+    }
+    Assert-True (
+        $fakeSheet.EnumerateCalls -eq 0 -and
+        $fakeSheet.MultiRangeCalls -eq 2 -and
+        $appliedRuns.Count -eq 3 -and
+        $appliedRuns[0].Row1 -eq 5 -and $appliedRuns[0].Row2 -eq 6 -and $appliedRuns[0].Col -eq 3 -and $appliedRuns[0].Font.Color -eq $testWarnOle -and $appliedRuns[0].Font.Bold -and $appliedRuns[0].Interior.Color -eq $testBgOle -and
+        $appliedRuns[1].Row1 -eq 8 -and $appliedRuns[1].Row2 -eq 8 -and $appliedRuns[1].Col -eq 3 -and $appliedRuns[1].Font.Color -eq $testNavyOle -and $appliedRuns[1].Font.Bold -and
+        $appliedRuns[2].Row1 -eq 9 -and $appliedRuns[2].Row2 -eq 11 -and $appliedRuns[2].Col -eq 3 -and $appliedRuns[2].Font.Color -eq $testMutedOle -and -not $appliedRuns[2].Font.Bold
+    ) "Invoke-ComColumnRuns preserves IEnumerable Range objects on multi-row runs without unrolling (no .Font.Color assignment failure)"
+
     # ---- 11.9 DB-backed report and comparison (02: #2 / 01: #9 #25 / 03: #7) ----
     $rich2 = New-Object AuroraTestMock.RichDirectDbMockServer
     try {
