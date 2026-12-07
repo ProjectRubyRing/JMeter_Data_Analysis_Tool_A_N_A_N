@@ -18170,40 +18170,6 @@ function New-OxChart {
     return $spec
 }
 
-function Get-OoxmlChartPlan {
-    param([object[]]$SheetCharts = @())
-    $plan = New-Object System.Collections.Generic.List[object]
-    $drawingNo = 0
-    $chartNo = 0
-    foreach ($entry in $SheetCharts) {
-        $charts = @($entry | Where-Object { $null -ne $_ })
-        if ($charts.Count -eq 0) { $plan.Add($null); continue }
-        $drawingNo++
-        $numbers = New-Object System.Collections.Generic.List[int]
-        foreach ($c in $charts) { $chartNo++; $numbers.Add($chartNo) }
-        $plan.Add(@{ Drawing = $drawingNo; Charts = [AuroraAnalyzer.OxChartSpec[]]$charts; ChartNumbers = $numbers.ToArray() })
-    }
-    return , $plan.ToArray()
-}
-
-function Get-OoxmlChartContentTypes {
-    param([object[]]$Plan = @())
-    $sb = New-Object System.Text.StringBuilder
-    foreach ($item in $Plan) {
-        if ($null -eq $item) { continue }
-        [void]$sb.Append('<Override PartName="/xl/drawings/drawing' + $item.Drawing + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
-        foreach ($n in $item.ChartNumbers) {
-            [void]$sb.Append('<Override PartName="/xl/charts/chart' + $n + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>')
-        }
-    }
-    return $sb.ToString()
-}
-
-# <drawing> is the last child the worksheets of this tool use, so it goes right before </worksheet>.
-function Add-OoxmlDrawingReference([string]$SheetXml) {
-    return $SheetXml.Replace('</worksheet>', '<drawing r:id="rIdDrw1"/></worksheet>')
-}
-
 function Write-OoxmlChartParts {
     param([Parameter(Mandatory = $true)][scriptblock]$AddEntry, [int]$SheetNumber, [Parameter(Mandatory = $true)]$PlanItem)
     $relsHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -20265,586 +20231,25 @@ function Export-ComparisonToOpenXml {
     }
 
     function ColLetterCmp([int]$colIndex1Based) {
-        $dividend = $colIndex1Based
-        $colName = ''
-        while ($dividend -gt 0) {
-            $modulo = ($dividend - 1) % 26
-            $colName = [char](65 + $modulo) + $colName
-            $dividend = [int][Math]::Floor(($dividend - $modulo) / 26)
-        }
-        return $colName
-    }
-
-    function Build-CmpSheetXml {
-        param(
-            [string]$Title,
-            [string]$Subtitle,
-            [string[]]$Headers,
-            [object[]]$Rows,
-            [double[]]$ColWidths,
-            [hashtable]$NumColStyles = @{},
-            [int]$StatusCol = 0,
-            [int]$AlertCol = 0,
-            [int[]]$SignedDeltaCols = @(),
-            [int[]]$CenterCols = @(),
-            [int[]]$WrapCols = @(),
-            [object[]]$TotalRowValues = $null,
-            [hashtable]$TotalColStyles = @{},
-            # Further tables below the main one. Each: Key, Title, Headers, Rows, NumColStyles, StatusCol, AlertCol,
-            # SignedDeltaCols, CenterCols, WrapCols, MinRows (rows kept free for a chart).
-            [object[]]$Sections = @(),
-            # Receives the row positions of every table ('main' and each section key) for chart ranges.
-            [hashtable]$Layout = $null
-        )
-
-        # Style ID mapping (strictly neutral monotone backgrounds; paired White / #F7F7F7 for clean zebra rows):
-        # 0: Default | 1: Banner Title (#FFF on #1A2B4C) | 2: Subtitle (#333 on #F2F2F2 + Navy bottom) | 3: Table Header (#FFF bold on #1A2B4C)
-        # 4/5: Text Left (White / #F7F7F7)
-        # 6/7: Int #,##0 (White / #F7F7F7)
-        # 8/9: Dec2 #,##0.00 (White / #F7F7F7)
-        # 10/11: Pct 0.0% (White / #F7F7F7)
-        # 12/13: Dec1 #,##0.0 (White / #F7F7F7)
-        # 14/15: Signed Int Navy bold (White / #F7F7F7)
-        # 16/17: Signed Dec2 Navy bold (White / #F7F7F7)
-        # 18/19: Signed Dec1 Navy bold (White / #F7F7F7)
-        # 20/21: Signed Pct DarkGray (White / #F7F7F7)
-        # 22/23: Text Wrap Left (White / #F7F7F7)
-        # 24/25: Text Center (White / #F7F7F7)
-        # 26: Alert / Warning text center wrap (#800020 bold on #F5F5F5)
-        # 27: Status Added (#1A2B4C bold on #F2F2F2)
-        # 28: Status Updated (#333333 bold on #F2F2F2)
-        # 29/30: Muted Center (#595959 on White / #F7F7F7)
-        # 31: Burgundy Signed Int (#800020 bold on #F5F5F5)
-        # 32: Burgundy Signed Dec2 (#800020 bold on #F5F5F5)
-        # 33: Burgundy Signed Dec1 (#800020 bold on #F5F5F5)
-        # 34: Total Text (#1A2B4C bold on #EAEAEA)
-        # 35: Total Int | 36: Total Signed Int | 37: Total Dec2 | 38: Total Signed Dec2 | 39: Total Dec1 | 40: Total Signed Dec1 | 41: Total Pct
-        # 42: Total Burgundy Signed Int | 43: Total Burgundy Signed Dec2 | 44: Total Burgundy Signed Dec1 | 45: Total Burgundy Pct
-        # 46: Alert text left wrap (#800020 bold on #F5F5F5)
-        # 50: Burgundy Signed Pct (#800020 bold on #F5F5F5): a negative growth rate
-
-        $sb = New-Object System.Text.StringBuilder 32768
-        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-        [void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
-        [void]$sb.Append('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
-        [void]$sb.Append('<sheetViews><sheetView showGridLines="0" workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
-        [void]$sb.Append('<sheetFormatPr defaultRowHeight="22"/>')
-        [void]$sb.Append('<cols>')
-        for ($i = 0; $i -lt $ColWidths.Count; $i++) {
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<col min="{0}" max="{0}" width="{1}" customWidth="1"/>', ($i + 1), $ColWidths[$i])
-        }
-        [void]$sb.Append('</cols><sheetData>')
-
-        $endL = ColLetterCmp $Headers.Count
-        [void]$sb.Append('<row r="1" ht="32" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A1" t="inlineStr" s="1"><is><t>{0}</t></is></c>', (XmlEscCmp $Title))
-        for ($c = 1; $c -lt $Headers.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}1" s="1"/>', (ColLetterCmp ($c + 1))) }
-        [void]$sb.Append('</row>')
-
-        [void]$sb.Append('<row r="2" ht="22" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A2" t="inlineStr" s="2"><is><t>{0}</t></is></c>', (XmlEscCmp $Subtitle))
-        for ($c = 1; $c -lt $Headers.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}2" s="2"/>', (ColLetterCmp ($c + 1))) }
-        [void]$sb.Append('</row>')
-        [void]$sb.Append('<row r="3" ht="10" customHeight="1"/>')
-
-        $merges = New-Object System.Collections.Generic.List[string]
-        $merges.Add("A1:${endL}1")
-        $merges.Add("A2:${endL}2")
-
-        function Add-CmpHeaderRow([int]$RowNum, [string[]]$Hdrs) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="28" customHeight="1">', $RowNum)
-            for ($c = 0; $c -lt $Hdrs.Count; $c++) {
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="3"><is><t>{2}</t></is></c>', (ColLetterCmp ($c + 1)), $RowNum, (XmlEscCmp $Hdrs[$c]))
-            }
-            [void]$sb.Append('</row>')
-        }
-
-        # Writes the data rows of one table and returns the next free row number.
-        function Add-CmpTableRows([int]$StartRow, [int]$ColCount, [object[]]$TRows, [hashtable]$TNum, [int]$TStatus, [int]$TAlert, [int[]]$TSigned, [int[]]$TCenter, [int[]]$TWrap) {
-            $rNum = $StartRow
-            if ($TRows.Count -eq 0) {
-                $lastL = ColLetterCmp $ColCount
-                [void]$sb.AppendFormat('<row r="{0}" ht="24" customHeight="1">', $rNum)
-                [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="29"><is><t>該当データなし</t></is></c>', $rNum)
-                for ($c = 1; $c -lt $ColCount; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="29"/>', (ColLetterCmp ($c + 1)), $rNum) }
-                [void]$sb.Append('</row>')
-                if ($ColCount -gt 1) { $merges.Add("A${rNum}:${lastL}${rNum}") }
-                return ($rNum + 1)
-            }
-            for ($r = 0; $r -lt $TRows.Count; $r++) {
-                if (($r % 32) -eq 0) {
-                    if ($null -ne $PumpCallback) { & $PumpCallback }
-                    if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
-                }
-                $rowVals = $TRows[$r]
-                $isZebra = (($r % 2) -eq 1)
-                $ht = 22.0
-                if ($TWrap.Count -gt 0) {
-                    $wTexts = New-Object System.Collections.Generic.List[string]
-                    $wWidths = New-Object System.Collections.Generic.List[double]
-                    foreach ($wc in $TWrap) {
-                        $wTexts.Add([string]$rowVals[$wc - 1])
-                        $wWidths.Add($(if (($wc - 1) -lt $ColWidths.Count) { [double]$ColWidths[$wc - 1] } else { 26.0 }))
-                    }
-                    $ht = Get-EstimatedRowHeight -Texts $wTexts.ToArray() -ColWidths $wWidths.ToArray() -MinHeight 22.0 -MaxHeight 110.0
-                }
-                [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<row r="{0}" ht="{1:0.#}" customHeight="1">', $rNum, $ht)
-
-                for ($c = 0; $c -lt $ColCount; $c++) {
-                    $ref = (ColLetterCmp ($c + 1)) + $rNum
-                    $v = $rowVals[$c]
-                    $col1 = $c + 1
-
-                    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                        $dv = [double]$v
-                        $baseSt = if ($TNum.ContainsKey($col1)) { [int]$TNum[$col1] } else { 4 }
-                        $st = if ($isZebra) { $baseSt + 1 } else { $baseSt }
-                        if ($baseSt -eq 20 -and $dv -lt -1e-9) {
-                            # A negative growth rate is burgundy; the value keeps its sign.
-                            $st = 50
-                        }
-                        elseif ($TSigned -contains $col1) {
-                            if ($dv -lt -1e-9) {
-                                if ($baseSt -eq 14) { $st = 31 }
-                                elseif ($baseSt -eq 16) { $st = 32 }
-                                elseif ($baseSt -eq 18) { $st = 33 }
-                            }
-                            elseif ([Math]::Abs($dv) -le 1e-9) {
-                                if ($baseSt -eq 14) { $st = if ($isZebra) { 7 } else { 6 } }
-                                elseif ($baseSt -eq 16) { $st = if ($isZebra) { 9 } else { 8 } }
-                                elseif ($baseSt -eq 18) { $st = if ($isZebra) { 13 } else { 12 } }
-                            }
-                        }
-                        [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                    }
-                    else {
-                        $sv = [string]$v
-                        $st = if ($TWrap -contains $col1) { if ($isZebra) { 23 } else { 22 } } elseif ($TCenter -contains $col1) { if ($isZebra) { 25 } else { 24 } } else { if ($isZebra) { 5 } else { 4 } }
-                        if ($col1 -eq $TStatus) {
-                            $isZeroSummaryBucket = ($TStatus -eq 1 -and $rowVals.Count -gt 1 -and ($rowVals[1] -is [double]) -and [double]$rowVals[1] -eq 0.0)
-                            if ($isZeroSummaryBucket) { $st = if ($isZebra) { 30 } else { 29 } }
-                            elseif ($sv -match '(削除|減少)') { $st = 26 }
-                            elseif ($sv -match '(追加|新規)') { $st = 27 }
-                            elseif ($sv -match '更新|変更あり') { $st = 28 }
-                            elseif ($sv -match '変更なし') { $st = if ($isZebra) { 30 } else { 29 } }
-                        }
-                        elseif ($col1 -eq $TAlert -and (Test-WarningCellText -Text $sv)) {
-                            $st = if ($TCenter -contains $col1) { 26 } else { 46 }
-                        }
-                        elseif ($col1 -eq $TAlert -and $sv -eq '通常') {
-                            $st = if ($isZebra) { 30 } else { 29 }
-                        }
-                        [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEscCmp $sv))
-                    }
-                }
-                [void]$sb.Append('</row>')
-                $rNum++
-            }
-            return $rNum
-        }
-
-        Add-CmpHeaderRow 4 $Headers
-        $rNum = Add-CmpTableRows 5 $Headers.Count @($Rows) $NumColStyles $StatusCol $AlertCol $SignedDeltaCols $CenterCols $WrapCols
-        if ($null -ne $Layout) { $Layout['main'] = @{ HeaderRow = 4; FirstRow = 5; LastRow = $rNum - 1; Count = @($Rows).Count } }
-
-        $filterLast = [Math]::Max(4, $rNum - 1)
-        if ($null -ne $TotalRowValues -and $Rows.Count -gt 0) {
-            [void]$sb.AppendFormat('<row r="{0}" ht="24" customHeight="1">', $rNum)
-            for ($c = 0; $c -lt $Headers.Count; $c++) {
-                $ref = (ColLetterCmp ($c + 1)) + $rNum
-                $v = $TotalRowValues[$c]
-                $col1 = $c + 1
-                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                    $st = if ($TotalColStyles.ContainsKey($col1)) { [int]$TotalColStyles[$col1] } else { 35 }
-                    if ([double]$v -lt -1e-9) {
-                        if ($st -eq 36) { $st = 42 }
-                        elseif ($st -eq 38) { $st = 43 }
-                        elseif ($st -eq 40) { $st = 44 }
-                        elseif ($st -eq 41) { $st = 45 }
-                        elseif ($st -eq 47) { $st = 48 }
-                    }
-                    [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                }
-                else {
-                    [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="34"><is><t>{1}</t></is></c>', $ref, (XmlEscCmp ([string]$v)))
-                }
-            }
-            [void]$sb.Append('</row>')
-            $rNum++
-        }
-
-        # Further sections: a navy section title across the sheet, a header row and the rows.
-        foreach ($sec in $Sections) {
-            $rNum++
-            $titleRow = $rNum
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $titleRow)
-            [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="49"><is><t>{1}</t></is></c>', $titleRow, (XmlEscCmp ([string]$sec.Title)))
-            for ($c = 1; $c -lt $Headers.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="49"/>', (ColLetterCmp ($c + 1)), $titleRow) }
-            [void]$sb.Append('</row>')
-            if ($Headers.Count -gt 1) { $merges.Add("A${titleRow}:${endL}${titleRow}") }
-            $secHdrs = [string[]]$sec.Headers
-            Add-CmpHeaderRow ($titleRow + 1) $secHdrs
-            $secRows = @($sec.Rows)
-            $get = { param($k, $d) if ($sec.ContainsKey($k) -and $null -ne $sec[$k]) { $sec[$k] } else { $d } }
-            $next = Add-CmpTableRows ($titleRow + 2) $secHdrs.Count $secRows (& $get 'NumColStyles' @{}) ([int](& $get 'StatusCol' 0)) ([int](& $get 'AlertCol' 0)) ([int[]]@(& $get 'SignedDeltaCols' @())) ([int[]]@(& $get 'CenterCols' @())) ([int[]]@(& $get 'WrapCols' @()))
-            if ($null -ne $Layout -and $sec.ContainsKey('Key')) {
-                $Layout[[string]$sec.Key] = @{ TitleRow = $titleRow; HeaderRow = $titleRow + 1; FirstRow = $titleRow + 2; LastRow = $next - 1; Count = $secRows.Count }
-            }
-            $rNum = [Math]::Max($next, $titleRow + [int](& $get 'MinRows' 0))
-        }
-
-        [void]$sb.Append('</sheetData>')
-        [void]$sb.AppendFormat('<autoFilter ref="A4:{0}{1}"/>', $endL, $filterLast)
-        [void]$sb.AppendFormat('<mergeCells count="{0}">', $merges.Count)
-        foreach ($mg in $merges) { [void]$sb.AppendFormat('<mergeCell ref="{0}"/>', $mg) }
-        [void]$sb.Append('</mergeCells>')
-        [void]$sb.Append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
-        [void]$sb.Append('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
-        [void]$sb.Append('</worksheet>')
-        if ($null -ne $Layout) { $Layout['end'] = $rNum }
-        return $sb.ToString()
-    }
-
-    function Build-CmpMultiSectionSheetXml {
-        param(
-            [string]$Title,
-            [string]$Subtitle,
-            [double[]]$ColWidths,
-            [object[]]$Sections
-        )
-        $endL = ColLetterCmp $ColWidths.Count
-        $sb = New-Object System.Text.StringBuilder 32768
-        $merges = New-Object System.Collections.Generic.List[string]
-        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
-        [void]$sb.Append('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
-        [void]$sb.Append('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
-        [void]$sb.Append('<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>')
-        [void]$sb.Append('<sheetFormatPr defaultRowHeight="22"/>')
-        [void]$sb.Append('<cols>')
-        for ($i = 0; $i -lt $ColWidths.Count; $i++) {
-            [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<col min="{0}" max="{0}" width="{1}" customWidth="1"/>', ($i + 1), $ColWidths[$i])
-        }
-        [void]$sb.Append('</cols><sheetData>')
-
-        [void]$sb.Append('<row r="1" ht="32" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A1" t="inlineStr" s="1"><is><t>{0}</t></is></c>', (XmlEscCmp $Title))
-        for ($c = 1; $c -lt $ColWidths.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}1" s="1"/>', (ColLetterCmp ($c + 1))) }
-        [void]$sb.Append('</row>')
-        $merges.Add("A1:${endL}1")
-
-        [void]$sb.Append('<row r="2" ht="22" customHeight="1">')
-        [void]$sb.AppendFormat('<c r="A2" t="inlineStr" s="2"><is><t>{0}</t></is></c>', (XmlEscCmp $Subtitle))
-        for ($c = 1; $c -lt $ColWidths.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}2" s="2"/>', (ColLetterCmp ($c + 1))) }
-        [void]$sb.Append('</row>')
-        $merges.Add("A2:${endL}2")
-        [void]$sb.Append('<row r="3" ht="10" customHeight="1"/>')
-
-        $rNum = 4
-        foreach ($sec in $Sections) {
-            # Section banner row
-            [void]$sb.AppendFormat('<row r="{0}" ht="25" customHeight="1">', $rNum)
-            [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="49"><is><t>{1}</t></is></c>', $rNum, (XmlEscCmp $sec.Title))
-            for ($c = 1; $c -lt $ColWidths.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="49"/>', (ColLetterCmp ($c + 1)), $rNum) }
-            [void]$sb.Append('</row>')
-            $merges.Add("A${rNum}:${endL}${rNum}")
-            $rNum++
-
-            $hdrs = @($sec.Headers)
-            $rows = @($sec.Rows)
-            $numSt = if ($sec.ContainsKey('NumStyles')) { $sec.NumStyles } else { @{} }
-            $cCols = @(if ($sec.ContainsKey('CenterCols')) { $sec.CenterCols })
-            $wCols = @(if ($sec.ContainsKey('WrapCols')) { $sec.WrapCols })
-            $sdCols = @(if ($sec.ContainsKey('SignedCols')) { $sec.SignedCols })
-            $invCols = @(if ($sec.ContainsKey('InvertSignedCols')) { $sec.InvertSignedCols })
-            $stCol = if ($sec.ContainsKey('StatusCol')) { [int]$sec.StatusCol } else { 0 }
-            $alCol = if ($sec.ContainsKey('AlertCol')) { [int]$sec.AlertCol } else { 0 }
-
-            [void]$sb.AppendFormat('<row r="{0}" ht="26" customHeight="1">', $rNum)
-            for ($c = 0; $c -lt $hdrs.Count; $c++) {
-                [void]$sb.AppendFormat('<c r="{0}{1}" t="inlineStr" s="3"><is><t>{2}</t></is></c>', (ColLetterCmp ($c + 1)), $rNum, (XmlEscCmp $hdrs[$c]))
-            }
-            [void]$sb.Append('</row>')
-            $rNum++
-
-            if ($rows.Count -eq 0) {
-                $sEndL = ColLetterCmp $hdrs.Count
-                [void]$sb.AppendFormat('<row r="{0}" ht="22" customHeight="1">', $rNum)
-                [void]$sb.AppendFormat('<c r="A{0}" t="inlineStr" s="29"><is><t>該当データなし</t></is></c>', $rNum)
-                for ($c = 1; $c -lt $hdrs.Count; $c++) { [void]$sb.AppendFormat('<c r="{0}{1}" s="29"/>', (ColLetterCmp ($c + 1)), $rNum) }
-                [void]$sb.Append('</row>')
-                $merges.Add("A${rNum}:${sEndL}${rNum}")
-                $rNum += 2
-                continue
-            }
-
-            for ($r = 0; $r -lt $rows.Count; $r++) {
-                $rowVals = $rows[$r]
-                $isZebra = (($r % 2) -eq 1)
-                $ht = 22.0
-                if ($wCols.Count -gt 0) {
-                    $wt = @(); $ww = @()
-                    foreach ($wc in $wCols) {
-                        $wt += [string]$rowVals[$wc - 1]
-                        $ww += if (($wc - 1) -lt $ColWidths.Count) { [double]$ColWidths[$wc - 1] } else { 24.0 }
-                    }
-                    $ht = Get-EstimatedRowHeight -Texts $wt -ColWidths $ww -MinHeight 22.0 -MaxHeight 95.0
-                }
-                [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<row r="{0}" ht="{1:0.#}" customHeight="1">', $rNum, $ht)
-                for ($c = 0; $c -lt $hdrs.Count; $c++) {
-                    $col1 = $c + 1; $ref = (ColLetterCmp $col1) + $rNum; $v = $rowVals[$c]
-                    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
-                        $dv = [double]$v
-                        $baseSt = if ($numSt.ContainsKey($col1)) { [int]$numSt[$col1] } else { 6 }
-                        $st = if ($isZebra) { $baseSt + 1 } else { $baseSt }
-                        if ($sdCols -contains $col1) {
-                            $isNegWarn = if ($invCols -contains $col1) { ($dv -gt 1e-9) } else { ($dv -lt -1e-9) }
-                            if ($isNegWarn) {
-                                if ($baseSt -eq 14) { $st = 31 } elseif ($baseSt -eq 16) { $st = 32 } elseif ($baseSt -eq 18) { $st = 33 }
-                            } elseif ([Math]::Abs($dv) -le 1e-9) {
-                                if ($baseSt -eq 14) { $st = if ($isZebra) { 7 } else { 6 } } elseif ($baseSt -eq 16) { $st = if ($isZebra) { 9 } else { 8 } } elseif ($baseSt -eq 18) { $st = if ($isZebra) { 13 } else { 12 } }
-                            }
-                        }
-                        [void]$sb.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '<c r="{0}" s="{1}"><v>{2}</v></c>', $ref, $st, $v)
-                    }
-                    else {
-                        $sv = [string]$v
-                        $st = if ($wCols -contains $col1) { if ($isZebra) { 23 } else { 22 } } elseif ($cCols -contains $col1) { if ($isZebra) { 25 } else { 24 } } else { if ($isZebra) { 5 } else { 4 } }
-                        if ($col1 -eq $stCol) {
-                            if ($sv -match '(新規発生|悪化|消失|削除|減少|要注意)') { $st = 26 }
-                            elseif ($sv -match '(解消|改善|新規|増加)') { $st = 27 }
-                            elseif ($sv -match '変化なし|継続|所見') { $st = if ($isZebra) { 30 } else { 29 } }
-                        }
-                        elseif ($col1 -eq $alCol -and ($sv -eq '警告' -or $sv -eq '注意' -or $sv -eq '高' -or $sv -match 'ギャップ')) {
-                            if ($sv -ne '高' -or $stCol -le 0 -or ([string]$rowVals[$stCol - 1]) -ne '解消') {
-                                $st = if ($cCols -contains $col1) { 26 } else { 46 }
-                            }
-                        }
-                        [void]$sb.AppendFormat('<c r="{0}" t="inlineStr" s="{1}"><is><t>{2}</t></is></c>', $ref, $st, (XmlEscCmp $sv))
-                    }
-                }
-                [void]$sb.Append('</row>')
-                $rNum++
-            }
-            $rNum++
-        }
-
-        [void]$sb.Append('</sheetData>')
-        [void]$sb.AppendFormat('<mergeCells count="{0}">', $merges.Count)
-        foreach ($mg in $merges) { [void]$sb.AppendFormat('<mergeCell ref="{0}"/>', $mg) }
-        [void]$sb.Append('</mergeCells>')
-        [void]$sb.Append('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
-        [void]$sb.Append('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
-        [void]$sb.Append('</worksheet>')
-        return $sb.ToString()
+        return [AuroraAnalyzer.OoxmlColRef]::Letter($colIndex1Based)
     }
 
     $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $stagingPath = New-AnalysisStagingPath $OutputPath
     if ($null -ne $LogCallback) { & $LogCallback '比較Excelレポート生成中 (OpenXML / 8シート)' 45 }
 
-    $subInfo = "比較日時: {0} | 開始前: {1} | 開始後: {2} | 照合: {3}" -f $Comparison.ComparedAt.ToString('yyyy/MM/dd HH:mm:ss'), $Comparison.BeforeFileName, $Comparison.AfterFileName, $Comparison.PrecisionLabel
+    $cmpData = Get-ComparisonWorkbookData -Comparison $Comparison
+    $subInfo = $cmpData.Subtitle
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $sst = New-Object AuroraAnalyzer.OoxmlSharedStringTable(3)
+    $pumpAction = if ($null -ne $PumpCallback) { [System.Action]{ & $PumpCallback }.GetNewClosure() } else { $null }
 
-    # Sheet 1 rows (Summary breakdown)
-    $bucketDefs = @(
-        @{ Status = '追加（新規テーブル）'; Desc = 'テスト開始前になく、開始後に新規追加されたテーブル' },
-        @{ Status = '追加（レコード増加）'; Desc = '既存テーブルでレコード数が増加 (INSERT等)' },
-        @{ Status = '追加・更新';           Desc = 'レコード増加＋既存値/削除/スキーマ更新を検出 (更新・追加両シートに掲載)' },
-        @{ Status = '更新（データ更新）';   Desc = 'レコード数変動なしで値ハッシュ・統計・分布・数値・日時・サイズに変化 (UPDATE等)' },
-        @{ Status = '更新（レコード減少）'; Desc = '既存テーブルでレコード数が減少 (DELETE/パージ等・要注意)' },
-        @{ Status = '削除（テーブル消失）'; Desc = 'テスト開始前に存在したが開始後に未検出 (要注意)' },
-        @{ Status = '変更なし';             Desc = 'レコード数・サイズ・全カラム統計・分布・数値・日時統計・内容ハッシュすべて完全一致' }
-    )
-    $totTbl = [Math]::Max(1, $Comparison.TotalUniqueTableCount)
-    $s1Rows = @()
-    foreach ($bd in $bucketDefs) {
-        $stName = $bd.Status
-        $matched = @($Comparison.AllTables | Where-Object { $_.PrimaryStatus -eq $stName })
-        $bR = 0L; $aR = 0L; $dR = 0L; $dS = 0.0; $dI = 0.0; $dc = 0
-        foreach ($mt in $matched) { $bR += $mt.BeforeRows; $aR += $mt.AfterRows; $dR += $mt.RowDelta; $dS += $mt.SizeDeltaKB; $dI += $mt.InnoDbDeltaKB; $dc += $mt.ColumnDiffs.Count }
-        $flag = if ($stName -match '(削除|減少)' -and $matched.Count -gt 0) { '要注意' } elseif ($stName -eq '変更なし') { '変化なし' } elseif ($matched.Count -gt 0) { '変更検出' } else { '-' }
-        $s1Rows += , @($stName, [double]$matched.Count, [double]($matched.Count / $totTbl), [double]$bR, [double]$aR, [double]$dR, [double]$dS, [double]$dI, [double]$dc, $flag, $bd.Desc)
-    }
-    $s1Total = @('合計', [double]$Comparison.TotalUniqueTableCount, 1.0, [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.TotalInnoDbDeltaKB, [double]$Comparison.AllColumnDiffs.Count, '', ("全{0}列 (変更{1}/不変{2}) | {3}" -f $Comparison.TotalUniqueColumnCount, $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal, $Comparison.PrecisionLabel))
-
-    # Sheet 1 section 2: TOP15 tables by absolute row delta (the data of the delta and before/after charts)
-    $topChanged = @($Comparison.AllTables | Where-Object { -not $_.IsUnchanged } | Sort-Object @{ Expression = { [Math]::Abs($_.RowDelta) }; Descending = $true }, @{ Expression = { $_.ChangedColumnCount }; Descending = $true } | Select-Object -First 15)
-    $s1TopRows = @()
-    $rk = 0
-    foreach ($t in $topChanged) {
-        $rk++
-        $s1TopRows += , @([double]$rk, $t.TableName, $t.PrimaryStatus, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), [double]$t.InnoDbDeltaKB, ("変更{0} / 不変{1}" -f $t.ChangedColumnCount, $t.UnchangedColumnCount), [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), $t.ChangeDetail)
-    }
-    $s1Sections = @(@{ Key = 'top'; Title = '2. 件数推移・変更影響度 TOP15 テーブル (行変動内訳・変更/不変カラム数付き)'; Headers = @('順位','テーブル名','判定区分','開始前件数','開始後件数','レコード増減','増減率','InnoDB増減(KB)','変更/不変列','行変動内訳 (挿入/更新/削除)','変更内訳'); Rows = $s1TopRows; NumColStyles = @{1=6;4=6;5=6;6=14;7=20;8=18}; StatusCol = 3; SignedDeltaCols = @(6, 8); CenterCols = @(1, 3, 9); WrapCols = @(10, 11); MinRows = 0 })
-
-    # Sheet 2 rows (All tables)
-    $s2Rows = @()
-    $rk = 0
-    foreach ($t in $Comparison.AllTables) {
-        $rk++
-        $vel = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
-        $s2Rows += , @($rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), $vel, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), [double]$t.BeforeCols, [double]$t.AfterCols, [double]$t.ColDelta, [double]$t.ChangedColumnCount, [double]$t.UnchangedColumnCount, $t.ContentHashStatus, [double]$t.BeforeSizeKB, [double]$t.AfterSizeKB, [double]$t.SizeDeltaKB, [double]$t.BeforeInnoDbKB, [double]$t.AfterInnoDbKB, [double]$t.InnoDbDeltaKB, $t.DiffSummary, $t.AlertNote)
-    }
-    $totGr = if ($Comparison.HasTotalRowGrowthRate) { [double]$Comparison.TotalRowGrowthRate } else { '開始前0件' }
-    $totVel = if ($Comparison.HasElapsedTime) { [double]$Comparison.TotalRowsPerMinute } else { '-' }
-    $totChurn = if ($Comparison.HasAnyRowChurn) { ("+{0:#,##0} / 更新{1:#,##0} / -{2:#,##0}" -f $Comparison.TotalInsertedRows, $Comparison.TotalUpdatedRows, $Comparison.TotalDeletedRows) } else { '未計測' }
-    $s2Total = @('', '合計', ("計 {0} テーブル" -f $Comparison.AllTables.Count), '', [double]$Comparison.BeforeTotalRows, [double]$Comparison.AfterTotalRows, [double]$Comparison.TotalRowDelta, $totGr, $totVel, $totChurn, '', '', '', [double]$Comparison.ChangedColumnTotal, [double]$Comparison.UnchangedColumnTotal, '', [double]$Comparison.BeforeTotalSizeKB, [double]$Comparison.AfterTotalSizeKB, [double]$Comparison.TotalSizeDeltaKB, [double]$Comparison.BeforeTotalInnoDbKB, [double]$Comparison.AfterTotalInnoDbKB, [double]$Comparison.TotalInnoDbDeltaKB, '', '')
-
-    # Sheet 3 rows (Updated tables) and a separate section for deleted tables
-    $s3Rows = @()
-    $rk = 0
-    foreach ($t in $Comparison.UpdatedTables) {
-        $rk++
-        $s3Rows += , @($rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), $t.ContentHashStatus, [double]$t.BeforeAvgRowBytes, [double]$t.AfterAvgRowBytes, [double]$t.AvgRowBytesDelta, [double]$t.SizeDeltaKB, [double]$t.ChangedColumnCount, $t.ChangedColumnsSummary, $t.UnchangedColumnsSummary, $t.DiffSummary, $t.AlertNote)
-    }
-    $s3DelRows = @()
-    $rk = 0
-    foreach ($t in $Comparison.DeletedTables) {
-        $rk++
-        $s3DelRows += , @([double]$rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, [double]$t.BeforeRows, [double]$t.BeforeCols, [double]$t.BeforeSizeKB, $t.AlertNote)
-    }
-    $s3Sections = @()
-    if ($s3DelRows.Count -gt 0) {
-        $s3Sections += , @{ Key = 'deleted'; Title = $script:DeletedTablesSectionTitle; Headers = @('No','テーブル名','判定区分','推定役割','開始前レコード数','開始前列数','開始前CSV(KB)','警告・注意点'); Rows = $s3DelRows; NumColStyles = @{1=6;5=6;6=6;7=8}; StatusCol = 3; AlertCol = 8; CenterCols = @(1, 3, 4, 6); WrapCols = @(8) }
-    }
-
-    # Sheet 4 rows (Added tables)
-    $s4Rows = @()
-    $rk = 0; $addB = 0L; $addA = 0L; $addD = 0L; $addSd = 0.0; $addId = 0.0
-    foreach ($t in $Comparison.AddedTables) {
-        $rk++; $addB += $t.BeforeRows; $addA += $t.AfterRows; $addD += $t.RowDelta; $addSd += $t.SizeDeltaKB; $addId += $t.InnoDbDeltaKB
-        $vel = if ($t.HasVelocity) { [double]$t.RowsPerMinute } else { '-' }
-        $s4Rows += , @($rk, $t.TableName, $t.AddedType, $t.InferredRole, [double]$t.BeforeRows, [double]$t.AfterRows, [double]$t.RowDelta, (Get-RowGrowthCell -Item $t), $vel, [AuroraAnalyzer.AnalysisComparisonEngine]::FormatChurnCell($t), [double]$t.AfterCols, [double]$t.BeforeSizeKB, [double]$t.AfterSizeKB, [double]$t.SizeDeltaKB, [double]$t.InnoDbDeltaKB, $(if ($t.CandidatePks) { $t.CandidatePks } else { '-' }), $t.DiffSummary, $t.AlertNote)
-    }
-    $addTotGr = if ($addB -gt 0) { [double]($addD / $addB) } else { '開始前0件' }
-    $s4Total = @('', '合計', ("計 {0} テーブル" -f $Comparison.AddedTables.Count), '', [double]$addB, [double]$addA, [double]$addD, $addTotGr, '', '', '', '', '', [double]$addSd, [double]$addId, '', '', '')
-
-    # Sheet 5 rows (Unchanged tables)
-    $s5Rows = @()
-    $rk = 0; $uncR = 0L; $uncS = 0.0; $uncI = 0.0
-    foreach ($t in $Comparison.UnchangedTables) {
-        $rk++; $uncR += $t.AfterRows; $uncS += $t.AfterSizeKB; $uncI += $t.AfterInnoDbKB
-        $basis = if ($t.ContentHashStatus -eq '一致') { 'ハッシュ完全一致' } else { '全統計一致' }
-        $s5Rows += , @($rk, $t.TableName, $t.PrimaryStatus, $t.InferredRole, $basis, [double]$t.AfterRows, [double]$t.AfterCols, [double]$t.AfterSizeKB, [double]$t.AfterInnoDbKB, [double]$t.AfterAvgRowBytes, [double]$t.AfterAvgNullRate, $(if ($t.CandidatePks) { $t.CandidatePks } else { '-' }), $(if ($t.DateColumns) { $t.DateColumns } else { '-' }), $t.AfterWarning)
-    }
-    $s5Total = @('', '合計', ("計 {0} テーブル" -f $Comparison.UnchangedTables.Count), '', '', [double]$uncR, '', [Math]::Round($uncS, 2), [Math]::Round($uncI, 1), '', '', '', '', '')
-
-    # Sheet 6 rows (Column/Stat diff details)
-    $s6Rows = @()
-    foreach ($d in $Comparison.AllColumnDiffs) {
-        $s6Rows += , @($d.TableName, $d.ColumnName, $d.Category, $d.MetricName, $d.BeforeValue, $d.AfterValue, $d.DeltaSummary, $d.Severity)
-    }
-
-    # Sheet 7 rows (Complete Changed & Unchanged Column Comparison Matrix)
-    $s7Rows = @()
-    $rk = 0
-    foreach ($c in $Comparison.AllColumnComparisons) {
-        $rk++
-        $s7Rows += , @($rk, $c.TableName, $c.ColumnName, $c.TableStatus, $c.ColumnStatus, $c.ContentHashStatus, $c.TypeDisplay, $c.DdlKeyDisplay, [double]$c.NonNullDelta, $c.NullChangeDisplay, $c.DistinctChangeDisplay, $c.ByteLenDisplay, $c.MinValDisplay, $c.MaxValDisplay, $c.Top1Display, $c.NumericSumDeltaDisplay, [double]$c.DiffCount, $c.ChangeSummary, $c.Severity)
-    }
-    $s7Total = @('', '合計', ("計 {0} カラム" -f $Comparison.TotalUniqueColumnCount), '', ("変更 {0} 列 / 不変 {1} 列" -f $Comparison.ChangedColumnTotal, $Comparison.UnchangedColumnTotal), '', '', ("追加 {0} / 削除 {1} / DDL変更 {2}" -f $Comparison.AddedColumnTotal, $Comparison.RemovedColumnTotal, $Comparison.SchemaChangedColumnTotal), '', '', '', '', '', '', '', '', [double]$Comparison.AllColumnDiffs.Count, '全テーブルの全カラム照合集計', '')
-
-    # Sheet 8 sections (Warnings, Relationships, Time-Series, DB Physical/Server/DDL, JMeter, Insights)
-    $s8WarnRows = @()
-    foreach ($w in $Comparison.WarningComparisons) {
-        $act = if ([string]::IsNullOrEmpty($w.PerfImpact)) { $w.Recommendation } else { ("【影響】{0} / 【対策】{1}" -f $w.PerfImpact, $w.Recommendation) }
-        $s8WarnRows += , @($w.Status, $w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.BeforeMetric, $w.AfterMetric, $act)
-    }
-    $s8RelRows = @()
-    foreach ($r in $Comparison.RelationshipComparisons) {
-        $s8RelRows += , @($r.Status, $r.RelationKey, [double]$r.BeforeMatchRate, [double]$r.AfterMatchRate, [double]$r.BeforeOrphanRows, [double]$r.AfterOrphanRows, [double]$r.OrphanDelta, ("{0:#,##0} → {1:#,##0}" -f $r.BeforeFanOutMax, $r.AfterFanOutMax), ("{0} → {1}" -f $r.BeforeRisk, $r.AfterRisk), $r.Note)
-    }
-    $s8TsRows = @()
-    foreach ($ts in ($Comparison.TimeSeriesDeltas | Select-Object -First 80)) {
-        $gr = if ($ts.HasGrowthRate) { [double]$ts.GrowthRate } else { '新規' }
-        $s8TsRows += , @($ts.Granularity, $ts.TableColumn, $ts.PeriodLabel, [double]$ts.BeforeCount, [double]$ts.AfterCount, [double]$ts.DeltaCount, $gr)
-    }
-    $s8PhysRows = @()
-    foreach ($t in ($Comparison.AllTables | Where-Object { $_.HasDbPhysicalMeta })) {
-        $aiD = if (-not $t.HasAutoIncrement) { '-' } elseif ($t.AutoIncrementGap -gt 0) { ("+{0:#,##0} (ギャップ {1:#,##0}件)" -f $t.AutoIncrementDelta, $t.AutoIncrementGap) } else { ("{0}{1:#,##0}" -f $(if ($t.AutoIncrementDelta -gt 0) { '+' } else { '' }), $t.AutoIncrementDelta) }
-        $s8PhysRows += , @($t.TableName, [double]$t.BeforeDataLengthKB, [double]$t.AfterDataLengthKB, [double]$t.DataLengthDeltaKB, [double]$t.BeforeIndexLengthKB, [double]$t.AfterIndexLengthKB, [double]$t.IndexLengthDeltaKB, [double]$t.DataFreeDeltaKB, $(if ($t.HasAutoIncrement) { [double]$t.BeforeAutoIncrement } else { '-' }), $(if ($t.HasAutoIncrement) { [double]$t.AfterAutoIncrement } else { '-' }), $aiD)
-    }
-    $s8SrvRows = @()
-    foreach ($sm in $Comparison.ServerMetricComparisons) {
-        $s8SrvRows += , @($sm.Category, $sm.MetricName, $sm.DisplayBefore, $sm.DisplayAfter, $sm.DisplayDelta, $sm.RatePerSecDisplay, $sm.Severity, $sm.Note)
-    }
-    $s8SchRows = @()
-    foreach ($sd in $Comparison.DbSchemaDiffs) {
-        $s8SchRows += , @($sd.TableName, $sd.ObjectType, $sd.ObjectName, $sd.ChangeType, $sd.BeforeDef, $sd.AfterDef, $sd.Severity, $sd.Note)
-    }
-    $s8JmRows = @()
-    foreach ($jm in $Comparison.JMeterComparisons) {
-        $s8JmRows += , @($jm.Status, $jm.TableName, $jm.KeyColumn, $jm.DataType, [double]$jm.BeforeUnique, [double]$jm.AfterUnique, [double]$jm.UniqueDelta, ("{0} → {1}" -f $jm.BeforeSuitability, $jm.AfterSuitability))
-    }
-    $s8InsRows = @()
-    $insIdx = 0
-    foreach ($ins in $Comparison.Insights) {
-        $insIdx++
-        $s8InsRows += , @($insIdx, $(if ($ins -match '要注意') { '要注意' } else { '所見' }), $ins)
-    }
-
-    $s8Sections = @(
-        @{ Title = ("1. 性能リスク・警告の推移 (新規 {0} / 悪化 {1} / 解消 {2} / 継続 {3})" -f $Comparison.NewWarningCount, $Comparison.WorsenedWarningCount, $Comparison.ResolvedWarningCount, $Comparison.OngoingWarningCount); Headers = @('変化状態','重要度','カテゴリ','テーブル名','カラム名','開始前指標','開始後指標','影響・推奨アクション'); Rows = $s8WarnRows; CenterCols = @(1,2,3); WrapCols = @(6,7,8); StatusCol = 1; AlertCol = 2 },
-        @{ Title = ("2. テーブル間リレーション・FK整合性・ファンアウト変化 (孤立行増減: {0}{1:#,##0}行)" -f $(if ($Comparison.OrphanRowDelta -gt 0) { '+' } else { '' }), $Comparison.OrphanRowDelta); Headers = @('変化状態','リレーション (親.PK → 子.FK)','開始前一致率','開始後一致率','開始前孤立行','開始後孤立行','孤立行増減','最大ファンアウト(前→後)','リスク変化','所見'); Rows = $s8RelRows; NumStyles = @{3=10;4=10;5=6;6=6;7=14}; SignedCols = @(7); InvertSignedCols = @(7); CenterCols = @(1,8,9); WrapCols = @(2,9,10); StatusCol = 1 },
-        @{ Title = '3. テスト期間中の時系列アクティビティ増分 (月別・日別・時間帯別)'; Headers = @('粒度','対象テーブル.日時カラム','期間・時間帯','開始前件数','開始後件数','増減件数','増減率'); Rows = $s8TsRows; NumStyles = @{4=6;5=6;6=14;7=20}; SignedCols = @(6); CenterCols = @(1,3) },
-        @{ Title = '4A. Aurora / MySQL 実物理容量・断片化・AUTO_INCREMENT 推移 (DB直接分析時)'; Headers = @('テーブル名','実Data前(KB)','実Data後(KB)','Data増減(KB)','実Index前(KB)','実Index後(KB)','Index増減(KB)','断片化空き増減(KB)','AI開始前','AI開始後','AUTO_INCREMENT増減/ギャップ'); Rows = $s8PhysRows; NumStyles = @{2=12;3=12;4=18;5=12;6=12;7=18;8=18;9=6;10=6}; SignedCols = @(4,7,8); CenterCols = @(11); WrapCols = @(11); AlertCol = 11 },
-        @{ Title = '4B. Aurora / MySQL サーバー負荷統計差分 (SHOW GLOBAL STATUS)'; Headers = @('カテゴリ','サーバー指標','開始前','開始後','テスト期間増分','平均レート(/秒)','判定','性能試験上の意味・所見'); Rows = $s8SrvRows; CenterCols = @(1,7); WrapCols = @(8); AlertCol = 7 },
-        @{ Title = '4C. DDLスキーマ・インデックス・統計設定・外部キー制約 変更一覧 (DB接続分析時)'; Headers = @('テーブル名','種別','対象名','変更区分','開始前定義','開始後定義','重要度','備考'); Rows = $s8SchRows; CenterCols = @(2,4,7); WrapCols = @(5,6,8); AlertCol = 7 },
-        @{ Title = '5. JMeter 並列適性・一意キー候補の変化'; Headers = @('変化状態','テーブル名','キーカラム','データ型','開始前キー数','開始後キー数','キー数増減','JMeter並列適性 (前→後)'); Rows = $s8JmRows; NumStyles = @{5=6;6=6;7=14}; SignedCols = @(7); CenterCols = @(1,4); WrapCols = @(8); StatusCol = 1 },
-        @{ Title = '6. テスト前後比較 総合所見・チェックポイント'; Headers = @('No','区分','総合所見'); Rows = $s8InsRows; NumStyles = @{1=6}; CenterCols = @(1,2); WrapCols = @(3); StatusCol = 2 }
-    )
-
-    $sheetNames = @(
-        '01_比較サマリー', '02_全テーブル比較一覧', '03_更新のあったテーブル',
-        '04_追加のあったテーブル', '05_変更のなかったテーブル', '06_カラム・統計差分詳細',
-        '07_全カラム比較一覧', '08_性能・DB・時系列・品質変化'
-    )
-
-    $s1Layout = @{}
-    $s3Layout = @{}
-    $s4Layout = @{}
-    $sheetXmls = @(
-        (Build-CmpSheetXml -Title '性能試験 テスト開始前・開始後 分析ファイル比較レポート — 比較サマリー' -Subtitle $subInfo -Headers @('判定区分','テーブル数','構成比','開始前レコード数','開始後レコード数','レコード増減','CSV増減(KB)','InnoDB増減(KB)','検出差分項目数','状態','判定基準・説明') -Rows $s1Rows -ColWidths @(22,22,18,15,15,14,13,15,14,24,48) -NumColStyles @{2=6;3=10;4=6;5=6;6=14;7=16;8=18;9=6} -StatusCol 1 -AlertCol 10 -SignedDeltaCols @(6,7,8) -CenterCols @(1,10) -WrapCols @(11) -TotalRowValues $s1Total -TotalColStyles @{2=35;3=41;4=35;5=35;6=36;7=38;8=40;9=35} -Sections $s1Sections -Layout $s1Layout),
-        (Build-CmpSheetXml -Title '全テーブル テスト開始前・開始後 比較一覧' -Subtitle $subInfo -Headers @('No','テーブル名','判定区分','推定役割','開始前レコード数','開始後レコード数','レコード増減','増減率','増減速度(件/分)','行変動内訳 (挿入/更新/削除)','開始前列数','開始後列数','列数増減','変更列数','不変列数','内容ハッシュ','開始前CSV(KB)','開始後CSV(KB)','CSV増減(KB)','開始前InnoDB(KB)','開始後InnoDB(KB)','InnoDB増減(KB)','主な変更内容・所見','警告・注意点') -Rows $s2Rows -ColWidths @(5,22,20,15,13,13,12,10,11,26,9,9,9,9,9,16,12,12,12,13,13,13,38,28) -NumColStyles @{1=6;5=6;6=6;7=14;8=20;9=18;11=6;12=6;13=14;14=6;15=6;17=8;18=8;19=16;20=12;21=12;22=18} -StatusCol 3 -AlertCol 24 -SignedDeltaCols @(7,9,13,19,22) -CenterCols @(1,3,4,11,12,13,14,15,16) -WrapCols @(10,23,24) -TotalRowValues $s2Total -TotalColStyles @{5=35;6=35;7=36;8=47;9=40;14=35;15=35;17=37;18=37;19=38;20=39;21=39;22=40}),
-        (Build-CmpSheetXml -Title '更新のあったテーブル一覧 (既存データ更新・レコード減少・追加＋更新併用)' -Subtitle $subInfo -Headers @('No','テーブル名','判定区分','推定役割','開始前レコード数','開始後レコード数','レコード増減','行変動内訳 (挿入/更新/削除)','内容ハッシュ','開始前平均行長(B)','開始後平均行長(B)','平均行長増減(B)','CSV増減(KB)','変化列数','変更検出カラム','変更なしカラム','具体的な変更内容','警告・注意点') -Rows $s3Rows -ColWidths @(5,22,20,15,13,13,12,24,16,13,13,12,12,9,24,24,38,28) -NumColStyles @{1=6;5=6;6=6;7=14;10=12;11=12;12=18;13=16;14=6} -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7,12,13) -CenterCols @(1,3,4,9,14) -WrapCols @(8,15,16,17,18) -Sections $s3Sections -Layout $s3Layout),
-        (Build-CmpSheetXml -Title '追加のあったテーブル一覧 (新規テーブル追加 ＆ レコード増加テーブル)' -Subtitle $subInfo -Headers @('No','テーブル名','追加種別','推定役割','開始前レコード数','開始後レコード数','追加レコード数','増加率','増加速度(件/分)','行変動内訳','列数','開始前CSV(KB)','開始後CSV(KB)','CSV増加(KB)','InnoDB増加(KB)','PK/UK候補','変更サマリー','警告・注意点') -Rows $s4Rows -ColWidths @(5,22,18,15,13,13,13,10,11,24,7,12,12,12,13,18,36,26) -NumColStyles @{1=6;5=6;6=6;7=14;8=20;9=18;11=6;12=8;13=8;14=16;15=18} -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7,9,14,15) -CenterCols @(1,3,4,11) -WrapCols @(10,17,18) -TotalRowValues $s4Total -TotalColStyles @{5=35;6=35;7=36;8=47;14=38;15=40} -Layout $s4Layout),
-        (Build-CmpSheetXml -Title '変更のなかったテーブル一覧 (開始前後で件数・サイズ・統計・値ハッシュ完全一致)' -Subtitle $subInfo -Headers @('No','テーブル名','判定区分','推定役割','照合根拠','レコード数','列数','CSVサイズ(KB)','推定InnoDB(KB)','平均行長(B)','平均NULL率','PK/UK候補','日時カラム','既存警告・注意点') -Rows $s5Rows -ColWidths @(5,24,14,15,16,13,8,14,15,12,11,20,20,30) -NumColStyles @{1=6;6=6;7=6;8=8;9=12;10=12;11=10} -StatusCol 3 -AlertCol 14 -CenterCols @(1,3,4,5,7) -WrapCols @(12,13,14) -TotalRowValues $s5Total -TotalColStyles @{6=35;8=37;9=39}),
-        (Build-CmpSheetXml -Title 'カラム・分布・数値・日時・DDL・ハッシュ 統計差分詳細一覧' -Subtitle $subInfo -Headers @('テーブル名','カラム名','差分カテゴリ','指標名','テスト開始前','テスト開始後','差分・変化内容','重要度') -Rows $s6Rows -ColWidths @(22,20,16,24,24,24,28,10) -AlertCol 8 -CenterCols @(3,8) -WrapCols @(5,6,7)),
-        (Build-CmpSheetXml -Title '全カラム 変更あり・変更なし 比較マトリクス' -Subtitle $subInfo -Headers @('No','テーブル名','カラム名','テーブル判定','カラム判定','内容ハッシュ','推定データ型 (前→後)','DDL型 / キー・役割','有効件数増減','NULL件数 (前→後)','ユニーク数 (前→後)','バイト長 (平均/最大)','最小値/最古 (前→後)','最大値/最新 (前→後)','最頻値Top1 (前→後)','数値合計増減','差分件数','変更内容サマリー / 無変更根拠','重要度') -Rows $s7Rows -ColWidths @(5,20,20,18,22,16,20,22,12,18,18,22,20,20,22,14,9,36,10) -NumColStyles @{1=6;9=14;17=6} -StatusCol 5 -AlertCol 19 -SignedDeltaCols @(9) -CenterCols @(1,4,5,6,17,19) -WrapCols @(7,8,12,13,14,15,18) -TotalRowValues $s7Total -TotalColStyles @{17=35}),
-        (Build-CmpMultiSectionSheetXml -Title 'テスト有意情報サマリー (性能警告推移・FK整合性・時系列増分・Aurora/MySQL負荷＆物理容量・JMeter適性)' -Subtitle $subInfo -ColWidths @(16,24,16,16,15,15,16,18,22,34,24) -Sections $s8Sections)
-    )
-
-    # Charts (same set as Excel COM). Ranges exclude the header and total rows; empty tables get no chart.
-    $cmpCharts = New-Object System.Collections.Generic.List[object]
-    for ($ci = 0; $ci -lt 8; $ci++) { $cmpCharts.Add((New-Object System.Collections.Generic.List[object])) }
-    $s1Name = '01_比較サマリー'
-    $s1ChartRow = [int]$s1Layout['end'] + 1
-    $cmpCharts[0].Add((New-OxChart -Kind 'doughnut' -Title '変更区分別テーブル数構成' -Sheet $s1Name -CatCol 'A' -ValCols @('B') -Names @('テーブル数') `
-        -FirstRow 5 -LastRow (4 + $s1Rows.Count) -FromCol 0 -FromRow $s1ChartRow -ToCol 4 -ToRow ($s1ChartRow + 17) -Legend $true -Labels $true))
-    if ($s1Layout.ContainsKey('top') -and $s1Layout['top'].Count -gt 0) {
-        $L = $s1Layout['top']
-        $deltaChart = New-OxChart -Kind 'bar' -Title 'テーブル別レコード増減数 TOP15' -Sheet $s1Name -CatCol 'B' -ValCols @('F') -Names @('レコード増減') -Colors @('1A2B4C') `
-            -FirstRow $L.FirstRow -LastRow $L.LastRow -FromCol 4 -FromRow $s1ChartRow -ToCol 11 -ToRow ($s1ChartRow + 17) -Labels $true -Reverse $true
-        # Negative deltas in burgundy, as in the Excel COM chart.
-        $deltaChart.Series[0].PointColors = [string[]]@($topChanged | ForEach-Object { if ($_.RowDelta -lt 0) { '800020' } else { '' } })
-        $cmpCharts[0].Add($deltaChart)
-        $trLast = $L.FirstRow + [Math]::Min(12, $L.Count) - 1
-        $cmpCharts[0].Add((New-OxChart -Kind 'bar' -Title 'テスト前後 レコード数推移比較 TOP12 (開始前 vs 開始後)' -Sheet $s1Name -CatCol 'B' -ValCols @('D', 'E') -Names @('開始前レコード数', '開始後レコード数') -Colors @('8C8C8C', '1A2B4C') `
-            -FirstRow $L.FirstRow -LastRow $trLast -FromCol 0 -FromRow ($s1ChartRow + 18) -ToCol 11 -ToRow ($s1ChartRow + 35) -Legend $true -Labels $true -Reverse $true))
-    }
-    if ($s3Rows.Count -gt 0) {
-        $uLast = 4 + [Math]::Min(15, $s3Rows.Count)
-        $u0 = [int]$s3Layout['end'] + 1
-        $cmpCharts[2].Add((New-OxChart -Kind 'bar' -Title '更新テーブル別 変更検出カラム数 TOP15' -Sheet '03_更新のあったテーブル' -CatCol 'B' -ValCols @('N') -Names @('変更検出カラム数') -Colors @('4D4D4D') `
-            -FirstRow 5 -LastRow $uLast -FromCol 0 -FromRow $u0 -ToCol 9 -ToRow ($u0 + 17) -Labels $true -Reverse $true))
-    }
-    if ($s4Rows.Count -gt 0) {
-        $aLast = 4 + [Math]::Min(15, $s4Rows.Count)
-        $a0 = [int]$s4Layout['end'] + 1
-        $cmpCharts[3].Add((New-OxChart -Kind 'bar' -Title 'テーブル別 追加レコード数 TOP15' -Sheet '04_追加のあったテーブル' -CatCol 'B' -ValCols @('G') -Names @('追加レコード数') -Colors @('1A2B4C') `
-            -FirstRow 5 -LastRow $aLast -FromCol 0 -FromRow $a0 -ToCol 9 -ToRow ($a0 + 17) -Labels $true -Reverse $true))
-    }
-    $cmpChartPlan = Get-OoxmlChartPlan -SheetCharts $cmpCharts.ToArray()
-
+    # Style ID mapping (strictly neutral monotone backgrounds; paired White / #F7F7F7 for zebra rows):
+    # Indices 0..50 preserved (50 = burgundy signed pct for negative growth rate);
+    # 51/52 = KPI label/value normal | 53/54 = KPI label/value warn | 55/56 = insight row normal/warn
+    # 57/58 = centered #,##0 (white/zebra) | 59/60 = centered signed int navy (white/zebra) | 61 = centered signed int burgundy
+    # 62/63 = centered total text / centered total #,##0
     $stylesXml = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -20858,7 +20263,7 @@ function Export-ComparisonToOpenXml {
     <numFmt numFmtId="170" formatCode="#,##0.0"/>
     <numFmt numFmtId="171" formatCode="+#,##0.0;-#,##0.0;0.0"/>
   </numFmts>
-  <fonts count="8">
+  <fonts count="12">
     <font><sz val="9.5"/><color rgb="FF333333"/><name val="Meiryo UI"/></font>
     <font><b/><sz val="13.5"/><color rgb="FFFFFFFF"/><name val="Meiryo UI"/></font>
     <font><sz val="9"/><color rgb="FF333333"/><name val="Meiryo UI"/></font>
@@ -20867,6 +20272,10 @@ function Export-ComparisonToOpenXml {
     <font><b/><sz val="9.5"/><color rgb="FF1A2B4C"/><name val="Meiryo UI"/></font>
     <font><b/><sz val="9.5"/><color rgb="FF333333"/><name val="Meiryo UI"/></font>
     <font><sz val="9.5"/><color rgb="FF595959"/><name val="Meiryo UI"/></font>
+    <font><b/><sz val="8.5"/><color rgb="FF595959"/><name val="Meiryo UI"/></font>
+    <font><b/><sz val="11.5"/><color rgb="FF1A2B4C"/><name val="Meiryo UI"/></font>
+    <font><b/><sz val="8.5"/><color rgb="FF800020"/><name val="Meiryo UI"/></font>
+    <font><b/><sz val="11.5"/><color rgb="FF800020"/><name val="Meiryo UI"/></font>
   </fonts>
   <fills count="8">
     <fill><patternFill patternType="none"/></fill>
@@ -20878,7 +20287,7 @@ function Export-ComparisonToOpenXml {
     <fill><patternFill patternType="solid"><fgColor rgb="FFEAEAEA"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill>
   </fills>
-  <borders count="5">
+  <borders count="10">
     <border><left/><right/><top/><bottom/><diagonal/></border>
     <border>
       <left style="thin"><color rgb="FFD9D9D9"/></left>
@@ -20906,9 +20315,42 @@ function Export-ComparisonToOpenXml {
       <bottom style="thin"><color rgb="FF1A2B4C"/></bottom>
       <diagonal/>
     </border>
+    <border>
+      <left style="thin"><color rgb="FFD9D9D9"/></left>
+      <right style="thin"><color rgb="FFD9D9D9"/></right>
+      <top style="medium"><color rgb="FF1A2B4C"/></top>
+      <bottom/><diagonal/>
+    </border>
+    <border>
+      <left style="thin"><color rgb="FFD9D9D9"/></left>
+      <right style="thin"><color rgb="FFD9D9D9"/></right>
+      <top style="medium"><color rgb="FF800020"/></top>
+      <bottom/><diagonal/>
+    </border>
+    <border>
+      <left style="thin"><color rgb="FFD9D9D9"/></left>
+      <right style="thin"><color rgb="FFD9D9D9"/></right>
+      <top/>
+      <bottom style="thin"><color rgb="FFD9D9D9"/></bottom>
+      <diagonal/>
+    </border>
+    <border>
+      <left style="medium"><color rgb="FF1A2B4C"/></left>
+      <right style="thin"><color rgb="FFD9D9D9"/></right>
+      <top style="thin"><color rgb="FFD9D9D9"/></top>
+      <bottom style="thin"><color rgb="FFD9D9D9"/></bottom>
+      <diagonal/>
+    </border>
+    <border>
+      <left style="medium"><color rgb="FF800020"/></left>
+      <right style="thin"><color rgb="FFD9D9D9"/></right>
+      <top style="thin"><color rgb="FFD9D9D9"/></top>
+      <bottom style="thin"><color rgb="FFD9D9D9"/></bottom>
+      <diagonal/>
+    </border>
   </borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="51">
+  <cellXfs count="64">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="3" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
@@ -20960,6 +20402,19 @@ function Export-ComparisonToOpenXml {
     <xf numFmtId="169" fontId="4" fillId="6" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
     <xf numFmtId="0" fontId="5" fillId="3" borderId="3" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
     <xf numFmtId="169" fontId="4" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="8" fillId="7" borderId="5" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="9" fillId="7" borderId="7" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="10" fillId="7" borderId="6" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="11" fillId="7" borderId="7" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="4" borderId="8" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1" indent="1"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="5" borderId="9" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1" indent="1"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="167" fontId="5" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="167" fontId="5" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="167" fontId="4" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="6" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="5" fillId="6" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>
@@ -20972,33 +20427,480 @@ function Export-ComparisonToOpenXml {
             if ($null -ne $PumpCallback) { & $PumpCallback }
             if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
             $e = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
-            $sw = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
             try { $sw.Write($text) } finally { $sw.Dispose() }
         }
 
-        $ctExtra = Get-OoxmlChartContentTypes -Plan $cmpChartPlan
-        $sheetCt = ($sheetNames | ForEach-Object -Begin { $i = 0 } -Process { $i++; "<Override PartName=`"/xl/worksheets/sheet$i.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>" }) -join ''
-        Add-CmpZipText '[Content_Types].xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + $sheetCt + $ctExtra + '</Types>')
-        Add-CmpZipText '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+        $sheetNames = New-Object System.Collections.Generic.List[string]
+        $ctExtraSb = New-Object System.Text.StringBuilder
+        $chartCounters = @{ Drawing = 0; Chart = 0 }
 
-        $wbSheets = ''
-        $wbRels = '<Relationship Id="rIdStyle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
-        for ($i = 0; $i -lt $sheetNames.Count; $i++) {
-            $idx = $i + 1
-            $wbSheets += "<sheet name=`"$(XmlEscCmp $sheetNames[$i])`" sheetId=`"$idx`" r:id=`"rId$idx`"/>"
-            $wbRels += "<Relationship Id=`"rId$idx`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$idx.xml`"/>"
-            $planItem = $cmpChartPlan[$i]
-            if ($null -ne $planItem) {
-                Add-CmpZipText "xl/worksheets/sheet$idx.xml" (Add-OoxmlDrawingReference $sheetXmls[$i])
-                Write-OoxmlChartParts -AddEntry ${function:Add-CmpZipText} -SheetNumber $idx -PlanItem $planItem
+        function Write-CmpSheetChartsNow([int]$sheetNum, [object[]]$charts) {
+            $valid = @($charts | Where-Object { $null -ne $_ })
+            if ($valid.Count -eq 0) { return }
+            $chartCounters.Drawing++
+            $drw = $chartCounters.Drawing
+            $nums = New-Object System.Collections.Generic.List[int]
+            [void]$ctExtraSb.Append('<Override PartName="/xl/drawings/drawing' + $drw + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
+            foreach ($ch in $valid) {
+                $chartCounters.Chart++
+                $cn = $chartCounters.Chart
+                $nums.Add($cn)
+                [void]$ctExtraSb.Append('<Override PartName="/xl/charts/chart' + $cn + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>')
             }
-            else {
-                Add-CmpZipText "xl/worksheets/sheet$idx.xml" $sheetXmls[$i]
-            }
+            $planItem = @{ Drawing = $drw; Charts = [AuroraAnalyzer.OxChartSpec[]]$valid; ChartNumbers = $nums.ToArray() }
+            Write-OoxmlChartParts -AddEntry ${function:Add-CmpZipText} -SheetNumber $sheetNum -PlanItem $planItem
         }
 
-        Add-CmpZipText 'xl/workbook.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $wbSheets + '</sheets></workbook>')
-        Add-CmpZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $wbRels + '</Relationships>')
+        function Write-CmpTotalRow {
+            param(
+                $Sw,
+                [int]$RowNum,
+                [object[]]$Values,
+                [hashtable]$ColStyles = @{},
+                [int[]]$CenterCols = @()
+            )
+            $Sw.Write("<row r=`"$RowNum`" ht=`"24`" customHeight=`"1`">")
+            for ($c = 0; $c -lt $Values.Count; $c++) {
+                $col1 = $c + 1
+                $ref = (ColLetterCmp $col1) + $RowNum
+                $v = $Values[$c]
+                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) {
+                    $st = if ($ColStyles.ContainsKey($col1)) { [int]$ColStyles[$col1] } else { 35 }
+                    if ([double]$v -lt -1e-9) {
+                        if ($st -eq 36) { $st = 42 }
+                        elseif ($st -eq 38) { $st = 43 }
+                        elseif ($st -eq 40) { $st = 44 }
+                        elseif ($st -eq 41) { $st = 45 }
+                        elseif ($st -eq 47) { $st = 48 }
+                    }
+                    elseif ($st -eq 35 -and ($CenterCols -contains $col1)) {
+                        $st = 63
+                    }
+                    $sst.WriteNumberCell($Sw, $ref, $st, $v)
+                }
+                else {
+                    $st = if ($CenterCols -contains $col1) { 62 } else { 34 }
+                    $sst.WriteStringCell($Sw, $ref, $st, [string]$v)
+                }
+            }
+            $Sw.Write('</row>')
+        }
+
+        function Stream-CmpSummarySheetEntry {
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $sheetNames.Add('01_比較サマリー')
+            $sheetIdx = $sheetNames.Count
+            $colW = [double[]]@(21, 22, 18, 13, 13, 13, 12, 14, 15, 24, 28, 32)
+            $charts = @()
+            $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [System.IO.Compression.CompressionLevel]::Optimal)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
+            try {
+                $merges = New-Object System.Collections.Generic.List[string]
+                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+                $sw.Write('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
+                $sw.Write('<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>')
+                $sw.Write('<sheetFormatPr defaultRowHeight="22"/>')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $colW)
+                $sw.Write('<sheetData>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, 12, 1, '性能試験 テスト開始前・開始後 分析ファイル比較レポート — 比較サマリー')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, 12, 2, $subInfo)
+                $sw.Write('<row r="3" ht="10" customHeight="1"/>')
+
+                function Add-CmpXmlKpiBand([int]$rLbl, [object[]]$kpis) {
+                    $lblHt = 20.0
+                    $valHt = 30.0
+                    foreach ($k in $kpis) {
+                        $spanW = 0.0
+                        for ($cc = $k.Col1; $cc -le $k.Col2; $cc++) { $spanW += $colW[$cc - 1] }
+                        $hl = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@([string]$k.Label), [double[]]@($spanW), 20.0, 42.0)
+                        if ($hl -gt $lblHt) { $lblHt = $hl }
+                        $hv = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@([string]$k.Display), [double[]]@([Math]::Max(10.0, $spanW * 0.85)), 30.0, 48.0)
+                        if ($hv -gt $valHt) { $valHt = $hv }
+                    }
+                    $sw.Write(('<row r="{0}" ht="{1}" customHeight="1">' -f $rLbl, $lblHt.ToString('0.#', $inv)))
+                    foreach ($k in $kpis) {
+                        $st = if ($k.Warn) { 53 } else { 51 }
+                        $c1L = ColLetterCmp $k.Col1; $c2L = ColLetterCmp $k.Col2
+                        $sst.WriteStringCell($sw, "${c1L}${rLbl}", $st, [string]$k.Label)
+                        for ($cc = $k.Col1 + 1; $cc -le $k.Col2; $cc++) { $sw.Write("<c r=`"$(ColLetterCmp $cc)$rLbl`" s=`"$st`"/>") }
+                        $merges.Add("${c1L}${rLbl}:${c2L}${rLbl}")
+                    }
+                    $sw.Write('</row>')
+                    $rVal = $rLbl + 1
+                    $sw.Write(('<row r="{0}" ht="{1}" customHeight="1">' -f $rVal, $valHt.ToString('0.#', $inv)))
+                    foreach ($k in $kpis) {
+                        $st = if ($k.Warn) { 54 } else { 52 }
+                        $c1L = ColLetterCmp $k.Col1; $c2L = ColLetterCmp $k.Col2
+                        $sst.WriteStringCell($sw, "${c1L}${rVal}", $st, [string]$k.Display)
+                        for ($cc = $k.Col1 + 1; $cc -le $k.Col2; $cc++) { $sw.Write("<c r=`"$(ColLetterCmp $cc)$rVal`" s=`"$st`"/>") }
+                        $merges.Add("${c1L}${rVal}:${c2L}${rVal}")
+                    }
+                    $sw.Write('</row>')
+                }
+
+                Add-CmpXmlKpiBand 4 $cmpData.KpiRow1
+                $sw.Write('<row r="6" ht="8" customHeight="1"/>')
+                Add-CmpXmlKpiBand 7 $cmpData.KpiRow2
+                $sw.Write('<row r="9" ht="10" customHeight="1"/>')
+
+                # Section 1: Category Breakdown Table (12 cols, matches Excel COM)
+                $r = 10
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 49, '1. 変更区分別サマリー (重複なし内訳 / テスト開始前 vs テスト開始後)'); $r++
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 28.0, [string[]]@('判定区分', 'テーブル数', '構成比', '開始前レコード数', '開始後レコード数', 'レコード増減', 'CSV増減(KB)', 'InnoDB増減(KB)', '検出差分項目数', '状態', '参照シート', '判定基準・説明'), 3); $r++
+                $catStartRow = $r
+                $s1JRows = ConvertTo-JaggedRows $cmpData.S1Rows
+                $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteComparisonTableRows(
+                    $sw, $sst, $merges, $r, 12, $s1JRows, $colW,
+                    @{2=6;3=10;4=6;5=6;6=14;7=16;8=18;9=6}, 1, 10, [int[]]@(6,7,8), [int[]]@(1,10,11), [int[]]@(12),
+                    $CancelState, $pumpAction)
+                $catEndRow = if ($s1JRows.Length -gt 0) { $r - 1 } else { $catStartRow - 1 }
+                if ($s1JRows.Length -gt 0) {
+                    Write-CmpTotalRow -Sw $sw -RowNum $r -Values $cmpData.S1Total -ColStyles @{2=35;3=41;4=35;5=35;6=36;7=38;8=40;9=35} -CenterCols @(1)
+                    $r++
+                }
+                $r++
+
+                # Section 2: TOP15 Changed Tables (12 cols, matches Excel COM)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 49, '2. 件数推移・変更影響度 TOP15 テーブル (行変動内訳・変更/不変カラム数付き)'); $r++
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $r, 28.0, [string[]]@('順位', 'テーブル名', '判定区分', '開始前件数', '開始後件数', 'レコード増減', '増減率', 'InnoDB増減(KB)', '変更/不変列', '行変動内訳 (挿入/更新/削除)', '変更内訳', '警告・注意点'), 3); $r++
+                $topStartRow = $r
+                $topJRows = ConvertTo-JaggedRows $cmpData.S1TopRows
+                $r = [AuroraAnalyzer.OoxmlSheetWriter]::WriteComparisonTableRows(
+                    $sw, $sst, $merges, $r, 12, $topJRows, $colW,
+                    @{1=6;4=6;5=6;6=14;7=20;8=18}, 3, 12, [int[]]@(6,8), [int[]]@(1,3,9), [int[]]@(10,11,12),
+                    $CancelState, $pumpAction)
+                $topEndRow = if ($cmpData.TopChanged.Count -gt 0) { $r - 1 } else { $topStartRow - 1 }
+                $r++
+
+                # Charts (same set and guards as Excel COM; ranges exclude header and total rows)
+                $chartRow = $r
+                $c1 = New-Object System.Collections.Generic.List[object]
+                $s1Name = '01_比較サマリー'
+                if ($Comparison.TotalUniqueTableCount -gt 0 -and $catEndRow -ge $catStartRow) {
+                    $c1.Add((New-OxChart -Kind 'doughnut' -Title '変更区分別テーブル数構成' -Sheet $s1Name -CatCol 'A' -ValCols @('B') -Names @('テーブル数') `
+                        -FirstRow $catStartRow -LastRow $catEndRow -FromCol 0 -FromRow ($chartRow - 1) -ToCol 5 -ToRow ($chartRow + 16) -Legend $true -Labels $true))
+                }
+                if ($cmpData.TopChanged.Count -ge 1 -and $topEndRow -ge $topStartRow) {
+                    $deltaChart = New-OxChart -Kind 'bar' -Title 'テーブル別レコード増減数 TOP15' -Sheet $s1Name -CatCol 'B' -ValCols @('F') -Names @('レコード増減') -Colors @('1A2B4C') `
+                        -FirstRow $topStartRow -LastRow $topEndRow -FromCol 5 -FromRow ($chartRow - 1) -ToCol 12 -ToRow ($chartRow + 16) -Labels $true -Reverse $true
+                    $deltaChart.Series[0].PointColors = [string[]]@($cmpData.TopChanged | ForEach-Object { if ($_.RowDelta -lt 0) { '800020' } else { '' } })
+                    $c1.Add($deltaChart)
+                    $trLast = $topStartRow + [Math]::Min(12, $cmpData.TopChanged.Count) - 1
+                    $c1.Add((New-OxChart -Kind 'bar' -Title 'テスト前後 レコード数推移比較 TOP12 (開始前 vs 開始後)' -Sheet $s1Name -CatCol 'B' -ValCols @('D', 'E') -Names @('開始前レコード数', '開始後レコード数') -Colors @('8C8C8C', '1A2B4C') `
+                        -FirstRow $topStartRow -LastRow $trLast -FromCol 0 -FromRow ($chartRow + 17) -ToCol 12 -ToRow ($chartRow + 34) -Legend $true -Labels $true -Reverse $true))
+                    $r = $chartRow + 36
+                }
+                elseif ($c1.Count -gt 0) {
+                    $r = $chartRow + 18
+                }
+                $charts = $c1.ToArray()
+
+                # Section 3: Comparison Insights (placed below charts, matching Excel COM)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 25.0, 12, 49, '3. テスト前後比較 総合所見・性能試験チェックポイント'); $r++
+                $insList = @($Comparison.Insights)
+                if ($insList.Count -eq 0) {
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, 24.0, 12, 29, '該当データなし'); $r++
+                }
+                else {
+                    foreach ($ins in $insList) {
+                        $insText = [string]$ins
+                        $iSt = if ($insText -match '要注意') { 56 } else { 55 }
+                        $iHt = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($insText), [double[]]@(210.0), 26.0, 85.0)
+                        [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $r, $iHt, 12, $iSt, $insText); $r++
+                    }
+                }
+
+                $sw.Write('</sheetData>')
+                $sw.Write("<mergeCells count=`"$($merges.Count)`">")
+                foreach ($mg in $merges) { $sw.Write("<mergeCell ref=`"$mg`"/>") }
+                $sw.Write('</mergeCells>')
+                $sw.Write('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
+                $sw.Write('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+                if ($charts.Count -gt 0) { $sw.Write('<drawing r:id="rIdDrw1"/>') }
+                $sw.Write('</worksheet>')
+            }
+            finally { $sw.Dispose() }
+            if ($charts.Count -gt 0) { Write-CmpSheetChartsNow $sheetIdx $charts }
+        }
+
+        function Stream-CmpSheetEntry {
+            param(
+                [string]$SheetName,
+                [string]$Title,
+                [string]$Subtitle,
+                [string[]]$Headers,
+                [object[]]$Rows,
+                [double[]]$ColWidths,
+                [hashtable]$NumColStyles = @{},
+                [int]$StatusCol = 0,
+                [int]$AlertCol = 0,
+                [int[]]$SignedDeltaCols = @(),
+                [int[]]$CenterCols = @(),
+                [int[]]$WrapCols = @(),
+                [object[]]$TotalRowValues = $null,
+                [hashtable]$TotalColStyles = @{},
+                [int[]]$TotalCenterCols = @(),
+                [object[]]$Sections = @(),
+                [scriptblock]$BuildCharts = $null
+            )
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $sheetNames.Add($SheetName)
+            $sheetIdx = $sheetNames.Count
+            $layout = @{}
+            $charts = @()
+            $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [System.IO.Compression.CompressionLevel]::Optimal)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
+            try {
+                $merges = New-Object System.Collections.Generic.List[string]
+                $endL = ColLetterCmp $Headers.Count
+                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+                $sw.Write('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
+                $sw.Write('<sheetViews><sheetView showGridLines="0" workbookViewId="0"><pane ySplit="4" topLeftCell="A5" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
+                $sw.Write('<sheetFormatPr defaultRowHeight="22"/>')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $ColWidths)
+                $sw.Write('<sheetData>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $Headers.Count, 1, $Title)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $Headers.Count, 2, $Subtitle)
+                $sw.Write('<row r="3" ht="10" customHeight="1"/>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, 4, 28.0, $Headers, 3)
+                $jRows = ConvertTo-JaggedRows $Rows
+                $rNum = [AuroraAnalyzer.OoxmlSheetWriter]::WriteComparisonTableRows(
+                    $sw, $sst, $merges, 5, $Headers.Count, $jRows, $ColWidths,
+                    $NumColStyles, $StatusCol, $AlertCol, $SignedDeltaCols, $CenterCols, $WrapCols,
+                    $CancelState, $pumpAction)
+                $layout['main'] = @{ HeaderRow = 4; FirstRow = 5; LastRow = $rNum - 1; Count = $jRows.Length }
+
+                $filterLast = [Math]::Max(4, $rNum - 1)
+                if ($null -ne $TotalRowValues -and $jRows.Length -gt 0) {
+                    Write-CmpTotalRow -Sw $sw -RowNum $rNum -Values $TotalRowValues -ColStyles $TotalColStyles -CenterCols $TotalCenterCols
+                    $rNum++
+                }
+
+                foreach ($sec in $Sections) {
+                    $rNum++
+                    $titleRow = $rNum
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $Headers.Count, 49, [string]$sec.Title)
+                    $secHdrs = [string[]]$sec.Headers
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, ($titleRow + 1), 28.0, $secHdrs, 3)
+                    $secJRows = ConvertTo-JaggedRows $sec.Rows
+                    $get = { param($k, $d) if ($sec.ContainsKey($k) -and $null -ne $sec[$k]) { $sec[$k] } else { $d } }
+                    $next = [AuroraAnalyzer.OoxmlSheetWriter]::WriteComparisonTableRows(
+                        $sw, $sst, $merges, ($titleRow + 2), $secHdrs.Count, $secJRows, $ColWidths,
+                        (& $get 'NumColStyles' @{}), ([int](& $get 'StatusCol' 0)), ([int](& $get 'AlertCol' 0)),
+                        ([int[]]@(& $get 'SignedDeltaCols' @())), ([int[]]@(& $get 'CenterCols' @())), ([int[]]@(& $get 'WrapCols' @())),
+                        $CancelState, $pumpAction)
+                    if ($sec.ContainsKey('Key')) {
+                        $layout[[string]$sec.Key] = @{ TitleRow = $titleRow; HeaderRow = $titleRow + 1; FirstRow = $titleRow + 2; LastRow = $next - 1; Count = $secJRows.Length }
+                    }
+                    $rNum = [Math]::Max($next, $titleRow + [int](& $get 'MinRows' 0))
+                }
+                $layout['end'] = $rNum
+
+                if ($null -ne $BuildCharts) {
+                    $charts = @((& $BuildCharts $layout) | Where-Object { $null -ne $_ })
+                }
+
+                $sw.Write('</sheetData>')
+                $sw.Write("<autoFilter ref=`"A4:${endL}${filterLast}`"/>")
+                $sw.Write("<mergeCells count=`"$($merges.Count)`">")
+                foreach ($mg in $merges) { $sw.Write("<mergeCell ref=`"$mg`"/>") }
+                $sw.Write('</mergeCells>')
+                $sw.Write('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
+                $sw.Write('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+                if ($charts.Count -gt 0) { $sw.Write('<drawing r:id="rIdDrw1"/>') }
+                $sw.Write('</worksheet>')
+            }
+            finally { $sw.Dispose() }
+            if ($charts.Count -gt 0) { Write-CmpSheetChartsNow $sheetIdx $charts }
+        }
+
+        function Stream-CmpMultiSectionSheetEntry {
+            param(
+                [string]$SheetName,
+                [string]$Title,
+                [string]$Subtitle,
+                [double[]]$ColWidths,
+                [object[]]$Sections
+            )
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $sheetNames.Add($SheetName)
+            $sheetIdx = $sheetNames.Count
+            $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [System.IO.Compression.CompressionLevel]::Optimal)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), $utf8NoBom, 65536)
+            try {
+                $merges = New-Object System.Collections.Generic.List[string]
+                $sw.Write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+                $sw.Write('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+                $sw.Write('<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>')
+                $sw.Write('<sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>')
+                $sw.Write('<sheetFormatPr defaultRowHeight="22"/>')
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $ColWidths)
+                $sw.Write('<sheetData>')
+
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $ColWidths.Count, 1, $Title)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $ColWidths.Count, 2, $Subtitle)
+                $sw.Write('<row r="3" ht="10" customHeight="1"/>')
+
+                $rNum = 4
+                foreach ($sec in $Sections) {
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $rNum, 25.0, $ColWidths.Count, 49, [string]$sec.Title)
+                    $rNum++
+                    $secHdrs = [string[]]$sec.Headers
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, $rNum, 26.0, $secHdrs, 3)
+                    $rNum++
+                    $secJRows = ConvertTo-JaggedRows $sec.Rows
+                    $get = { param($k, $d) if ($sec.ContainsKey($k) -and $null -ne $sec[$k]) { $sec[$k] } else { $d } }
+                    $rNum = [AuroraAnalyzer.OoxmlSheetWriter]::WriteComparisonMultiSectionRows(
+                        $sw, $sst, $merges, $rNum, $secHdrs.Count, $secJRows, $ColWidths,
+                        (& $get 'NumStyles' @{}), ([int](& $get 'StatusCol' 0)), ([int](& $get 'AlertCol' 0)),
+                        ([int[]]@(& $get 'SignedCols' @())), ([int[]]@(& $get 'InvertSignedCols' @())),
+                        ([int[]]@(& $get 'CenterCols' @())), ([int[]]@(& $get 'WrapCols' @())),
+                        $CancelState, $pumpAction)
+                    $rNum++
+                }
+
+                $sw.Write('</sheetData>')
+                $sw.Write("<mergeCells count=`"$($merges.Count)`">")
+                foreach ($mg in $merges) { $sw.Write("<mergeCell ref=`"$mg`"/>") }
+                $sw.Write('</mergeCells>')
+                $sw.Write('<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>')
+                $sw.Write('<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>')
+                $sw.Write('</worksheet>')
+            }
+            finally { $sw.Dispose() }
+        }
+
+        # Stream each of the 8 comparison worksheets directly into the ZIP archive.
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 01_比較サマリー...' 48 }
+        Stream-CmpSummarySheetEntry
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 02_全テーブル比較一覧...' 56 }
+        Stream-CmpSheetEntry -SheetName '02_全テーブル比較一覧' `
+            -Title '全テーブル テスト開始前・開始後 比較一覧 (件数推移・行変動・変更/不変列数・ハッシュ照合)' -Subtitle $subInfo `
+            -Headers @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始後レコード数', 'レコード増減', '増減率', '増減速度(件/分)', '行変動内訳 (挿入/更新/削除)', '開始前列数', '開始後列数', '列数増減', '変更列数', '不変列数', '内容ハッシュ', '開始前CSV(KB)', '開始後CSV(KB)', 'CSV増減(KB)', '開始前InnoDB(KB)', '開始後InnoDB(KB)', 'InnoDB増減(KB)', '主な変更内容・所見', '警告・注意点') `
+            -Rows $cmpData.S2Rows -ColWidths @(5, 22, 20, 15, 13, 13, 12, 10, 11, 26, 9, 9, 9, 9, 9, 16, 12, 12, 12, 13, 13, 13, 38, 28) `
+            -NumColStyles @{1=6;5=6;6=6;7=14;8=20;9=18;11=6;12=6;13=14;14=6;15=6;17=8;18=8;19=16;20=12;21=12;22=18} `
+            -StatusCol 3 -AlertCol 24 -SignedDeltaCols @(7,9,13,19,22) -CenterCols @(1,3,4,11,12,13,14,15,16) -WrapCols @(10,23,24) `
+            -TotalRowValues $cmpData.S2Total -TotalColStyles @{5=35;6=35;7=36;8=47;9=40;14=35;15=35;17=37;18=37;19=38;20=39;21=39;22=40} -TotalCenterCols @(3,14,15)
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 03_更新のあったテーブル...' 64 }
+        $s3Sections = @()
+        if ($cmpData.S3DelRows.Count -gt 0) {
+            $s3Sections = @(@{ Key = 'deleted'; Title = $script:DeletedTablesSectionTitle; Headers = @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始前列数', '開始前CSV(KB)', '警告・注意点'); Rows = $cmpData.S3DelRows; NumColStyles = @{1=6;5=6;6=6;7=8}; StatusCol = 3; AlertCol = 8; CenterCols = @(1,3,4,6); WrapCols = @(8) })
+        }
+        Stream-CmpSheetEntry -SheetName '03_更新のあったテーブル' `
+            -Title '更新のあったテーブル一覧 (既存データ更新・レコード減少・追加＋更新併用 / 変更・不変カラム明示)' -Subtitle $subInfo `
+            -Headers @('No', 'テーブル名', '判定区分', '推定役割', '開始前レコード数', '開始後レコード数', 'レコード増減', '行変動内訳 (挿入/更新/削除)', '内容ハッシュ', '開始前平均行長(B)', '開始後平均行長(B)', '平均行長増減(B)', 'CSV増減(KB)', '変化列数', '変更検出カラム', '変更なしカラム', '具体的な変更内容', '警告・注意点') `
+            -Rows $cmpData.S3Rows -ColWidths @(5, 22, 20, 15, 13, 13, 12, 24, 16, 13, 13, 12, 12, 9, 24, 24, 38, 28) `
+            -NumColStyles @{1=6;5=6;6=6;7=14;10=12;11=12;12=18;13=16;14=6} `
+            -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7,12,13) -CenterCols @(1,3,4,9,14) -WrapCols @(8,15,16,17,18) `
+            -Sections $s3Sections `
+            -BuildCharts {
+                param($s3Layout)
+                if ($cmpData.S3Rows.Count -ge 1) {
+                    $uLast = 4 + [Math]::Min(15, $cmpData.S3Rows.Count)
+                    $u0 = [int]$s3Layout['end'] + 1
+                    return @((New-OxChart -Kind 'bar' -Title '更新テーブル別 変更検出カラム数 (一覧上位15件)' -Sheet '03_更新のあったテーブル' -CatCol 'B' -ValCols @('N') -Names @('変更検出カラム数') -Colors @('4D4D4D') `
+                        -FirstRow 5 -LastRow $uLast -FromCol 0 -FromRow $u0 -ToCol 9 -ToRow ($u0 + 17) -Labels $true -Reverse $true))
+                }
+                return @()
+            }
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 04_追加のあったテーブル...' 72 }
+        Stream-CmpSheetEntry -SheetName '04_追加のあったテーブル' `
+            -Title '追加のあったテーブル一覧 (新規テーブル追加 ＆ レコード増加テーブル)' -Subtitle $subInfo `
+            -Headers @('No', 'テーブル名', '追加種別', '推定役割', '開始前レコード数', '開始後レコード数', '追加レコード数', '増加率', '増加速度(件/分)', '行変動内訳', '列数', '開始前CSV(KB)', '開始後CSV(KB)', 'CSV増加(KB)', 'InnoDB増加(KB)', 'PK/UK候補', '変更サマリー', '警告・注意点') `
+            -Rows $cmpData.S4Rows -ColWidths @(5, 22, 18, 15, 13, 13, 13, 10, 11, 24, 7, 12, 12, 12, 13, 18, 36, 26) `
+            -NumColStyles @{1=6;5=6;6=6;7=14;8=20;9=18;11=6;12=8;13=8;14=16;15=18} `
+            -StatusCol 3 -AlertCol 18 -SignedDeltaCols @(7,9,14,15) -CenterCols @(1,3,4,11) -WrapCols @(10,17,18) `
+            -TotalRowValues $cmpData.S4Total -TotalColStyles @{5=35;6=35;7=36;8=47;14=38;15=40} -TotalCenterCols @(3) `
+            -BuildCharts {
+                param($s4Layout)
+                if ($cmpData.S4Rows.Count -ge 1) {
+                    $aLast = 4 + [Math]::Min(15, $cmpData.S4Rows.Count)
+                    $a0 = [int]$s4Layout['end'] + 1
+                    return @((New-OxChart -Kind 'bar' -Title 'テーブル別 追加レコード数 (一覧上位15件)' -Sheet '04_追加のあったテーブル' -CatCol 'B' -ValCols @('G') -Names @('追加レコード数') -Colors @('1A2B4C') `
+                        -FirstRow 5 -LastRow $aLast -FromCol 0 -FromRow $a0 -ToCol 9 -ToRow ($a0 + 17) -Labels $true -Reverse $true))
+                }
+                return @()
+            }
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 05_変更のなかったテーブル...' 78 }
+        Stream-CmpSheetEntry -SheetName '05_変更のなかったテーブル' `
+            -Title '変更のなかったテーブル一覧 (開始前後で件数・サイズ・統計・値ハッシュ一致)' -Subtitle $subInfo `
+            -Headers @('No', 'テーブル名', '判定区分', '推定役割', '照合根拠', 'レコード数', '列数', 'CSVサイズ(KB)', '推定InnoDB(KB)', '平均行長(B)', '平均NULL率', 'PK/UK候補', '日時カラム', '既存警告・注意点') `
+            -Rows $cmpData.S5Rows -ColWidths @(5, 24, 14, 15, 22, 13, 8, 14, 15, 12, 11, 20, 20, 30) `
+            -NumColStyles @{1=6;6=6;7=6;8=8;9=12;10=12;11=10} `
+            -StatusCol 3 -AlertCol 14 -CenterCols @(1,3,4,5,7) -WrapCols @(12,13,14) `
+            -TotalRowValues $cmpData.S5Total -TotalColStyles @{6=35;8=37;9=39} -TotalCenterCols @(3)
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 06_カラム・統計差分詳細...' 83 }
+        Stream-CmpSheetEntry -SheetName '06_カラム・統計差分詳細' `
+            -Title 'カラム・分布・数値・日時・DDL・ハッシュ 統計差分詳細一覧 (変更検出の根拠データ)' -Subtitle $subInfo `
+            -Headers @('テーブル名', 'カラム名', '差分カテゴリ', '指標名', 'テスト開始前', 'テスト開始後', '差分・変化内容', '重要度') `
+            -Rows $cmpData.S6Rows -ColWidths @(22, 20, 16, 24, 24, 24, 28, 10) `
+            -AlertCol 8 -CenterCols @(3,8) -WrapCols @(5,6,7)
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 07_全カラム比較一覧...' 88 }
+        Stream-CmpSheetEntry -SheetName '07_全カラム比較一覧' `
+            -Title '全カラム 変更あり・変更なし 比較マトリクス (オートフィルタで変更あり/変更なしを即座に抽出可能)' -Subtitle $subInfo `
+            -Headers @('No', 'テーブル名', 'カラム名', 'テーブル判定', 'カラム判定', '内容ハッシュ', '推定データ型 (前→後)', 'DDL型 / キー・役割', '有効件数増減', 'NULL件数 (前→後)', 'ユニーク数 (前→後)', 'バイト長 (平均/最大)', '最小値/最古 (前→後)', '最大値/最新 (前→後)', '最頻値Top1 (前→後)', '数値合計増減', '差分件数', '変更内容サマリー / 無変更根拠', '重要度') `
+            -Rows $cmpData.S7Rows -ColWidths @(5, 20, 20, 18, 22, 16, 20, 22, 12, 18, 18, 22, 20, 20, 22, 14, 9, 36, 10) `
+            -NumColStyles @{1=6;9=14;17=6} `
+            -StatusCol 5 -AlertCol 19 -SignedDeltaCols @(9) -CenterCols @(1,4,5,6,17,19) -WrapCols @(7,8,12,13,14,15,18) `
+            -TotalRowValues $cmpData.S7Total -TotalColStyles @{17=35} -TotalCenterCols @(5,17)
+
+        if ($null -ne $LogCallback) { & $LogCallback 'シート作成中: 08_性能・DB・時系列・品質変化...' 93 }
+        $s8Sections = @(
+            @{ Title = ("1. 性能リスク・警告の推移 (新規発生 {0} / 悪化 {1} / 解消 {2} / 継続 {3})" -f $Comparison.NewWarningCount, $Comparison.WorsenedWarningCount, $Comparison.ResolvedWarningCount, $Comparison.OngoingWarningCount); Headers = @('変化状態', '重要度', 'カテゴリ', 'テーブル名', 'カラム名', '開始前指標', '開始後指標', '影響・推奨アクション'); Rows = $cmpData.S8WarnRows; CenterCols = @(1,2,3); WrapCols = @(6,7,8); StatusCol = 1; AlertCol = 2 },
+            @{ Title = ("2. テーブル間リレーション・FK参照整合性・1:Nファンアウト変化 (孤立行増減: {0}{1:#,##0}行)" -f $(if ($Comparison.OrphanRowDelta -gt 0) { '+' } else { '' }), $Comparison.OrphanRowDelta); Headers = @('変化状態', 'リレーション (親.PK → 子.FK)', '開始前一致率', '開始後一致率', '開始前孤立行', '開始後孤立行', '孤立行増減', '最大ファンアウト(前→後)', 'リスク変化', '所見'); Rows = $cmpData.S8RelRows; NumStyles = @{3=10;4=10;5=6;6=6;7=14}; SignedCols = @(7); InvertSignedCols = @(7); CenterCols = @(1,8,9); WrapCols = @(2,9,10); StatusCol = 1 },
+            @{ Title = $cmpData.S8TsTitle; Headers = @('粒度', '対象テーブル.日時カラム', '期間・時間帯', '開始前件数', '開始後件数', '増減件数', '増減率'); Rows = $cmpData.S8TsRows; NumStyles = @{4=6;5=6;6=14;7=20}; SignedCols = @(6); CenterCols = @(1,3) },
+            @{ Title = '4A. Aurora / MySQL 実物理容量 (Data/Index/断片化) ＆ AUTO_INCREMENT 推移 (DB直接分析時)'; Headers = @('テーブル名', '実Data前(KB)', '実Data後(KB)', 'Data増減(KB)', '実Index前(KB)', '実Index後(KB)', 'Index増減(KB)', '断片化空き増減(KB)', 'AI開始前', 'AI開始後', 'AUTO_INCREMENT増減/ギャップ'); Rows = $cmpData.S8PhysRows; NumStyles = @{2=12;3=12;4=18;5=12;6=12;7=18;8=18;9=6;10=6}; SignedCols = @(4,7,8); CenterCols = @(11); WrapCols = @(11); AlertCol = 11 },
+            @{ Title = '4B. Aurora / MySQL サーバー負荷統計差分 (SHOW GLOBAL STATUS テスト前後比較)'; Headers = @('カテゴリ', 'サーバー指標', '開始前', '開始後', 'テスト期間増分', '平均レート(/秒)', '判定', '性能試験上の意味・所見'); Rows = $cmpData.S8SrvRows; CenterCols = @(1,7); WrapCols = @(8); AlertCol = 7 },
+            @{ Title = '4C. DDLスキーマ・インデックス・統計設定・外部キー制約 変更一覧 (DB接続分析時)'; Headers = @('テーブル名', '種別', '対象名', '変更区分', '開始前定義', '開始後定義', '重要度', '備考'); Rows = $cmpData.S8SchRows; CenterCols = @(2,4,7); WrapCols = @(5,6,8); AlertCol = 7 },
+            @{ Title = '5. JMeter 並列適性・一意キー候補の変化'; Headers = @('変化状態', 'テーブル名', 'キーカラム', 'データ型', '開始前キー数', '開始後キー数', 'キー数増減', 'JMeter並列適性 (前→後)'); Rows = $cmpData.S8JmRows; NumStyles = @{5=6;6=6;7=14}; SignedCols = @(7); CenterCols = @(1,4); WrapCols = @(8); StatusCol = 1 }
+        )
+        Stream-CmpMultiSectionSheetEntry -SheetName '08_性能・DB・時系列・品質変化' `
+            -Title 'テスト有意情報サマリー (性能警告推移・FK整合性・時系列増分・Aurora/MySQL負荷＆物理容量・JMeter適性)' -Subtitle $subInfo `
+            -ColWidths @(16, 24, 16, 16, 15, 15, 16, 18, 22, 34, 24) -Sections $s8Sections
+
+        $hasSharedStrings = $sst.UniqueCount -gt 0
+        if ($hasSharedStrings) {
+            if ($null -ne $PumpCallback) { & $PumpCallback }
+            if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $ssEntry = $zip.CreateEntry('xl/sharedStrings.xml', [System.IO.Compression.CompressionLevel]::Optimal)
+            $ssSw = New-Object System.IO.StreamWriter($ssEntry.Open(), $utf8NoBom, 65536)
+            try { $sst.WriteSharedStringsXml($ssSw) } finally { $ssSw.Dispose() }
+        }
+
+        $wbSheetsSb = New-Object System.Text.StringBuilder
+        $wbRelsSb = New-Object System.Text.StringBuilder
+        $sheetCtSb = New-Object System.Text.StringBuilder
+        [void]$wbRelsSb.Append('<Relationship Id="rIdStyle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>')
+        if ($hasSharedStrings) {
+            [void]$wbRelsSb.Append('<Relationship Id="rIdSharedStrings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>')
+        }
+        for ($i = 0; $i -lt $sheetNames.Count; $i++) {
+            $idx = $i + 1
+            [void]$wbSheetsSb.Append("<sheet name=`"$(XmlEscCmp $sheetNames[$i])`" sheetId=`"$idx`" r:id=`"rId$idx`"/>")
+            [void]$wbRelsSb.Append("<Relationship Id=`"rId$idx`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$idx.xml`"/>")
+            [void]$sheetCtSb.Append("<Override PartName=`"/xl/worksheets/sheet$idx.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>")
+        }
+
+        $ctSst = if ($hasSharedStrings) { '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>' } else { '' }
+        Add-CmpZipText '[Content_Types].xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + $ctSst + $sheetCtSb.ToString() + $ctExtraSb.ToString() + '</Types>')
+        Add-CmpZipText '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+        Add-CmpZipText 'xl/workbook.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $wbSheetsSb.ToString() + '</sheets></workbook>')
+        Add-CmpZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' + $wbRelsSb.ToString() + '</Relationships>')
         Add-CmpZipText 'xl/styles.xml' $stylesXml
 
         $zip.Dispose()
@@ -21006,6 +20908,7 @@ function Export-ComparisonToOpenXml {
         if ($null -ne $LogCallback) { & $LogCallback "比較Excelファイル保存中: $OutputPath" 98 }
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
         [AuroraAnalyzer.AtomicFile]::Publish($stagingPath, $OutputPath)
+        if ($null -ne $LogCallback) { & $LogCallback "テスト前後比較Excelレポート出力完了: $OutputPath" 100 }
     }
     finally {
         try { if ($null -ne $zip) { $zip.Dispose() } }

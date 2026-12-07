@@ -3533,6 +3533,84 @@ namespace AuroraTestMock
     $cmpStyles = Read-RevZipText $cmpOutXml 'xl/styles.xml'
     $xf50 = @([regex]::Matches(($cmpStyles -split '<cellXfs')[1], '<xf [^>]*>'))[50].Value
     Assert-True ($cmp2Xml -match '<c r="H\d+" s="50"><v>-0\.5</v>' -and $xf50 -match 'fontId="4"') "04-#9 A negative growth rate keeps its sign and uses the burgundy style in OpenXML"
+    $cmpZipNames = @(Get-RevZipNames $cmpOutXml)
+    $cmpWbRels = Read-RevZipText $cmpOutXml 'xl/_rels/workbook.xml.rels'
+    Assert-True (($cmpZipNames -contains 'xl/sharedStrings.xml') -and ($cmpCt -match 'sharedStrings\+xml') -and ($cmpWbRels -match 'sharedStrings\.xml')) "03-#5 OpenXML comparison workbook streams repeated strings via xl/sharedStrings.xml"
+    $cmpXfCount = ([regex]::Matches(($cmpStyles -split '<cellXfs')[1], '<xf\b')).Count
+    $cmpBadStyleRefs = 0
+    foreach ($sn in ($cmpZipNames | Where-Object { $_ -match '^xl/worksheets/sheet\d+\.xml$' })) {
+        $sx = Read-RevZipText $cmpOutXml $sn
+        foreach ($sm in [regex]::Matches($sx, '<c [^>]*\bs="(\d+)"')) {
+            if ([int]$sm.Groups[1].Value -ge $cmpXfCount) { $cmpBadStyleRefs++ }
+        }
+    }
+    Assert-True ($cmpXfCount -eq 64 -and $cmpBadStyleRefs -eq 0) "02-#1 OpenXML comparison workbook cellXfs covers all emitted style indices (xfs=$cmpXfCount, outOfRange=$cmpBadStyleRefs)"
+    $cmp1 = @(Get-RevSheetCells $cmpOutXml '01_比較サマリー')
+    $cmp1Texts = @($cmp1 | ForEach-Object { $_.Text })
+    Assert-True (($cmp1Texts -contains '比較対象テーブル (変更/不変)') -and ($cmp1Texts -contains '参照シート') -and ($cmp1Texts -contains '警告・注意点') -and ($cmp1Texts -contains '3. テスト前後比較 総合所見・性能試験チェックポイント')) "02-#1 OpenXML comparison 01_比較サマリー matches COM (KPI bands, 12-col tables, and insights section)"
+
+    # OpenXML comparison parity edge cases: UnverifiedNote, unrounded Sheet 5 total, unknown FK counts, >80 TS truncation, and 0-table chart guard
+    $edgeCmp = New-Object AuroraAnalyzer.AnalysisComparisonResult
+    $edgeCmp.ComparedAt = [DateTime]::new(2026, 5, 1, 12, 0, 0)
+    $edgeCmp.BeforeFileName = 'before_edge.xlsx'
+    $edgeCmp.AfterFileName = 'after_edge.xlsx'
+    $edgeCmp.PrecisionLabel = 'CustomXML'
+    $edgeCmp.TotalUniqueTableCount = 1
+    $edgeCmp.UnchangedTableCount = 1
+    $edgeTbl = New-Object AuroraAnalyzer.TableComparisonItem
+    $edgeTbl.TableName = 'm_static'
+    $edgeTbl.PrimaryStatus = '変更なし'
+    $edgeTbl.IsUnchanged = $true
+    $edgeTbl.ContentHashStatus = '一致'
+    $edgeTbl.UnverifiedNote = '未照合（片側のみ取得: INDEX）'
+    $edgeTbl.AfterRows = 10
+    $edgeTbl.AfterCols = 2
+    $edgeTbl.AfterSizeKB = 1.2345
+    $edgeTbl.AfterInnoDbKB = 16.789
+    $edgeTbl.AfterWarning = '正常'
+    $edgeCmp.AllTables.Add($edgeTbl)
+    $edgeCmp.UnchangedTables.Add($edgeTbl)
+    $edgeRel = New-Object AuroraAnalyzer.RelationshipComparisonItem
+    $edgeRel.Status = '変化なし'
+    $edgeRel.RelationKey = 'big_parent.id → big_child.parent_id'
+    $edgeRel.CountsUnknown = $true
+    $edgeRel.FanOutUnknown = $true
+    $edgeRel.Note = '件数未算出（種類数上限）'
+    $edgeCmp.RelationshipComparisons.Add($edgeRel)
+    for ($ti = 1; $ti -le 85; $ti++) {
+        $tsd = New-Object AuroraAnalyzer.TimeSeriesDeltaItem
+        $tsd.Granularity = '日別'
+        $tsd.TableColumn = 'orders.created_at'
+        $tsd.PeriodLabel = ('2026-05-{0:00}' -f (($ti % 28) + 1))
+        $tsd.BeforeCount = 10
+        $tsd.AfterCount = if ($ti -eq 1) { 5 } else { 12 }
+        $tsd.DeltaCount = $tsd.AfterCount - $tsd.BeforeCount
+        $tsd.HasGrowthRate = $true
+        $tsd.GrowthRate = [double]$tsd.DeltaCount / 10.0
+        $edgeCmp.TimeSeriesDeltas.Add($tsd)
+    }
+    $edgeCmpXml = Join-Path $revDir 'cmp_edge_openxml.xlsx'
+    Export-ComparisonToOpenXml -Comparison $edgeCmp -OutputPath $edgeCmpXml
+    $edgeS5 = @(Get-RevSheetCells $edgeCmpXml '05_変更のなかったテーブル')
+    $edgeS5Texts = @($edgeS5 | ForEach-Object { $_.Text })
+    $edgeS5TotSz = @($edgeS5 | Where-Object { $_.Col -eq 'H' -and $_.Row -eq 6 -and $_.IsNumber })
+    Assert-True (($edgeS5Texts -contains 'ハッシュ一致（注記/未照合あり）') -and ($edgeS5Texts -contains '未照合（片側のみ取得: INDEX）') -and $edgeS5TotSz.Count -eq 1 -and [Math]::Abs([double]$edgeS5TotSz[0].Text - 1.2345) -lt 1e-9) "02-#1 OpenXML comparison 05 sheet shows UnverifiedNote caveat and unrounded total size"
+    $edgeS8 = @(Get-RevSheetCells $edgeCmpXml '08_性能・DB・時系列・品質変化')
+    $edgeS8Texts = @($edgeS8 | ForEach-Object { $_.Text })
+    $edgeRelRow = @($edgeS8 | Where-Object { $_.Col -eq 'B' -and $_.Text -eq 'big_parent.id → big_child.parent_id' })
+    $edgeRelCells = if ($edgeRelRow.Count -eq 1) { @($edgeS8 | Where-Object { $_.Row -eq $edgeRelRow[0].Row -and $_.Col -in @('C','D','E','F','G') }) } else { @() }
+    $edgeS8Raw = Read-RevZipText $edgeCmpXml 'xl/worksheets/sheet8.xml'
+    Assert-True ($edgeRelCells.Count -eq 5 -and @($edgeRelCells | Where-Object { $_.Text -eq '未算出' -and -not $_.IsNumber }).Count -eq 5 -and ($edgeS8Texts -contains '3. テスト期間中の時系列アクティビティ増分 (上位80件 / 全85件・月別/日別/時間帯別)') -and ($edgeS8Raw -match 's="50"><v>-0\.5</v>')) "02-#1 / 04-#6 OpenXML comparison 08 sheet prints 未算出 for unknown FK stats, shows 80/85 truncation note, and styles negative TS growth rate with s=50"
+
+    $emptyCmp = New-Object AuroraAnalyzer.AnalysisComparisonResult
+    $emptyCmp.ComparedAt = [DateTime]::new(2026, 5, 1, 12, 0, 0)
+    $emptyCmp.BeforeFileName = 'empty_b.xlsx'
+    $emptyCmp.AfterFileName = 'empty_a.xlsx'
+    $emptyCmp.PrecisionLabel = 'CustomXML'
+    $emptyCmpXml = Join-Path $revDir 'cmp_empty_openxml.xlsx'
+    Export-ComparisonToOpenXml -Comparison $emptyCmp -OutputPath $emptyCmpXml
+    $emptyCharts = @(Get-RevZipNames $emptyCmpXml | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
+    Assert-True ($emptyCharts.Count -eq 0) "04-#4 Empty 0-table OpenXML comparison emits 0 chart parts (no empty doughnut chart)"
 
     # ---- 11.9 DB-backed report and comparison (02: #2 / 01: #9 #25 / 03: #7) ----
     $rich2 = New-Object AuroraTestMock.RichDirectDbMockServer
