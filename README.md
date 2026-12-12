@@ -26,7 +26,7 @@ Windows 11 の **PowerShell 5.1 標準機能のみ** で動作する、A5:SQL Mk
    - **既存CSVフォルダを分析してExcel生成**: すでにA5:SQL Mk-2等で一括エクスポートしたCSVフォルダを指定して分析レポートのみを生成します。
    - **CSV一括出力のみ**: 対象DBの全 `BASE TABLE` をCSVファイルとして一括エクスポートします。
    - **テスト前後の分析ファイル2件を比較してExcel生成**: テスト開始前に取得した分析Excel (`.xlsx`) とテスト開始後に取得した分析Excel (`.xlsx`) の2ファイルを指定し、更新のあったテーブル・追加のあったテーブル・変更のなかったテーブルおよびカラム/統計差分をまとめた比較Excelレポートを出力します（DB直接分析で出力したファイルもそのまま比較可能）。
-3. **入力 / CSV保存フォルダ**（直接分析モード時は不要、比較モード時は **テスト開始前 / 開始後の分析ファイル2件**）と **出力先Excel (.xlsx)** を参照ボタンから指定し、必要に応じて **［詳細分析を出力する］**（`04_分布・割合分析` 〜 `08_性能試験ガイド・警告` の5シート追加出力）をチェックして、**実行開始** をクリックします。
+3. **入力 / CSV保存フォルダ**（直接分析モード時は不要、比較モード時は **テスト開始前 / 開始後の分析ファイル2件**）と **出力先Excel (.xlsx)** を参照ボタンから指定し、必要に応じて **［詳細分析を出力する］**（`04_分布・割合分析` 〜 `08_性能試験ガイド・警告` の5シート追加出力）をチェックして、**実行開始** をクリックします。DB接続を伴う分析モード（直接分析・CSV一括出力＋分析）では、**［RDS Proxy接続・SQL性能シートを出力する］** をチェックすると `10_RDS Proxy接続・SQL性能` と `11_SQL別実行時間` の2シートを追加します（既定はオフ。チェックしない場合は計測も performance_schema の読み取りも行いません）。
 
 DBパスワードや SSH 秘密鍵のパスフレーズは実行時に入力します。ログ、進捗記録、Excel、エラーメッセージには出力しません。DB接続時（CSV一括出力・DB直接分析）は `SET SESSION TRANSACTION READ ONLY` のあと `START TRANSACTION READ ONLY` を実行し、すべての読み取り（`SELECT` / `SHOW`）を1つの読み取り専用トランザクション内で行って、最後に `COMMIT` します。既定の分離レベル（REPEATABLE READ）では、このトランザクション内のテーブル読み取りは同じ時点のスナップショットを参照します。
 
@@ -88,6 +88,9 @@ $env:AURORA_DB_PASSWORD = Read-Host 'DB password'   # 秘密情報は環境変�
 # ポータブル版からエクスポートしたDBリストと登録DB名を指定してCSV一括出力（-Resume で途中再開も可能）
 .\Run_AuroraCsvAnalyzer.bat -Mode ExportOnly -NoGui -Resume -A5DbListPath "E:\A5 SQL\接続先.a5dblist" -A5DbName "検証用Aurora" -InputFolder "C:\work\exported_csv"
 
+# RDS Proxy 経由で直接分析し、接続確立・認証・SQL実行時間のシート (10) と performance_schema のSQL別実行時間シート (11) を追加
+.\Run_AuroraCsvAnalyzer.bat -Mode DirectAnalyze -NoGui -A5DbName "aurora-proxy" -OutputPath "C:\work\direct_report.xlsx" -RdsProxyPerformance
+
 # テスト開始前・開始後の分析Excelファイル2件を比較して比較Excelレポートを生成
 .\Run_AuroraCsvAnalyzer.bat -Mode CompareAnalysis -NoGui -BeforeAnalysisPath "C:\work\before_analysis.xlsx" -AfterAnalysisPath "C:\work\after_analysis.xlsx" -OutputPath "C:\work\diff_report.xlsx"
 ```
@@ -95,7 +98,7 @@ $env:AURORA_DB_PASSWORD = Read-Host 'DB password'   # 秘密情報は環境変�
 **秘密情報の渡し方**: DBパスワードは環境変数 `AURORA_DB_PASSWORD`、SSH 秘密鍵のパスフレーズは `AURORA_SSH_PASSPHRASE` に設定して実行します（`-DbPassword` / `-SshPassphrase` を指定した場合はそちらが優先されます）。`.bat` は引数を `%*` でコマンド行へ書き戻さないため、`%名前%` がもう一度環境変数として展開されることはありません。`&` `|` `<` `>` `^` `"` は、cmd.exe がこの `.bat` を起動する時点で解釈することがあります。それらの文字を含む値は環境変数で渡してください。環境変数の値はプロセスのコマンドラインに現れません。
 
 `-IncludeTables` / `-ExcludeTables` はテーブル名の大文字小文字を区別して照合します（`Users` と `users` は別のテーブル）。`-Mode AnalyzeOnly` でも、CSV ファイル名（拡張子 `.csv` を除く）に同じ規則を適用します。`-MaxRowsPerTable` で行数を制限した場合、主キーのある表は主キーの列順で `ORDER BY` してから `LIMIT` するため、繰り返し実行しても同じ行を読みます。主キーの無い表は返却順の先頭であり、`02_テーブル一覧` の取得元に「行数上限は返却順（主キーなし）」と表示します。`BINARY` / `VARBINARY` / `BLOB` / `BIT` / `GEOMETRY` 列は、文字列に変換せず `0x` ＋16進数で出力・分析します。
-`-A5DbListPath` の指定時はそのファイルだけから登録DBを検索します。`-Mode DirectAnalyze` 指定時は `-InputFolder` は不要で、`-OutputPath` を省略した場合はカレントディレクトリに `Aurora_PerfAnalysis_<日時>.xlsx` を出力します。`-Resume` を指定すると、`-InputFolder` 内の出力済み有効CSVをスキップし、残りのテーブルのみをエクスポートしてから後続処理（分析・Excel出力）を実行します。`-DetailedAnalysis` を指定すると、既定の4シートに加えて詳細分析5シート（計9シート）を出力します。
+`-A5DbListPath` の指定時はそのファイルだけから登録DBを検索します。`-Mode DirectAnalyze` 指定時は `-InputFolder` は不要で、`-OutputPath` を省略した場合はカレントディレクトリに `Aurora_PerfAnalysis_<日時>.xlsx` を出力します。`-Resume` を指定すると、`-InputFolder` 内の出力済み有効CSVをスキップし、残りのテーブルのみをエクスポートしてから後続処理（分析・Excel出力）を実行します。`-DetailedAnalysis` を指定すると、既定の4シートに加えて詳細分析5シート（計9シート）を出力します。`-RdsProxyPerformance` を指定すると（GUIの［RDS Proxy接続・SQL性能シートを出力する］と同じ）、`DirectAnalyze` / `ExportAndAnalyze` で末尾に `10_RDS Proxy接続・SQL性能` と `11_SQL別実行時間` を追加します。`ExportOnly` など分析レポートを出力しないモードでは無視します。
 
 ## 出力Excelレポートの構成とデザイン仕様
 
@@ -140,6 +143,40 @@ DB直接分析とCSV出力＋分析では、読み取り専用セッションで
   - `06_時系列分析`: 日時の期間・出現日あたり平均・日次ピーク倍率・月別推移・時間帯別(00〜23時、時刻を持つ行のみ)分布・曜日別(月曜始まり)分布 ＋ 3種時系列グラフ
   - `07_リレーション・ファンアウト`: 親子テーブルのリレーション（根拠: 「宣言」= DBの外部キー定義、「名前推定」= 列名規則）、参照一致率、孤立レコード数、1:Nファンアウト倍率（平均/P50/P95/P99/最大）＋比較グラフ。キー集合が種類数上限を超えて数えられない項目は「未算出」と表示し、「正常・孤立0」とはしません
   - `08_性能試験ガイド・警告`: 重要度別の性能リスク・警告一覧（バーガンディ強調）、JMeter CSV Data Set並列適性評価
+
+### RDS Proxy 接続性能シート（`10_RDS Proxy接続・SQL性能`、チェック時のみ）
+
+本ツール自身が RDS Proxy 経由で Aurora Serverless v2（MySQL 8.4.7 互換）に接続したときの性能を、**接続確立**・**認証**・**SQLごとのクエリ実行時間** に分けて確認するシートです。GUI の ［RDS Proxy接続・SQL性能シートを出力する］ または CLI の `-RdsProxyPerformance` を指定した場合だけ、ほかのシートの後ろ（`09_インデックス・統計設定` の次）に出力します。計測の対象は本ツールがその実行で発行したSQLで、時間の計測のためのSQLは発行しません。**コンテナなど他のアプリが発行したSQLは、このシートではなく `11_SQL別実行時間` で確認します。** 指定しない場合は計測自体を行いません。
+
+1. **接続確立・認証 フェーズ別内訳**: TCP接続（名前解決を含む）・サーバー初期応答の受信・TLSハンドシェイク・MySQL認証の所要時間、構成比、接続開始からの経過と、合計行。認証プラグイン、認証経路（`fast_auth_success` / `perform_full_authentication` / `AuthSwitchRequest`）、TLSバージョン・暗号、サーバーバージョン・接続IDも表示します。SSHトンネル経由の場合はトンネル確立時間を参考行として表示します（合計には含みません）。
+2. **SQL区分別の実行時間**: セッション・トランザクション制御 / メタデータ取得 / データ取得（テーブル読込）ごとの件数・エラー件数・応答開始の平均と最大・実行完了／受信待ち／クライアント処理の合計・返却行数・受信バイト。
+3. **実行完了時間の長いSQL（上位15件）** と比較グラフ（応答開始 / 実行完了）。
+4. **計測方法と指標の読み方**: 各指標の計測範囲と、接続先ホスト名による RDS Proxy 判定。
+5. **実行SQL別の性能一覧（実行順）**: 全SQLの開始時刻・接続開始からの経過・応答開始・実行完了・受信待ち・クライアント処理・返却行数・受信バイト・結果（エラーはバーガンディで強調）。
+
+指標の定義:
+
+- **接続確立**: TCP接続開始から、初期ハンドシェイク受信、TLSネゴシエーション完了まで。RDS Proxy 経由ではクライアントと RDS Proxy の間の時間です。RDS Proxy がDB接続を割り当てる時間は、最初のSQLの応答開始に含まれる場合があります。
+- **認証**: HandshakeResponse 送信から OK パケット受信まで。RDS Proxy 経由では RDS Proxy がクライアントを認証します（`caching_sha2_password` は TLS 接続が必要）。
+- **応答開始**: COM_QUERY 送信から最初の応答パケット受信まで（DBでのSQL解析・実行開始＋RDS Proxy の中継＋ネットワーク往復）。
+- **実行完了**: COM_QUERY 送信から最終パケット受信まで。データ取得SQLは本ツールが受信しながら解析・CSV出力するため、その処理を含みます。
+- **受信待ち / クライアント処理**: 実行完了のうちソケット読取に要した時間と、それ以外（行の解析・集計・CSV書込）の時間です。
+- **RDS Proxy 判定**: 接続先ホスト名が `*.proxy-*.<リージョン>.rds.amazonaws.com`（カスタムエンドポイント `*.endpoint.proxy-*` を含む）かどうかで判定し、該当しない場合は「要確認」と表示します。DNS別名で RDS Proxy に接続している場合はそのまま参照できます。
+- 本ツールは全SQLを1つの読み取り専用トランザクションで実行するため、RDS Proxy（トランザクション境界でDB接続を多重化）経由でも計測中は同じDB接続を使います。
+
+時間は .NET の `Stopwatch` で計測し、ミリ秒（小数2桁表示）で出力します。計測を有効にした場合だけ、初回呼出しのJITコンパイル時間が計測値に入らないよう、MySQLクライアントの処理を事前にコンパイルしてから接続します。
+
+### SQL別実行時間シート（`11_SQL別実行時間`、チェック時のみ）
+
+DBで実行された**全SQL**（コンテナなど他のアプリが RDS Proxy 経由で発行したSQLを含む）の実行時間を、`performance_schema.events_statements_summary_by_digest` のSQLダイジェスト（値を `?` に置き換えて正規化したSQL）ごとに確認するシートです。`10_RDS Proxy接続・SQL性能` と同じチェック（`-RdsProxyPerformance`）で出力します。
+
+- 取得は読み取り（SELECT）だけで、DBセッションの**開始時と終了時**に各1回行います（`SELECT NOW(6), @@hostname, @@performance_schema` とダイジェスト表の参照）。統計のリセットは行いません。SQLの実際の値（`QUERY_SAMPLE_TEXT`）は読み取りません。取得は合計時間の上位10,000種類までで、シートには上位500種類を表示します。
+- シートの値は**サーバー起動または統計リセット以降の累計**です。実行回数、合計／平均／最大／P95／P99の実行時間（ms）、ロック待ち、返却・調査・影響行数、エラー・警告、一時ディスク表、フルスキャン、インデックス未使用、初回・最終実行時刻を表示し、合計時間の上位15種類をグラフにします。
+- `SELECT * FROM 各テーブル`・`SHOW FULL TABLES`・information_schema / performance_schema の参照は本ツールの分析用SQLと推定して集計から除外し、別表に示します。
+- 前提: performance_schema が有効（Aurora ではDBパラメータグループの `performance_schema`、または Performance Insights の設定）で、接続ユーザーに performance_schema の SELECT 権限があること。権限がない・無効の場合も処理は止めず、シートに理由を表示します。
+- performance_schema はインスタンス単位の統計で、RDS Proxy 経由では接続元が RDS Proxy になるため、アプリ別ではなくスキーマ単位まで区別できます。合計時間は DB 内の実行時間で、RDS Proxy の中継時間やネットワーク時間は含みません。
+
+**テスト期間中に実行されたSQLだけを確認する**には、テスト前とテスト後にこのチェックを付けて分析ファイルを作り、比較モードで比較します。両方のファイルにこの統計があると、比較レポートに `09_SQL別実行時間の変化` を追加します。値は「テスト前ファイルの終了時」から「テスト後ファイルの開始時」までの差分で、SQLごとに 新規 / 増加 / リセット後の累計（再起動などで統計がリセットされたSQL）/ 差分不明（テスト前の取得上限の外）を判定します。最大と P95 / P99 は差分を求められないため累計値です。テスト前と後で接続先インスタンス（`@@hostname`）が異なる場合は差分を算出しません。
 
 ### テスト前後比較Excelレポートの構成（8シート・グラフ付き / CSV未出力のDB直接分析完全対応）
 

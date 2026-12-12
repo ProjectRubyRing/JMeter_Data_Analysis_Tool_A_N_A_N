@@ -19,6 +19,9 @@
       グラフ付き。Excel COM優先、未インストール環境向けOpenXMLフォールバック対応)
     - テスト開始前・開始後の分析Excelファイル2件を比較し、更新・追加・変更なしテーブルと
       カラム/分布/数値/時系列差分をモノトーン基調Excelレポートとして出力
+    - (任意) RDS Proxy 経由の接続確立・認証時間と実行SQL別のクエリ実行時間を「10_RDS Proxy接続・SQL性能」、
+      performance_schema のSQLダイジェスト集計（他アプリのSQLを含む）を「11_SQL別実行時間」に出力。
+      テスト前後比較では差分を「09_SQL別実行時間の変化」に出力 (GUIのチェックボックス / -RdsProxyPerformance 指定時のみ)
 #>
 
 [CmdletBinding()]
@@ -66,6 +69,8 @@ param(
     [string]$A5DbListPath = '',
     [switch]$Resume,
     [switch]$DetailedAnalysis,
+    # Adds the 10_RDS Proxy接続・SQL性能 sheet (connection, authentication and statement timings of this run).
+    [switch]$RdsProxyPerformance,
 
     # Internal: the .bat launcher passes this so arguments are read from the cmd.exe command line
     # without a second %name% expansion. Not for users.
@@ -219,7 +224,7 @@ if ($ReplayLauncherArgs) {
         }
     }
 
-    $switches = @('DisableSsh', 'AllowPublicKeyRetrieval', 'OpenAfterCreate', 'NoGui', 'Resume', 'DetailedAnalysis', 'Verbose', 'Debug')
+    $switches = @('DisableSsh', 'AllowPublicKeyRetrieval', 'OpenAfterCreate', 'NoGui', 'Resume', 'DetailedAnalysis', 'RdsProxyPerformance', 'Verbose', 'Debug')
     $arrayParams = @('IncludeTables', 'ExcludeTables')
     $knownValueParams = @(
         'Mode', 'A5DbName', 'A5RegistryRoot', 'ConnectionStringOverride',
@@ -1750,6 +1755,119 @@ namespace AuroraAnalyzer
         }
     }
 
+    // Phase timings of one connection (recorded only while a MySqlTimingRecorder is attached).
+    // The phases are consecutive: TCP + greeting + TLS + authentication = TotalMs.
+    public sealed class MySqlConnectTiming
+    {
+        public int ConnectionNumber;
+        public DateTime StartedAt;
+        public string ConnectHost;
+        public int ConnectPort;
+        public string TargetHost;
+        public string SslModeRequested;
+        public double TcpConnectMs;      // BeginConnect (name resolution included) -> TCP connected
+        public double GreetingMs;        // TCP connected -> initial handshake packet received
+        public double TlsHandshakeMs;    // SSLRequest -> TLS negotiated (0 without TLS)
+        public double AuthMs;            // HandshakeResponse41 -> OK packet
+        public double TotalMs;
+        public bool TlsActive;
+        public string TlsProtocol;
+        public string TlsCipher;
+        public string ServerVersion;
+        public long ServerConnectionId;  // -1 = not received
+        public string AuthPlugin;
+        public string AuthPath;
+        public int AuthServerPackets;
+        public bool Succeeded;
+        public string FailedPhase;
+        public string Error;
+
+        public MySqlConnectTiming()
+        {
+            ConnectHost = ""; TargetHost = ""; SslModeRequested = ""; TlsProtocol = ""; TlsCipher = "";
+            ServerVersion = ""; AuthPlugin = ""; AuthPath = ""; FailedPhase = ""; Error = "";
+            ServerConnectionId = -1;
+        }
+
+        public double ConnectionEstablishMs { get { return TcpConnectMs + GreetingMs + TlsHandshakeMs; } }
+    }
+
+    // Timing of one COM_QUERY. ReceiveWaitMs is the time spent inside socket reads; the rest of TotalMs is
+    // client work (row parsing, CSV writing, statistics).
+    public sealed class MySqlQueryTiming
+    {
+        public int Sequence;
+        public int ConnectionNumber;
+        public DateTime StartedAt;
+        public double SinceConnectStartMs; // -1 = unknown
+        public string Sql;
+        public double FirstResponseMs;     // COM_QUERY sent -> first response packet read (-1 = no response)
+        public double TotalMs;             // COM_QUERY sent -> last packet read
+        public double ReceiveWaitMs;
+        public long Rows;                  // -1 = not known (the statement failed)
+        public long BytesReceived;
+        public long BytesSent;
+        public bool Succeeded;
+        public string Error;
+        internal long StartTimestamp;
+
+        public MySqlQueryTiming()
+        {
+            Sql = ""; Error = "";
+            FirstResponseMs = -1; SinceConnectStartMs = -1; Rows = -1;
+        }
+
+        public double ClientProcessingMs { get { return Math.Max(0.0, TotalMs - ReceiveWaitMs); } }
+    }
+
+    // Collects the connection and statement timings of the clients it is attached to. Thread-safe.
+    // Attaching it adds no SQL: only the statements the tool runs anyway are measured.
+    public sealed class MySqlTimingRecorder
+    {
+        private readonly object _sync = new object();
+        private readonly List<MySqlConnectTiming> _connections = new List<MySqlConnectTiming>();
+        private readonly List<MySqlQueryTiming> _queries = new List<MySqlQueryTiming>();
+
+        public MySqlTimingRecorder()
+        {
+            EndpointHost = ""; DatabaseName = ""; SslMode = "";
+            SshTunnelMs = -1;
+        }
+
+        public string EndpointHost { get; set; }
+        public int EndpointPort { get; set; }
+        public string DatabaseName { get; set; }
+        public string SslMode { get; set; }
+        public bool UsedSshTunnel { get; set; }
+        public double SshTunnelMs { get; set; } // -1 = no tunnel
+
+        public int ConnectionCount { get { lock (_sync) { return _connections.Count; } } }
+        public int QueryCount { get { lock (_sync) { return _queries.Count; } } }
+
+        public MySqlConnectTiming[] GetConnections() { lock (_sync) { return _connections.ToArray(); } }
+        public MySqlQueryTiming[] GetQueries() { lock (_sync) { return _queries.ToArray(); } }
+
+        internal MySqlConnectTiming BeginConnection()
+        {
+            lock (_sync)
+            {
+                MySqlConnectTiming c = new MySqlConnectTiming();
+                c.ConnectionNumber = _connections.Count + 1;
+                _connections.Add(c);
+                return c;
+            }
+        }
+
+        internal void AddQuery(MySqlQueryTiming q)
+        {
+            lock (_sync)
+            {
+                q.Sequence = _queries.Count + 1;
+                _queries.Add(q);
+            }
+        }
+    }
+
     public class MySql84Client : IDisposable
     {
         private const uint CLIENT_LONG_PASSWORD = 0x00000001;
@@ -1779,8 +1897,99 @@ namespace AuroraAnalyzer
         private OperationCancelState _cancelState;
         private IDisposable _cancelReg;
 
+        // Timing (only while a recorder is attached; otherwise the socket reads are not timed).
+        private MySqlTimingRecorder _timingRecorder;
+        private bool _timingActive;
+        private long _rxWaitTicks;
+        private long _rxBytes;
+        private long _txBytes;
+        private long _connectStartTimestamp;
+        private int _connectionNumber;
+        private List<string> _authSteps;
+        private int _authServerPackets;
+
         public string ServerVersion { get { return _serverVersion; } }
         public bool IsSslActive { get { return _isSsl; } }
+
+        public MySqlTimingRecorder TimingRecorder
+        {
+            get { return _timingRecorder; }
+            set { _timingRecorder = value; _timingActive = value != null; }
+        }
+
+        private static double TicksToMs(long ticks)
+        {
+            return ticks * 1000.0 / Stopwatch.Frequency;
+        }
+
+        // The first call of each protocol method would otherwise include its JIT compilation time
+        // (about a millisecond) in the measured connection phases and the first statement.
+        private static int _timingWarmedUp;
+
+        private static void WarmUpTimedMethods()
+        {
+            if (Interlocked.Exchange(ref _timingWarmedUp, 1) != 0) return;
+            try
+            {
+                System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+                foreach (System.Reflection.MethodInfo mi in typeof(MySql84Client).GetMethods(flags))
+                {
+                    if (mi.IsAbstract || mi.ContainsGenericParameters) continue;
+                    try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(mi.MethodHandle); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static string DescribeSslProtocol(SslProtocols protocol)
+        {
+            int v = (int)protocol;
+            if (v == 12288) return "TLS 1.3";
+            if (protocol == SslProtocols.Tls12) return "TLS 1.2";
+            if (protocol == SslProtocols.Tls11) return "TLS 1.1";
+            if (protocol == SslProtocols.Tls) return "TLS 1.0";
+            return protocol.ToString();
+        }
+
+        private void AddAuthStep(string step)
+        {
+            if (_authSteps != null) _authSteps.Add(step);
+        }
+
+        private MySqlQueryTiming BeginQueryTiming(string sql)
+        {
+            if (_timingRecorder == null) return null;
+            MySqlQueryTiming q = new MySqlQueryTiming();
+            q.ConnectionNumber = _connectionNumber;
+            q.StartedAt = DateTime.Now;
+            q.Sql = sql ?? "";
+            _rxWaitTicks = 0;
+            _rxBytes = 0;
+            _txBytes = 0;
+            q.StartTimestamp = Stopwatch.GetTimestamp();
+            if (_connectStartTimestamp != 0) q.SinceConnectStartMs = TicksToMs(q.StartTimestamp - _connectStartTimestamp);
+            return q;
+        }
+
+        private static void MarkFirstResponse(MySqlQueryTiming q)
+        {
+            if (q != null && q.FirstResponseMs < 0) q.FirstResponseMs = TicksToMs(Stopwatch.GetTimestamp() - q.StartTimestamp);
+        }
+
+        private void EndQueryTiming(MySqlQueryTiming q, long rows, Exception error)
+        {
+            if (q == null) return;
+            q.TotalMs = TicksToMs(Stopwatch.GetTimestamp() - q.StartTimestamp);
+            q.ReceiveWaitMs = Math.Min(q.TotalMs, TicksToMs(_rxWaitTicks));
+            q.BytesReceived = _rxBytes;
+            q.BytesSent = _txBytes;
+            q.Rows = rows;
+            q.Succeeded = error == null;
+            if (error != null) q.Error = string.IsNullOrEmpty(error.Message) ? error.GetType().Name : error.Message;
+            MySqlTimingRecorder rec = _timingRecorder;
+            if (rec != null) rec.AddQuery(q);
+        }
 
         // caching_sha2_password full authentication without TLS needs the server's RSA public key.
         // A key received over an unencrypted connection is trusted only when this is set explicitly
@@ -1850,6 +2059,27 @@ namespace AuroraAnalyzer
             if (_cancelReg != null) { try { _cancelReg.Dispose(); } catch { } _cancelReg = null; }
             if (cancelState != null) cancelState.ThrowIfCancelled();
 
+            // Phase timing: each phase starts where the previous one ended, so the phases add up to the total.
+            MySqlConnectTiming ct = null;
+            MySqlTimingRecorder timingRec = _timingRecorder;
+            string timingPhase = "TCP接続";
+            long phaseStart = 0;
+            long connectStart = 0;
+            _authSteps = null;
+            _authServerPackets = 0;
+            if (timingRec != null)
+            {
+                WarmUpTimedMethods();
+                ct = timingRec.BeginConnection();
+                ct.StartedAt = DateTime.Now;
+                ct.ConnectHost = connectHost ?? "";
+                ct.ConnectPort = connectPort;
+                ct.TargetHost = string.IsNullOrEmpty(tlsTargetHost) ? (connectHost ?? "") : tlsTargetHost;
+                ct.SslModeRequested = _sslMode;
+                _connectionNumber = ct.ConnectionNumber;
+                _authSteps = new List<string>();
+            }
+
             bool connectedOk = false;
             try
             {
@@ -1864,6 +2094,12 @@ namespace AuroraAnalyzer
                     cancelState.ThrowIfCancelled();
                 }
 
+                if (ct != null)
+                {
+                    connectStart = Stopwatch.GetTimestamp();
+                    phaseStart = connectStart;
+                    _connectStartTimestamp = connectStart;
+                }
                 IAsyncResult ar;
                 try
                 {
@@ -1911,6 +2147,13 @@ namespace AuroraAnalyzer
                 {
                     try { ar.AsyncWaitHandle.Close(); } catch { }
                 }
+                if (ct != null)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    ct.TcpConnectMs = TicksToMs(now - phaseStart);
+                    phaseStart = now;
+                    timingPhase = "サーバー初期応答の受信";
+                }
                 int ioTimeoutSeconds = Math.Min(86400, Math.Max(300, timeoutSeconds > 0 ? timeoutSeconds : 300));
                 try
                 {
@@ -1926,6 +2169,13 @@ namespace AuroraAnalyzer
 
             // 1. Read Initial Handshake Packet (v10)
             byte[] hs = ReadPacket();
+            if (ct != null)
+            {
+                long now = Stopwatch.GetTimestamp();
+                ct.GreetingMs = TicksToMs(now - phaseStart);
+                phaseStart = now;
+                timingPhase = "TLSハンドシェイク";
+            }
             if (hs.Length == 0)
             {
                 throw new IOException("Empty handshake packet from MySQL server.");
@@ -1944,6 +2194,11 @@ namespace AuroraAnalyzer
             if (pos + 15 > hs.Length)
             {
                 throw new InvalidDataException("Truncated MySQL initial handshake packet.");
+            }
+            if (ct != null)
+            {
+                ct.ServerVersion = _serverVersion ?? "";
+                ct.ServerConnectionId = (long)(uint)(hs[pos] | (hs[pos + 1] << 8) | (hs[pos + 2] << 16) | (hs[pos + 3] << 24));
             }
             pos += 4; // connection id
 
@@ -2093,6 +2348,25 @@ namespace AuroraAnalyzer
                 }
                 _stream = ssl;
                 _isSsl = true;
+                if (ct != null)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    ct.TlsHandshakeMs = TicksToMs(now - phaseStart);
+                    phaseStart = now;
+                    ct.TlsActive = true;
+                    try
+                    {
+                        ct.TlsProtocol = DescribeSslProtocol(ssl.SslProtocol);
+                        ct.TlsCipher = string.Format(CultureInfo.InvariantCulture, "{0} {1}bit", ssl.CipherAlgorithm, ssl.CipherStrength);
+                    }
+                    catch { }
+                }
+            }
+            if (ct != null)
+            {
+                // Without TLS the few microseconds since the greeting stay in the authentication phase.
+                ct.AuthPlugin = authPlugin ?? "";
+                timingPhase = "MySQL認証";
             }
 
             // 3. Send HandshakeResponse41
@@ -2135,12 +2409,34 @@ namespace AuroraAnalyzer
 
             // 4. Process Authentication Loop (OK / AuthMoreData / AuthSwitchRequest / ERR)
             HandleAuthLoop(authPlugin, password ?? "", nonce);
+            if (ct != null)
+            {
+                long now = Stopwatch.GetTimestamp();
+                ct.AuthMs = TicksToMs(now - phaseStart);
+                ct.TotalMs = TicksToMs(now - connectStart);
+                ct.AuthPath = _authSteps == null ? "" : string.Join(" → ", _authSteps.ToArray());
+                ct.AuthServerPackets = _authServerPackets;
+                ct.Succeeded = true;
+            }
             // Buffer complete command responses after the TLS/authentication handshake.
             _stream = new BufferedStream(_stream, 262144);
             connectedOk = true;
             }
+            catch (Exception ex)
+            {
+                if (ct != null)
+                {
+                    ct.FailedPhase = timingPhase;
+                    ct.Error = ex.Message ?? ex.GetType().Name;
+                    if (_authSteps != null) ct.AuthPath = string.Join(" → ", _authSteps.ToArray());
+                    ct.AuthServerPackets = _authServerPackets;
+                    if (connectStart != 0) ct.TotalMs = TicksToMs(Stopwatch.GetTimestamp() - connectStart);
+                }
+                throw;
+            }
             finally
             {
+                _authSteps = null;
                 if (!connectedOk)
                 {
                     IDisposable reg = _cancelReg;
@@ -2263,16 +2559,19 @@ namespace AuroraAnalyzer
             for (int step = 0; step < 8; step++)
             {
                 byte[] pkt = ReadPacket();
+                _authServerPackets++;
                 if (pkt.Length == 0) throw new IOException("Unexpected empty packet during MySQL auth.");
 
                 byte header = pkt[0];
                 if (header == 0x00)
                 {
                     // OK_Packet
+                    AddAuthStep(step == 0 ? "OK受信（初回応答で認証完了）" : "OK受信");
                     return;
                 }
                 if (header == 0xFF)
                 {
+                    AddAuthStep("ERR受信");
                     throw ParseErrorPacket(pkt);
                 }
                 if (header == 0xFE)
@@ -2287,6 +2586,7 @@ namespace AuroraAnalyzer
 
                     currentPlugin = newPlugin;
                     currentNonce = newNonce;
+                    AddAuthStep("AuthSwitchRequest（" + newPlugin + "）");
 
                     byte[] switchedResp = ComputeAuthResponse(currentPlugin, password, currentNonce, _isSsl);
                     WritePacket(switchedResp);
@@ -2298,6 +2598,7 @@ namespace AuroraAnalyzer
                     if (pkt.Length >= 2 && pkt[1] == 0x03)
                     {
                         // caching_sha2_password fast_auth_success -> next packet is OK_Packet
+                        AddAuthStep("fast_auth_success（認証キャッシュ）");
                         continue;
                     }
                     if (pkt.Length >= 2 && pkt[1] == 0x04)
@@ -2305,6 +2606,7 @@ namespace AuroraAnalyzer
                         // caching_sha2_password perform_full_authentication
                         if (_isSsl)
                         {
+                            AddAuthStep("perform_full_authentication（TLS上でパスワード送信）");
                             byte[] pwBytes = Encoding.UTF8.GetBytes(password + "\0");
                             WritePacket(pwBytes);
                         }
@@ -2316,8 +2618,10 @@ namespace AuroraAnalyzer
                                     "caching_sha2_password の完全認証に TLS が必要です。サーバーの RSA 公開鍵は、TLS を使うか、公開鍵取得を明示したとき（-AllowPublicKeyRetrieval / 接続文字列 AllowPublicKeyRetrieval=True）だけ取得します。");
                             }
                             // Request RSA public key
+                            AddAuthStep("perform_full_authentication（RSA公開鍵を取得して暗号化）");
                             WritePacket(new byte[] { 0x02 });
                             byte[] keyPkt = ReadPacket();
+                            _authServerPackets++;
                             if (keyPkt.Length == 0 || keyPkt[0] == 0xFF)
                             {
                                 throw ParseErrorPacket(keyPkt);
@@ -2512,6 +2816,22 @@ namespace AuroraAnalyzer
 
         public MySqlQueryResult ExecuteQuery(string sql, OperationCancelState cancelState)
         {
+            MySqlQueryTiming timing = BeginQueryTiming(sql);
+            try
+            {
+                MySqlQueryResult result = ExecuteQueryCore(sql, cancelState, timing);
+                EndQueryTiming(timing, result.Rows.Count, null);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                EndQueryTiming(timing, -1, ex);
+                throw;
+            }
+        }
+
+        private MySqlQueryResult ExecuteQueryCore(string sql, OperationCancelState cancelState, MySqlQueryTiming timing)
+        {
             OperationCancelState effCancel = cancelState ?? _cancelState;
             IDisposable tempReg = (cancelState != null && !object.ReferenceEquals(cancelState, _cancelState))
                 ? cancelState.RegisterAbort(delegate() { Abort(); }) : null;
@@ -2527,6 +2847,7 @@ namespace AuroraAnalyzer
 
                 MySqlQueryResult result = new MySqlQueryResult();
                 byte[] first = ReadPacket(effCancel);
+                MarkFirstResponse(timing);
                 if (first.Length == 0) return result;
                 if (first[0] == 0xFF) throw ParseErrorPacket(first);
                 if (first[0] == 0x00) return result; // OK, no rows
@@ -2595,6 +2916,23 @@ namespace AuroraAnalyzer
         internal long ExportQueryToCsv(string sql, string csvFilePath, int maxRows, bool writeUtf8Bom,
             OperationCancelState cancelState, Action<long> onRowProgress, CsvExportAnalysis analysis)
         {
+            MySqlQueryTiming timing = BeginQueryTiming(sql);
+            try
+            {
+                long rows = ExportQueryToCsvCore(sql, csvFilePath, maxRows, writeUtf8Bom, cancelState, onRowProgress, analysis, timing);
+                EndQueryTiming(timing, rows, null);
+                return rows;
+            }
+            catch (Exception ex)
+            {
+                EndQueryTiming(timing, -1, ex);
+                throw;
+            }
+        }
+
+        private long ExportQueryToCsvCore(string sql, string csvFilePath, int maxRows, bool writeUtf8Bom,
+            OperationCancelState cancelState, Action<long> onRowProgress, CsvExportAnalysis analysis, MySqlQueryTiming timing)
+        {
             OperationCancelState effCancel = cancelState ?? _cancelState;
             if (effCancel != null) effCancel.ThrowIfCancelled();
 
@@ -2606,6 +2944,7 @@ namespace AuroraAnalyzer
             WritePacket(payload);
 
             byte[] first = ReadPacket();
+            MarkFirstResponse(timing);
             if (first.Length == 0) throw new InvalidDataException("Missing CSV result set.");
             if (first[0] == 0xFF) throw ParseErrorPacket(first);
             if (first[0] == 0x00) throw new InvalidDataException("Expected CSV column definitions.");
@@ -2718,6 +3057,29 @@ namespace AuroraAnalyzer
             OperationCancelState cancelState,
             Action<long> onRowProgress)
         {
+            MySqlQueryTiming timing = BeginQueryTiming(sql);
+            try
+            {
+                long rows = StreamQueryCore(sql, maxRows, onColumns, onRow, cancelState, onRowProgress, timing);
+                EndQueryTiming(timing, rows, null);
+                return rows;
+            }
+            catch (Exception ex)
+            {
+                EndQueryTiming(timing, -1, ex);
+                throw;
+            }
+        }
+
+        private long StreamQueryCore(
+            string sql,
+            int maxRows,
+            Action<List<MySqlColumnInfo>> onColumns,
+            Action<string[], long, long> onRow,
+            OperationCancelState cancelState,
+            Action<long> onRowProgress,
+            MySqlQueryTiming timing)
+        {
             OperationCancelState effCancel = cancelState ?? _cancelState;
             if (effCancel != null) effCancel.ThrowIfCancelled();
 
@@ -2730,6 +3092,7 @@ namespace AuroraAnalyzer
             WritePacket(payload);
 
             byte[] first = ReadPacket();
+            MarkFirstResponse(timing);
             if (first.Length == 0) throw new InvalidDataException("Missing analysis result set.");
             if (first[0] == 0xFF) throw ParseErrorPacket(first);
             if (first[0] == 0x00) throw new InvalidDataException("Expected analysis column definitions.");
@@ -3039,6 +3402,7 @@ namespace AuroraAnalyzer
                     hdr[1] = (byte)((chunkLen >> 8) & 0xFF);
                     hdr[2] = (byte)((chunkLen >> 16) & 0xFF);
                     hdr[3] = _seqId++;
+                    if (_timingActive) _txBytes += 4 + chunkLen;
                     _stream.Write(hdr, 0, 4);
                     if (chunkLen > 0)
                     {
@@ -3070,7 +3434,17 @@ namespace AuroraAnalyzer
                 int r;
                 try
                 {
-                    r = _stream.Read(buffer, offset + total, count - total);
+                    if (_timingActive)
+                    {
+                        long readStart = Stopwatch.GetTimestamp();
+                        r = _stream.Read(buffer, offset + total, count - total);
+                        _rxWaitTicks += Stopwatch.GetTimestamp() - readStart;
+                        if (r > 0) _rxBytes += r;
+                    }
+                    else
+                    {
+                        r = _stream.Read(buffer, offset + total, count - total);
+                    }
                 }
                 catch
                 {
@@ -4199,6 +4573,8 @@ namespace AuroraAnalyzer
         public List<JMeterCandidateItem> JMeterCandidates;
         public List<string> AuroraInsights;
         public DbServerMetadata DbServer;
+        // performance_schema digest statistics (captured only for the SQL timing sheet; otherwise null).
+        public StatementDigestCapture StatementDigests;
 
         // Aggregated time-series across all datetime columns (primary timestamp per table)
         public SortedDictionary<string, long> GlobalMonthlyCounts;
@@ -8234,9 +8610,414 @@ namespace AuroraAnalyzer
         }
     }
 
+    // =========================================================================
+    //  performance_schema statement digest statistics (events_statements_summary_by_digest).
+    //  Counters are cumulative since server start or the last reset; timers are picoseconds.
+    // =========================================================================
+    public sealed class StatementDigestRow
+    {
+        public string SchemaName = "";
+        public string Digest = "";        // "" = the overflow row (digest table full)
+        public string DigestText = "";
+        public long CountStar;
+        public decimal SumTimerWait;
+        public decimal MinTimerWait;
+        public decimal AvgTimerWait;
+        public decimal MaxTimerWait;
+        public decimal Quantile95 = -1;   // -1 = not provided by the server
+        public decimal Quantile99 = -1;
+        public decimal Quantile999 = -1;
+        public decimal SumLockTime;
+        public long SumErrors;
+        public long SumWarnings;
+        public long SumRowsAffected;
+        public long SumRowsSent;
+        public long SumRowsExamined;
+        public long SumCreatedTmpDiskTables;
+        public long SumCreatedTmpTables;
+        public long SumSelectFullJoin;
+        public long SumSelectScan;
+        public long SumSortRows;
+        public long SumNoIndexUsed;
+        public long SumNoGoodIndexUsed;
+        public string FirstSeen = "";     // server time, yyyy-MM-dd HH:mm:ss[.ffffff]
+        public string LastSeen = "";
+
+        public string Key { get { return SchemaName + "\u0001" + Digest; } }
+
+        public static double PicoToMs(decimal picoseconds)
+        {
+            if (picoseconds < 0) return -1.0;
+            return (double)(picoseconds / 1000000000m);
+        }
+    }
+
+    public sealed class StatementDigestSnapshot
+    {
+        public const int DefaultRowLimit = 10000;
+        public const string ServerInfoSql = "SELECT NOW(6) AS CAPTURED_AT, @@hostname AS SERVER_HOSTNAME, @@performance_schema AS PERFORMANCE_SCHEMA_ENABLED";
+        private static readonly string[] DigestColumns = {
+            "SCHEMA_NAME", "DIGEST", "DIGEST_TEXT", "COUNT_STAR", "SUM_TIMER_WAIT", "MIN_TIMER_WAIT", "AVG_TIMER_WAIT", "MAX_TIMER_WAIT",
+            "QUANTILE_95", "QUANTILE_99", "QUANTILE_999", "SUM_LOCK_TIME", "SUM_ERRORS", "SUM_WARNINGS", "SUM_ROWS_AFFECTED",
+            "SUM_ROWS_SENT", "SUM_ROWS_EXAMINED", "SUM_CREATED_TMP_DISK_TABLES", "SUM_CREATED_TMP_TABLES", "SUM_SELECT_FULL_JOIN",
+            "SUM_SELECT_SCAN", "SUM_SORT_ROWS", "SUM_NO_INDEX_USED", "SUM_NO_GOOD_INDEX_USED", "FIRST_SEEN", "LAST_SEEN" };
+
+        public string Phase = "";            // start / end
+        public bool Available;
+        public string Status = "";
+        public string CapturedAtServer = "";
+        public DateTime CapturedAtLocal;
+        public string ServerHostname = "";
+        public string PerformanceSchema = ""; // 1 / 0 / "" (unknown)
+        public int RowLimit = DefaultRowLimit;
+        public bool Truncated;
+        public List<StatementDigestRow> Rows = new List<StatementDigestRow>();
+
+        // Normalized digest text only (literals are '?'); QUERY_SAMPLE_TEXT is never read.
+        public static string BuildDigestSql(int rowLimit)
+        {
+            int limit = rowLimit > 0 ? rowLimit : DefaultRowLimit;
+            return "SELECT " + string.Join(", ", DigestColumns) +
+                " FROM performance_schema.events_statements_summary_by_digest ORDER BY SUM_TIMER_WAIT DESC LIMIT " +
+                (limit + 1).ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static Dictionary<string, int> ColumnIndex(MySqlQueryResult res)
+        {
+            Dictionary<string, int> map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (res == null) return map;
+            for (int i = 0; i < res.Columns.Count; i++)
+            {
+                string n = res.Columns[i].Name ?? "";
+                if (!map.ContainsKey(n)) map[n] = i;
+            }
+            return map;
+        }
+
+        private static string Cell(string[] row, Dictionary<string, int> map, string col)
+        {
+            int i;
+            if (row == null || !map.TryGetValue(col, out i) || i >= row.Length) return null;
+            return row[i];
+        }
+
+        private static long CellL(string[] row, Dictionary<string, int> map, string col)
+        {
+            string s = Cell(row, map, col);
+            decimal d;
+            if (string.IsNullOrEmpty(s) || !decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out d)) return 0L;
+            if (d > long.MaxValue) return long.MaxValue;
+            return (long)decimal.Truncate(d);
+        }
+
+        private static decimal CellM(string[] row, Dictionary<string, int> map, string col, decimal missing)
+        {
+            string s = Cell(row, map, col);
+            decimal d;
+            if (string.IsNullOrEmpty(s) || !decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out d)) return missing;
+            return d;
+        }
+
+        public void ApplyServerInfo(MySqlQueryResult res)
+        {
+            Dictionary<string, int> map = ColumnIndex(res);
+            if (res == null || res.Rows.Count == 0) return;
+            string[] r = res.Rows[0];
+            CapturedAtServer = Cell(r, map, "CAPTURED_AT") ?? "";
+            ServerHostname = Cell(r, map, "SERVER_HOSTNAME") ?? "";
+            PerformanceSchema = Cell(r, map, "PERFORMANCE_SCHEMA_ENABLED") ?? "";
+        }
+
+        public void LoadRows(MySqlQueryResult res, int rowLimit)
+        {
+            Rows.Clear();
+            Truncated = false;
+            RowLimit = rowLimit > 0 ? rowLimit : DefaultRowLimit;
+            Dictionary<string, int> map = ColumnIndex(res);
+            if (res == null || !map.ContainsKey("DIGEST") || !map.ContainsKey("COUNT_STAR") || !map.ContainsKey("SUM_TIMER_WAIT"))
+            {
+                Available = false;
+                Status = "performance_schema の結果に必要な列（DIGEST / COUNT_STAR / SUM_TIMER_WAIT）がありません";
+                return;
+            }
+            foreach (string[] r in res.Rows)
+            {
+                if (Rows.Count >= RowLimit) { Truncated = true; break; }
+                StatementDigestRow d = new StatementDigestRow();
+                d.SchemaName = Cell(r, map, "SCHEMA_NAME") ?? "";
+                d.Digest = Cell(r, map, "DIGEST") ?? "";
+                d.DigestText = Cell(r, map, "DIGEST_TEXT") ?? "";
+                d.CountStar = CellL(r, map, "COUNT_STAR");
+                d.SumTimerWait = CellM(r, map, "SUM_TIMER_WAIT", 0m);
+                d.MinTimerWait = CellM(r, map, "MIN_TIMER_WAIT", 0m);
+                d.AvgTimerWait = CellM(r, map, "AVG_TIMER_WAIT", 0m);
+                d.MaxTimerWait = CellM(r, map, "MAX_TIMER_WAIT", 0m);
+                d.Quantile95 = CellM(r, map, "QUANTILE_95", -1m);
+                d.Quantile99 = CellM(r, map, "QUANTILE_99", -1m);
+                d.Quantile999 = CellM(r, map, "QUANTILE_999", -1m);
+                d.SumLockTime = CellM(r, map, "SUM_LOCK_TIME", 0m);
+                d.SumErrors = CellL(r, map, "SUM_ERRORS");
+                d.SumWarnings = CellL(r, map, "SUM_WARNINGS");
+                d.SumRowsAffected = CellL(r, map, "SUM_ROWS_AFFECTED");
+                d.SumRowsSent = CellL(r, map, "SUM_ROWS_SENT");
+                d.SumRowsExamined = CellL(r, map, "SUM_ROWS_EXAMINED");
+                d.SumCreatedTmpDiskTables = CellL(r, map, "SUM_CREATED_TMP_DISK_TABLES");
+                d.SumCreatedTmpTables = CellL(r, map, "SUM_CREATED_TMP_TABLES");
+                d.SumSelectFullJoin = CellL(r, map, "SUM_SELECT_FULL_JOIN");
+                d.SumSelectScan = CellL(r, map, "SUM_SELECT_SCAN");
+                d.SumSortRows = CellL(r, map, "SUM_SORT_ROWS");
+                d.SumNoIndexUsed = CellL(r, map, "SUM_NO_INDEX_USED");
+                d.SumNoGoodIndexUsed = CellL(r, map, "SUM_NO_GOOD_INDEX_USED");
+                d.FirstSeen = Cell(r, map, "FIRST_SEEN") ?? "";
+                d.LastSeen = Cell(r, map, "LAST_SEEN") ?? "";
+                Rows.Add(d);
+            }
+            Available = true;
+            Status = "取得済み";
+        }
+    }
+
+    // The digest statistics read when the session started and right before it ended.
+    public sealed class StatementDigestCapture
+    {
+        public StatementDigestSnapshot Start;
+        public StatementDigestSnapshot End;
+
+        // Latest available capture (the end of the run), for the analysis sheet and as the "before" side.
+        public StatementDigestSnapshot Latest
+        {
+            get
+            {
+                if (End != null && End.Available) return End;
+                if (Start != null && Start.Available) return Start;
+                return End ?? Start;
+            }
+        }
+
+        // Earliest available capture (the start of the run), as the "after" side of a comparison.
+        public StatementDigestSnapshot Earliest
+        {
+            get
+            {
+                if (Start != null && Start.Available) return Start;
+                if (End != null && End.Available) return End;
+                return Start ?? End;
+            }
+        }
+    }
+
+    public static class StatementDigestTools
+    {
+        private static readonly Regex ToolDataRead = new Regex(@"^SELECT \* FROM `(?:[^`]|``)+`(?: ORDER BY .+ LIMIT \?)?$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        private static readonly Regex ToolMeta = new Regex(@"^SHOW (FULL TABLES|GLOBAL (STATUS|VARIABLES))\b|\binformation_schema\b|\bperformance_schema\b|`?CAPTURED_AT`?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex ToolSession = new Regex(@"^(SET NAMES\b|SET SESSION TRANSACTION READ ONLY$|START TRANSACTION READ ONLY$|COMMIT$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        // 0 = application SQL, 1 = this tool's analysis SQL (estimated), 2 = also run once per session by this tool.
+        public static int ClassifyToolSql(string digestText)
+        {
+            string t = Regex.Replace(digestText ?? "", @"\s+", " ").Trim();
+            if (t.Length == 0) return 0;
+            if (ToolDataRead.IsMatch(t) || ToolMeta.IsMatch(t)) return 1;
+            if (ToolSession.IsMatch(t)) return 2;
+            return 0;
+        }
+
+        public static bool TryParseServerTime(string text, out DateTime value)
+        {
+            return DateTime.TryParseExact((text ?? "").Trim(),
+                new string[] { "yyyy-MM-dd HH:mm:ss.ffffff", "yyyy-MM-dd HH:mm:ss.fff", "yyyy-MM-dd HH:mm:ss" },
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out value);
+        }
+    }
+
+    public sealed class StatementDigestDeltaItem
+    {
+        public string SchemaName = "";
+        public string Digest = "";
+        public string DigestText = "";
+        public string Judgement = "";   // 新規 / 増加 / リセット後の累計 / 差分不明
+        public string Note = "";
+        public int ToolClass;
+        public bool Counted;            // part of the period totals
+        public long DeltaCount;
+        public double DeltaSumMs;
+        public double AvgMs;
+        public double CumMaxMs;         // cumulative since the server start (after side)
+        public double CumP95Ms;
+        public double CumP99Ms;
+        public double DeltaLockMs;
+        public long DeltaRowsSent;
+        public long DeltaRowsExamined;
+        public long DeltaRowsAffected;
+        public long DeltaErrors;
+        public long DeltaWarnings;
+        public long DeltaTmpDiskTables;
+        public long DeltaSelectScan;
+        public long DeltaNoIndexUsed;
+        public string FirstSeen = "";
+        public string LastSeen = "";
+    }
+
+    // Statements executed between the end of the "before" run and the start of the "after" run.
+    public sealed class StatementDigestComparison
+    {
+        public bool BeforeAvailable;
+        public bool AfterAvailable;
+        public string BeforeStatus = "";
+        public string AfterStatus = "";
+        public string BeforeCapturedAt = "";
+        public string AfterCapturedAt = "";
+        public double IntervalSeconds = -1;
+        public string BeforeHost = "";
+        public string AfterHost = "";
+        public bool HostDiffers;
+        public bool BeforeTruncated;
+        public bool AfterTruncated;
+        public bool Comparable;
+        public string Status = "";
+        public int NewCount;
+        public int IncreasedCount;
+        public int ResetCount;
+        public int UnknownCount;
+        public List<StatementDigestDeltaItem> Items = new List<StatementDigestDeltaItem>();
+
+        private static decimal Delta(decimal after, decimal before) { return after - before; }
+
+        public static StatementDigestComparison Compare(StatementDigestSnapshot before, StatementDigestSnapshot after)
+        {
+            StatementDigestComparison c = new StatementDigestComparison();
+            if (before != null)
+            {
+                c.BeforeAvailable = before.Available; c.BeforeStatus = before.Status ?? ""; c.BeforeCapturedAt = before.CapturedAtServer ?? "";
+                c.BeforeHost = before.ServerHostname ?? ""; c.BeforeTruncated = before.Truncated;
+            }
+            if (after != null)
+            {
+                c.AfterAvailable = after.Available; c.AfterStatus = after.Status ?? ""; c.AfterCapturedAt = after.CapturedAtServer ?? "";
+                c.AfterHost = after.ServerHostname ?? ""; c.AfterTruncated = after.Truncated;
+            }
+            DateTime bt, at;
+            if (StatementDigestTools.TryParseServerTime(c.BeforeCapturedAt, out bt) && StatementDigestTools.TryParseServerTime(c.AfterCapturedAt, out at))
+            {
+                c.IntervalSeconds = (at - bt).TotalSeconds;
+            }
+            if (!c.BeforeAvailable || !c.AfterAvailable)
+            {
+                c.Status = "開始前または開始後の performance_schema 統計を取得できていないため、差分を算出できません";
+                return c;
+            }
+            c.HostDiffers = c.BeforeHost.Length > 0 && c.AfterHost.Length > 0 && !string.Equals(c.BeforeHost, c.AfterHost, StringComparison.OrdinalIgnoreCase);
+            if (c.HostDiffers)
+            {
+                c.Status = "開始前と開始後で接続先インスタンスが異なるため（" + c.BeforeHost + " / " + c.AfterHost + "）、差分を算出できません";
+                return c;
+            }
+            c.Comparable = true;
+            c.Status = "差分を算出しました";
+
+            Dictionary<string, StatementDigestRow> beforeMap = new Dictionary<string, StatementDigestRow>(StringComparer.Ordinal);
+            foreach (StatementDigestRow b in before.Rows) beforeMap[b.Key] = b;
+
+            foreach (StatementDigestRow a in after.Rows)
+            {
+                StatementDigestRow b;
+                beforeMap.TryGetValue(a.Key, out b);
+                StatementDigestDeltaItem it = new StatementDigestDeltaItem();
+                it.SchemaName = a.SchemaName; it.Digest = a.Digest; it.DigestText = a.DigestText;
+                if (string.IsNullOrEmpty(it.DigestText) && b != null) it.DigestText = b.DigestText;
+                it.ToolClass = StatementDigestTools.ClassifyToolSql(it.DigestText);
+                it.FirstSeen = a.FirstSeen; it.LastSeen = a.LastSeen;
+                it.CumMaxMs = StatementDigestRow.PicoToMs(a.MaxTimerWait);
+                it.CumP95Ms = StatementDigestRow.PicoToMs(a.Quantile95);
+                it.CumP99Ms = StatementDigestRow.PicoToMs(a.Quantile99);
+
+                bool useWhole;
+                if (b == null)
+                {
+                    // A digest missing from a truncated "before" list may simply have been below the limit.
+                    bool seenBefore = string.CompareOrdinal(a.FirstSeen ?? "", c.BeforeCapturedAt) <= 0;
+                    if (c.BeforeTruncated && seenBefore)
+                    {
+                        it.Judgement = "差分不明";
+                        it.Note = "開始前は取得上限の外（期間外の実行を含む累計値）";
+                        it.Counted = false;
+                        c.UnknownCount++;
+                    }
+                    else
+                    {
+                        it.Judgement = "新規";
+                        it.Counted = true;
+                        c.NewCount++;
+                    }
+                    useWhole = true;
+                }
+                else if (a.CountStar < b.CountStar ||
+                         (c.BeforeCapturedAt.Length > 0 && a.FirstSeen.Length > 0 && string.CompareOrdinal(a.FirstSeen, c.BeforeCapturedAt) > 0))
+                {
+                    // Fewer executions than before, or first seen after the "before" capture: the counters were reset.
+                    it.Judgement = "リセット後の累計";
+                    it.Note = "要注意: 統計がリセットされています（サーバー再起動など）。リセット後の累計値です";
+                    it.Counted = true;
+                    c.ResetCount++;
+                    useWhole = true;
+                }
+                else if (a.CountStar == b.CountStar)
+                {
+                    continue; // not executed in the period
+                }
+                else
+                {
+                    it.Judgement = "増加";
+                    it.Counted = true;
+                    c.IncreasedCount++;
+                    useWhole = false;
+                }
+
+                if (useWhole)
+                {
+                    it.DeltaCount = a.CountStar;
+                    it.DeltaSumMs = StatementDigestRow.PicoToMs(a.SumTimerWait);
+                    it.DeltaLockMs = StatementDigestRow.PicoToMs(a.SumLockTime);
+                    it.DeltaRowsSent = a.SumRowsSent; it.DeltaRowsExamined = a.SumRowsExamined; it.DeltaRowsAffected = a.SumRowsAffected;
+                    it.DeltaErrors = a.SumErrors; it.DeltaWarnings = a.SumWarnings; it.DeltaTmpDiskTables = a.SumCreatedTmpDiskTables;
+                    it.DeltaSelectScan = a.SumSelectScan; it.DeltaNoIndexUsed = a.SumNoIndexUsed;
+                }
+                else
+                {
+                    it.DeltaCount = a.CountStar - b.CountStar;
+                    it.DeltaSumMs = StatementDigestRow.PicoToMs(Math.Max(0m, Delta(a.SumTimerWait, b.SumTimerWait)));
+                    it.DeltaLockMs = StatementDigestRow.PicoToMs(Math.Max(0m, Delta(a.SumLockTime, b.SumLockTime)));
+                    it.DeltaRowsSent = Math.Max(0L, a.SumRowsSent - b.SumRowsSent);
+                    it.DeltaRowsExamined = Math.Max(0L, a.SumRowsExamined - b.SumRowsExamined);
+                    it.DeltaRowsAffected = Math.Max(0L, a.SumRowsAffected - b.SumRowsAffected);
+                    it.DeltaErrors = Math.Max(0L, a.SumErrors - b.SumErrors);
+                    it.DeltaWarnings = Math.Max(0L, a.SumWarnings - b.SumWarnings);
+                    it.DeltaTmpDiskTables = Math.Max(0L, a.SumCreatedTmpDiskTables - b.SumCreatedTmpDiskTables);
+                    it.DeltaSelectScan = Math.Max(0L, a.SumSelectScan - b.SumSelectScan);
+                    it.DeltaNoIndexUsed = Math.Max(0L, a.SumNoIndexUsed - b.SumNoIndexUsed);
+                }
+                it.AvgMs = it.DeltaCount > 0 ? it.DeltaSumMs / it.DeltaCount : 0.0;
+                c.Items.Add(it);
+            }
+            if (c.ResetCount > 0)
+            {
+                c.Status = "差分を算出しました（要注意: " + c.ResetCount.ToString(CultureInfo.InvariantCulture) +
+                    " 件のSQLで統計のリセットを検出。リセット前の実行分は含まれません）";
+            }
+            c.Items = c.Items
+                .OrderBy(i => i.Counted ? 0 : 1)
+                .ThenByDescending(i => i.DeltaSumMs)
+                .ThenBy(i => i.Digest, StringComparer.Ordinal)
+                .ToList();
+            return c;
+        }
+    }
+
     public class AnalysisWorkbookSnapshot
     {
         public string FilePath;
+        // performance_schema digest statistics captured during the analysis run (null when not captured).
+        public StatementDigestCapture StatementDigests;
         public string FileName;
         public string Subtitle;
         public string AnalyzedAtText;
@@ -8773,11 +9554,86 @@ namespace AuroraAnalyzer
                         xw.WriteEndElement();
                     }
 
+                    if (analysis.StatementDigests != null)
+                    {
+                        // The digest text is written once: the start capture omits texts the end capture has.
+                        StatementDigestCapture cap = analysis.StatementDigests;
+                        Dictionary<string, string> endTexts = new Dictionary<string, string>(StringComparer.Ordinal);
+                        if (cap.End != null) foreach (StatementDigestRow r in cap.End.Rows) endTexts[r.Key] = r.DigestText ?? "";
+                        xw.WriteStartElement("StatementDigests", SnapshotNamespace);
+                        WriteDigestSnapshot(xw, cap.Start, endTexts);
+                        WriteDigestSnapshot(xw, cap.End, null);
+                        xw.WriteEndElement();
+                    }
+
                     xw.WriteEndElement(); // AuroraAnalysisSnapshot
                     xw.WriteEndDocument();
                 }
                 return Encoding.UTF8.GetString(ms.ToArray());
             }
+        }
+
+        private static string FmtM(decimal v)
+        {
+            return v.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static void WriteDigestSnapshot(XmlWriter xw, StatementDigestSnapshot snap, Dictionary<string, string> textsWrittenElsewhere)
+        {
+            if (snap == null) return;
+            xw.WriteStartElement("Snap", SnapshotNamespace);
+            xw.WriteAttributeString("phase", CleanXml(snap.Phase));
+            xw.WriteAttributeString("ok", snap.Available ? "1" : "0");
+            WriteAttrIf(xw, "status", snap.Status);
+            WriteAttrIf(xw, "at", snap.CapturedAtServer);
+            xw.WriteAttributeString("local", snap.CapturedAtLocal.ToString("yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture));
+            WriteAttrIf(xw, "host", snap.ServerHostname);
+            WriteAttrIf(xw, "ps", snap.PerformanceSchema);
+            xw.WriteAttributeString("limit", snap.RowLimit.ToString(CultureInfo.InvariantCulture));
+            xw.WriteAttributeString("trunc", snap.Truncated ? "1" : "0");
+            foreach (StatementDigestRow r in snap.Rows)
+            {
+                xw.WriteStartElement("D", SnapshotNamespace);
+                WriteAttrIf(xw, "s", r.SchemaName);
+                WriteAttrIf(xw, "d", r.Digest);
+                string other;
+                if (textsWrittenElsewhere == null || !textsWrittenElsewhere.TryGetValue(r.Key, out other) || !string.Equals(other, r.DigestText, StringComparison.Ordinal))
+                {
+                    WriteAttrIf(xw, "t", r.DigestText);
+                }
+                xw.WriteAttributeString("c", FmtL(r.CountStar));
+                xw.WriteAttributeString("sum", FmtM(r.SumTimerWait));
+                xw.WriteAttributeString("min", FmtM(r.MinTimerWait));
+                xw.WriteAttributeString("avg", FmtM(r.AvgTimerWait));
+                xw.WriteAttributeString("max", FmtM(r.MaxTimerWait));
+                xw.WriteAttributeString("q95", FmtM(r.Quantile95));
+                xw.WriteAttributeString("q99", FmtM(r.Quantile99));
+                xw.WriteAttributeString("q999", FmtM(r.Quantile999));
+                xw.WriteAttributeString("lock", FmtM(r.SumLockTime));
+                xw.WriteAttributeString("err", FmtL(r.SumErrors));
+                xw.WriteAttributeString("warn", FmtL(r.SumWarnings));
+                xw.WriteAttributeString("aff", FmtL(r.SumRowsAffected));
+                xw.WriteAttributeString("sent", FmtL(r.SumRowsSent));
+                xw.WriteAttributeString("exam", FmtL(r.SumRowsExamined));
+                xw.WriteAttributeString("tmpd", FmtL(r.SumCreatedTmpDiskTables));
+                xw.WriteAttributeString("tmp", FmtL(r.SumCreatedTmpTables));
+                xw.WriteAttributeString("fj", FmtL(r.SumSelectFullJoin));
+                xw.WriteAttributeString("scan", FmtL(r.SumSelectScan));
+                xw.WriteAttributeString("sort", FmtL(r.SumSortRows));
+                xw.WriteAttributeString("noi", FmtL(r.SumNoIndexUsed));
+                xw.WriteAttributeString("nogi", FmtL(r.SumNoGoodIndexUsed));
+                WriteAttrIf(xw, "first", r.FirstSeen);
+                WriteAttrIf(xw, "last", r.LastSeen);
+                xw.WriteEndElement();
+            }
+            xw.WriteEndElement();
+        }
+
+        private static decimal XrAttrM(XmlReader xr, string name, decimal missing)
+        {
+            string s = xr.GetAttribute(name);
+            decimal v;
+            return !string.IsNullOrEmpty(s) && decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out v) ? v : missing;
         }
 
         private static string Attr(XmlNode node, string name)
@@ -9002,6 +9858,7 @@ namespace AuroraAnalyzer
             int curTopIdx = 0;
             SnapshotDateTimeStats curDt = null;
             string dtMapSection = "";
+            StatementDigestSnapshot curDigestSnap = null;
 
             bool advance = true;
             while (true)
@@ -9023,6 +9880,63 @@ namespace AuroraAnalyzer
                             curSrv = new DbServerMetadata();
                             snap.DbServer = curSrv;
                             if (empty) curSrv = null;
+                        }
+                        else if (name == "StatementDigests")
+                        {
+                            snap.StatementDigests = new StatementDigestCapture();
+                        }
+                        continue;
+                    }
+
+                    if (topSection == "StatementDigests" && snap.StatementDigests != null)
+                    {
+                        if (depth == 2 && name == "Snap")
+                        {
+                            StatementDigestSnapshot ds = new StatementDigestSnapshot();
+                            ds.Phase = XrAttr(xr, "phase");
+                            ds.Available = XrAttr(xr, "ok") == "1";
+                            ds.Status = XrAttr(xr, "status");
+                            ds.CapturedAtServer = XrAttr(xr, "at");
+                            DateTime localAt;
+                            if (DateTime.TryParseExact(XrAttr(xr, "local"), "yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture, DateTimeStyles.None, out localAt)) ds.CapturedAtLocal = localAt;
+                            ds.ServerHostname = XrAttr(xr, "host");
+                            ds.PerformanceSchema = XrAttr(xr, "ps");
+                            int lim = (int)XrAttrL(xr, "limit");
+                            if (lim > 0) ds.RowLimit = lim;
+                            ds.Truncated = XrAttr(xr, "trunc") == "1";
+                            if (ds.Phase == "start") snap.StatementDigests.Start = ds; else snap.StatementDigests.End = ds;
+                            curDigestSnap = empty ? null : ds;
+                        }
+                        else if (depth == 3 && name == "D" && curDigestSnap != null)
+                        {
+                            StatementDigestRow r = new StatementDigestRow();
+                            r.SchemaName = XrAttr(xr, "s");
+                            r.Digest = XrAttr(xr, "d");
+                            r.DigestText = XrAttr(xr, "t");
+                            r.CountStar = XrAttrL(xr, "c");
+                            r.SumTimerWait = XrAttrM(xr, "sum", 0m);
+                            r.MinTimerWait = XrAttrM(xr, "min", 0m);
+                            r.AvgTimerWait = XrAttrM(xr, "avg", 0m);
+                            r.MaxTimerWait = XrAttrM(xr, "max", 0m);
+                            r.Quantile95 = XrAttrM(xr, "q95", -1m);
+                            r.Quantile99 = XrAttrM(xr, "q99", -1m);
+                            r.Quantile999 = XrAttrM(xr, "q999", -1m);
+                            r.SumLockTime = XrAttrM(xr, "lock", 0m);
+                            r.SumErrors = XrAttrL(xr, "err");
+                            r.SumWarnings = XrAttrL(xr, "warn");
+                            r.SumRowsAffected = XrAttrL(xr, "aff");
+                            r.SumRowsSent = XrAttrL(xr, "sent");
+                            r.SumRowsExamined = XrAttrL(xr, "exam");
+                            r.SumCreatedTmpDiskTables = XrAttrL(xr, "tmpd");
+                            r.SumCreatedTmpTables = XrAttrL(xr, "tmp");
+                            r.SumSelectFullJoin = XrAttrL(xr, "fj");
+                            r.SumSelectScan = XrAttrL(xr, "scan");
+                            r.SumSortRows = XrAttrL(xr, "sort");
+                            r.SumNoIndexUsed = XrAttrL(xr, "noi");
+                            r.SumNoGoodIndexUsed = XrAttrL(xr, "nogi");
+                            r.FirstSeen = XrAttr(xr, "first");
+                            r.LastSeen = XrAttr(xr, "last");
+                            curDigestSnap.Rows.Add(r);
                         }
                         continue;
                     }
@@ -9395,7 +10309,8 @@ namespace AuroraAnalyzer
                 {
                     string name = xr.LocalName;
                     int depth = xr.Depth;
-                    if (depth == 1) { topSection = ""; curSrv = null; srvSection = ""; }
+                    if (depth == 1) { topSection = ""; curSrv = null; srvSection = ""; curDigestSnap = null; }
+                    else if (depth == 2 && name == "Snap") { curDigestSnap = null; }
                     else if (depth == 2 && topSection == "DbServer") { srvSection = ""; }
                     else if (depth == 2 && name == "Table") { curTbl = null; curDbMeta = null; curCol = null; }
                     else if (depth == 3 && name == "DbMeta") { curDbMeta = null; dbMetaSection = ""; }
@@ -9411,6 +10326,19 @@ namespace AuroraAnalyzer
                     }
                     else if (depth == 5 && name == "Dt") { curDt = null; dtMapSection = ""; }
                     else if (depth == 6 && curDt != null && (name == "M" || name == "D")) { dtMapSection = ""; }
+                }
+            }
+
+            // The start capture omits digest texts that the end capture already holds.
+            StatementDigestCapture digests = snap.StatementDigests;
+            if (digests != null && digests.Start != null && digests.End != null)
+            {
+                Dictionary<string, string> texts = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (StatementDigestRow r in digests.End.Rows) texts[r.Key] = r.DigestText ?? "";
+                foreach (StatementDigestRow r in digests.Start.Rows)
+                {
+                    string t;
+                    if (string.IsNullOrEmpty(r.DigestText) && texts.TryGetValue(r.Key, out t)) r.DigestText = t;
                 }
             }
         }
@@ -9786,6 +10714,8 @@ namespace AuroraAnalyzer
 
     public class AnalysisComparisonResult
     {
+        // SQL executed during the test (performance_schema digests); null unless both files captured them.
+        public StatementDigestComparison StatementDigests;
         public string BeforeFilePath;
         public string AfterFilePath;
         public string BeforeFileName;
@@ -10377,6 +11307,12 @@ namespace AuroraAnalyzer
                 .ThenBy(c => c.ColumnIndex)
                 .ThenBy(c => c.ColumnName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+
+            if (before.StatementDigests != null && after.StatementDigests != null)
+            {
+                // The end of the "before" run to the start of the "after" run: the test period.
+                res.StatementDigests = StatementDigestComparison.Compare(before.StatementDigests.Latest, after.StatementDigests.Earliest);
+            }
 
             BuildComparisonInsights(res);
             if (res.EngineRevisionDiffers)
@@ -14987,7 +15923,9 @@ function Open-AuroraReadOnlySession {
         [Parameter(Mandatory = $true)][hashtable]$ConnConfig,
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        # Records connection phases and every statement of this session (no extra SQL is sent).
+        [AuroraAnalyzer.MySqlTimingRecorder]$TimingRecorder = $null
     )
 
     function Write-ConnLog {
@@ -15015,9 +15953,17 @@ function Open-AuroraReadOnlySession {
         $effectivePort = [int]$ConnConfig.Port
         if ($effectivePort -le 0) { $effectivePort = 3306 }
         $connectPort = $effectivePort
+        if ($null -ne $TimingRecorder) {
+            $TimingRecorder.EndpointHost = [string]$ConnConfig.ServerName
+            $TimingRecorder.EndpointPort = $effectivePort
+            $TimingRecorder.DatabaseName = [string]$ConnConfig.Database
+            $TimingRecorder.SslMode = [string]$ConnConfig.SslMode
+            $TimingRecorder.UsedSshTunnel = [bool]$ConnConfig.UseSshTunnel
+        }
 
         if ($ConnConfig.UseSshTunnel) {
             Write-ConnLog ("SSHトンネル確立中: {0}@{1}:{2} -> {3}:{4}" -f $ConnConfig.SshUser, $ConnConfig.SshHost, $ConnConfig.SshPort, $ConnConfig.ServerName, $connectPort) 5
+            $tunnelClock = [Diagnostics.Stopwatch]::StartNew()
             $tunnel = Start-SshPortForward `
                 -SshHost $ConnConfig.SshHost `
                 -SshPort ([int]$ConnConfig.SshPort) `
@@ -15029,6 +15975,8 @@ function Open-AuroraReadOnlySession {
                 -RemoteDbPort $connectPort `
                 -CancelState $CancelState `
                 -PumpCallback $PumpCallback
+            $tunnelClock.Stop()
+            if ($null -ne $TimingRecorder) { $TimingRecorder.SshTunnelMs = $tunnelClock.Elapsed.TotalMilliseconds }
             $connectHost = '127.0.0.1'
             $connectPort = $tunnel.LocalPort
             Write-ConnLog ("SSHトンネル確立完了 (ローカルポート: 127.0.0.1:{0})" -f $connectPort) 12
@@ -15038,6 +15986,7 @@ function Open-AuroraReadOnlySession {
         Write-ConnLog ("Aurora / MySQL接続中: {0}:{1} (DB={2}, SSL={3})" -f $ConnConfig.ServerName, $effectivePort, $ConnConfig.Database, $ConnConfig.SslMode) 15
         $client = New-Object AuroraAnalyzer.MySql84Client
         $client.AllowPublicKeyRetrieval = [bool]$ConnConfig['AllowPublicKeyRetrieval']
+        if ($null -ne $TimingRecorder) { $client.TimingRecorder = $TimingRecorder }
         $connHandle = [AuroraAnalyzer.BackgroundTaskLauncher]::StartConnect(
             $client,
             $connectHost,
@@ -15053,6 +16002,13 @@ function Open-AuroraReadOnlySession {
         )
         [void](Wait-BackgroundTask -Handle $connHandle -LogCallback $LogCallback -PumpCallback $PumpCallback -CancelState $CancelState)
         Write-ConnLog ("接続成功: MySQL Server {0} (TLS暗号化={1})" -f $client.ServerVersion, $client.IsSslActive) 20
+        if ($null -ne $TimingRecorder) {
+            $ct = @($TimingRecorder.GetConnections()) | Select-Object -Last 1
+            if ($null -ne $ct) {
+                Write-ConnLog (Format-ReportInvariant '接続性能計測: 接続確立 {0:N2} ms (TCP {1:N2} / 初期応答 {2:N2} / TLS {3:N2}) + 認証 {4:N2} ms = {5:N2} ms' `
+                    $ct.ConnectionEstablishMs $ct.TcpConnectMs $ct.GreetingMs $ct.TlsHandshakeMs $ct.AuthMs $ct.TotalMs) -1
+            }
+        }
 
         # Read-only session (utf8mb4) with one read-only transaction for every query of this run, so all
         # tables are read from the same snapshot (REPEATABLE READ), as mysqldump --single-transaction does.
@@ -15168,6 +16124,48 @@ function Get-AuroraPrimaryKeyColumns {
     return , $map
 }
 
+# performance_schema statement digest statistics (read-only SELECTs). A failure is recorded as the
+# snapshot status and never stops the run: the privilege or performance_schema itself may be missing.
+function Get-AuroraStatementDigestSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [ValidateSet('start', 'end')][string]$Phase = 'start',
+        [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
+        [scriptblock]$LogCallback = $null,
+        [scriptblock]$PumpCallback = $null
+    )
+    $snap = New-Object AuroraAnalyzer.StatementDigestSnapshot
+    $snap.Phase = $Phase
+    $snap.CapturedAtLocal = Get-Date
+    $limit = [AuroraAnalyzer.StatementDigestSnapshot]::DefaultRowLimit
+    $snap.RowLimit = $limit
+    try {
+        if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+        $ih = [AuroraAnalyzer.BackgroundTaskLauncher]::StartExecuteQuery($Client, [AuroraAnalyzer.StatementDigestSnapshot]::ServerInfoSql, $CancelState)
+        $snap.ApplyServerInfo((Wait-BackgroundTask -Handle $ih -PumpCallback $PumpCallback -CancelState $CancelState))
+        if ($snap.PerformanceSchema -eq '0' -or $snap.PerformanceSchema -ieq 'OFF') {
+            $snap.Available = $false
+            $snap.Status = 'performance_schema が無効（OFF）のため取得できません'
+        }
+        else {
+            $dh = [AuroraAnalyzer.BackgroundTaskLauncher]::StartExecuteQuery($Client, [AuroraAnalyzer.StatementDigestSnapshot]::BuildDigestSql($limit), $CancelState)
+            $snap.LoadRows((Wait-BackgroundTask -Handle $dh -PumpCallback $PumpCallback -CancelState $CancelState), $limit)
+        }
+    }
+    catch [System.OperationCanceledException] { throw }
+    catch {
+        if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+        $snap.Available = $false
+        $snap.Status = '取得できません: ' + $_.Exception.GetBaseException().Message
+    }
+    $phaseText = if ($Phase -eq 'start') { '開始時' } else { '終了時' }
+    $msg = if ($snap.Available) {
+        "performance_schema SQL統計を取得しました ($phaseText): $($snap.Rows.Count) 件" + $(if ($snap.Truncated) { " (上位 $limit 件まで)" } else { '' })
+    } else { "performance_schema SQL統計 ($phaseText): $($snap.Status)" }
+    if ($null -ne $LogCallback) { & $LogCallback $msg -1 } else { Write-Host $msg }
+    return $snap
+}
+
 function New-AuroraSelectSql {
     param([Parameter(Mandatory = $true)][string]$TableName, [int]$MaxRows = 0, [string[]]$PrimaryKeyColumns = @())
     $sql = 'SELECT * FROM ' + (ConvertTo-SqlIdentifier $TableName)
@@ -15264,7 +16262,10 @@ function Invoke-AuroraBulkCsvExport {
         [scriptblock]$PumpCallback = $null,
         [IO.FileStream]$FolderLock = $null,
         [int]$ExportEndPercent = 100,
-        [AuroraAnalyzer.CsvExportAnalysis]$ExportAnalysis = $null
+        [AuroraAnalyzer.CsvExportAnalysis]$ExportAnalysis = $null,
+        [AuroraAnalyzer.MySqlTimingRecorder]$TimingRecorder = $null,
+        # Filled with performance_schema digest statistics read at the start and the end of the session.
+        [AuroraAnalyzer.StatementDigestCapture]$DigestCapture = $null
     )
 
     function Write-ExportLog {
@@ -15325,8 +16326,11 @@ function Invoke-AuroraBulkCsvExport {
             }
             $progressState.StartedAt = $prevProgress.StartedAt
         }
-        $sessionConn = Open-AuroraReadOnlySession -ConnConfig $ConnConfig -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+        $sessionConn = Open-AuroraReadOnlySession -ConnConfig $ConnConfig -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -TimingRecorder $TimingRecorder
         $client = $sessionConn.Client
+        if ($null -ne $DigestCapture) {
+            $DigestCapture.Start = Get-AuroraStatementDigestSnapshot -Client $client -Phase 'start' -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
+        }
 
         $estimatedRows = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
         $tableNames = @(Get-AuroraBaseTables -Client $client -IncludeTables $IncludeTables -ExcludeTables $ExcludeTables -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback -EstimatedRows $estimatedRows)
@@ -15459,6 +16463,9 @@ function Invoke-AuroraBulkCsvExport {
         }
 
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+        if ($null -ne $DigestCapture) {
+            $DigestCapture.End = Get-AuroraStatementDigestSnapshot -Client $client -Phase 'end' -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
+        }
         $progressState.Status = if ($null -ne $ExportAnalysis) { 'CsvCompleted' } else { 'Completed' }
         Save-ExportProgress -ExportFolder $ExportFolder -Progress $progressState
 
@@ -15820,7 +16827,10 @@ function Invoke-AuroraDirectAnalysis {
         [string[]]$ExcludeTables = @(),
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        [AuroraAnalyzer.MySqlTimingRecorder]$TimingRecorder = $null,
+        # Filled with performance_schema digest statistics read at the start and the end of the session.
+        [AuroraAnalyzer.StatementDigestCapture]$DigestCapture = $null
     )
 
     function Write-DirectLog {
@@ -15836,8 +16846,11 @@ function Invoke-AuroraDirectAnalysis {
     $directSucceeded = $false
 
     try {
-        $sessionConn = Open-AuroraReadOnlySession -ConnConfig $ConnConfig -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+        $sessionConn = Open-AuroraReadOnlySession -ConnConfig $ConnConfig -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -TimingRecorder $TimingRecorder
         $client = $sessionConn.Client
+        if ($null -ne $DigestCapture) {
+            $DigestCapture.Start = Get-AuroraStatementDigestSnapshot -Client $client -Phase 'start' -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
+        }
 
         $estimatedRows = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
         $tableNames = @(Get-AuroraBaseTables -Client $client -IncludeTables $IncludeTables -ExcludeTables $ExcludeTables -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback -EstimatedRows $estimatedRows)
@@ -15895,6 +16908,9 @@ function Invoke-AuroraDirectAnalysis {
             $donePct = 25 + [int]([Math]::Floor(30.0 * ($done + 1) / $tableNames.Count))
             Write-DirectLog ("    完了: {0} ({1:N0} 件 / {2} 列)" -f $tbl, $ta.RowCount, $ta.ColumnCount) $donePct
         }
+        if ($null -ne $DigestCapture) {
+            $DigestCapture.End = Get-AuroraStatementDigestSnapshot -Client $client -Phase 'end' -CancelState $CancelState -LogCallback $LogCallback -PumpCallback $PumpCallback
+        }
         $directSucceeded = $true
     }
     finally {
@@ -15905,6 +16921,7 @@ function Invoke-AuroraDirectAnalysis {
     Write-DirectLog "全テーブル横断集計・リレーション推定・警告抽出中..." 56
     $summaryHandle = [AuroraAnalyzer.BackgroundTaskLauncher]::StartCompleteDirectAnalysis($directSession, $CancelState)
     $analysis = Wait-BackgroundTask -Handle $summaryHandle -PumpCallback $PumpCallback -CancelState $CancelState
+    if ($null -ne $DigestCapture) { $analysis.StatementDigests = $DigestCapture }
     Write-DirectLog ("DB直接解析完了: {0} テーブル / 総レコード {1:N0} 件 / 検出警告 {2} 件 (高リスク {3} 件)" -f `
         $analysis.TableCount, $analysis.TotalRows, $analysis.TotalWarningCount, $analysis.HighWarningCount) 58
     return $analysis
@@ -16346,7 +17363,9 @@ function Add-StyledExcelChart {
         [int[]]$SecondaryAxisSeries = @(),
         [double]$SecondaryAxisMax = 0,
         [string]$SecondaryAxisFormat = '',
-        [double]$PrimaryAxisMax = 0
+        [double]$PrimaryAxisMax = 0,
+        # Number format of the primary value axis (default: linked to the source cells).
+        [string]$PrimaryAxisFormat = ''
     )
 
     $co = $Sheet.ChartObjects().Add($Left, $Top, $Width, $Height)
@@ -16517,6 +17536,9 @@ function Add-StyledExcelChart {
         }
         catch { }
 
+        if (-not [string]::IsNullOrEmpty($PrimaryAxisFormat)) {
+            try { $fAx = $ch.Axes(2, 1); $fAx.TickLabels.NumberFormatLinked = $false; $fAx.TickLabels.NumberFormat = $PrimaryAxisFormat } catch { }
+        }
         if ($PrimaryAxisMax -gt 0) {
             try { $pAx = $ch.Axes(2, 1); $pAx.MinimumScale = 0; $pAx.MaximumScale = $PrimaryAxisMax } catch { }
         }
@@ -16616,6 +17638,587 @@ function Get-IndexSettingsSheetData {
         WrapCols        = @(1, 3, 4)
         WarnColPatterns = @{ 2 = '^なし$'; 6 = '^不可視$'; 8 = '^OFF（テーブル指定）$'; 9 = '^OFF（テーブル指定）$' }
         Rows            = $rows.ToArray()
+    }
+}
+
+# ==============================================================================
+#  10_RDS Proxy接続・SQL性能: connection phases and statement timings recorded while this run was
+#  connected (AuroraAnalyzer.MySqlTimingRecorder). Shared by Excel COM and OpenXML; times are ms.
+# ==============================================================================
+$script:ConnectionPerfSheetName = '10_RDS Proxy接続・SQL性能'
+$script:SqlPerfCategories = @('セッション・トランザクション制御', 'メタデータ取得', 'データ取得（テーブル読込）', 'その他')
+
+# <proxy>.proxy-<id>.<region>.rds.amazonaws.com (custom endpoints: <name>.endpoint.proxy-<id>...).
+function Test-RdsProxyEndpoint {
+    param([string]$HostName)
+    if ([string]::IsNullOrWhiteSpace($HostName)) { return $false }
+    return [bool]($HostName.Trim().TrimEnd('.') -match '\.proxy-[a-z0-9]+\.[a-z0-9-]+\.rds\.amazonaws\.com(\.cn)?$')
+}
+
+function Get-SqlPerfCategory([string]$Sql) {
+    $s = ([string]$Sql).TrimStart()
+    if ($s -match '^(SET|START\s+TRANSACTION|BEGIN|COMMIT|ROLLBACK)\b') { return $script:SqlPerfCategories[0] }
+    if ($s -match '^SELECT\s+\*\s+FROM\s+`') { return $script:SqlPerfCategories[2] }
+    if ($s -match '^SHOW\b' -or $s -match '\b(information|performance)_schema\.' -or $s -match '\bAS CAPTURED_AT\b') { return $script:SqlPerfCategories[1] }
+    return $script:SqlPerfCategories[3]
+}
+
+function Get-SqlPerfTargetTable([string]$Sql) {
+    $m = [regex]::Match([string]$Sql, '^\s*(?i:SELECT\s+\*\s+FROM\s+)`((?:[^`]|``)+)`')
+    if ($m.Success) { return $m.Groups[1].Value.Replace('``', '`') }
+    return ''
+}
+
+function Format-SqlPerfText([string]$Text, [int]$MaxLength = 200) {
+    $flat = ([regex]::Replace([string]$Text, '\s+', ' ')).Trim()
+    if ($flat.Length -le $MaxLength) { return $flat }
+    return $flat.Substring(0, $MaxLength) + (Format-ReportInvariant '…（全{0:N0}文字）' $flat.Length)
+}
+
+# One-line summary for logs and the completion message.
+function Get-ConnectionPerformanceSummary {
+    param([Parameter(Mandatory = $true)][AuroraAnalyzer.MySqlTimingRecorder]$Recorder)
+    $first = @($Recorder.GetConnections()) | Select-Object -First 1
+    $queries = @($Recorder.GetQueries())
+    $queryMs = 0.0
+    foreach ($q in $queries) { $queryMs += $q.TotalMs }
+    $errors = @($queries | Where-Object { -not $_.Succeeded }).Count
+    $connectMs = if ($null -ne $first) { $first.ConnectionEstablishMs } else { 0.0 }
+    $authMs = if ($null -ne $first) { $first.AuthMs } else { 0.0 }
+    return [PSCustomObject]@{
+        ConnectMs       = $connectMs
+        AuthMs          = $authMs
+        QueryCount      = $queries.Count
+        QueryTotalMs    = $queryMs
+        ErrorCount      = $errors
+        IsProxyEndpoint = (Test-RdsProxyEndpoint $Recorder.EndpointHost)
+        Text            = (Format-ReportInvariant '接続確立 {0:N2} ms / 認証 {1:N2} ms / 実行SQL {2:N0} 件 (実行完了 合計 {3:N2} ms・エラー {4:N0} 件)' $connectMs $authMs $queries.Count $queryMs $errors)
+    }
+}
+
+function Get-ConnectionPerformanceSheetData {
+    param(
+        [Parameter(Mandatory = $true)][AuroraAnalyzer.MySqlTimingRecorder]$Recorder,
+        [string]$DbLabel = ''
+    )
+
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $timeFmt = 'HH:mm:ss.fff'
+    $connections = @($Recorder.GetConnections())
+    $queries = @($Recorder.GetQueries())
+    $endpoint = [string]$Recorder.EndpointHost
+    $isProxy = Test-RdsProxyEndpoint $endpoint
+    $viaSsh = [bool]$Recorder.UsedSshTunnel
+    $multi = $connections.Count -gt 1
+    function Get-Share([double]$Part, [double]$Whole) { if ($Whole -gt 0) { return [double]($Part / $Whole) } return 0.0 }
+    function Get-MsOrDash([double]$Ms) { if ($Ms -lt 0) { return '-' } return [double]$Ms }
+
+    # 1. Connection establishment and authentication, phase by phase (the total is the footer row).
+    $phaseRows = [Collections.Generic.List[object[]]]::new()
+    $no = 0
+    if ($viaSsh -and $Recorder.SshTunnelMs -ge 0) {
+        $no++
+        $phaseRows.Add(@([double]$no, '参考', 'SSHトンネル確立（EC2踏み台）',
+            'ssh.exe の起動からローカル待受ポートの準備完了まで（本ツールの待受確認間隔の誤差を含みます）。接続確立＋認証の合計には含みません',
+            '-', [double]$Recorder.SshTunnelMs, '-', '-'))
+    }
+    $grandConnect = 0.0; $grandAuth = 0.0
+    $failures = New-Object System.Collections.Generic.List[string]
+    foreach ($ct in $connections) { $grandConnect += $ct.ConnectionEstablishMs; $grandAuth += $ct.AuthMs }
+    $grandTotal = $grandConnect + $grandAuth
+    foreach ($ct in $connections) {
+        $prefix = if ($multi) { "接続$($ct.ConnectionNumber): " } else { '' }
+        $tcp = [double]$ct.TcpConnectMs; $greet = [double]$ct.GreetingMs; $tls = [double]$ct.TlsHandshakeMs; $auth = [double]$ct.AuthMs
+        $startOf = { param([double]$OffsetMs) $ct.StartedAt.AddMilliseconds($OffsetMs).ToString($timeFmt, $inv) }
+        $serverId = if ($ct.ServerConnectionId -ge 0) { ([long]$ct.ServerConnectionId).ToString($inv) } else { '-' }
+        $tcpDetail = if ($viaSsh) {
+            "SSHトンネルのローカル待受ポート $($ct.ConnectHost):$($ct.ConnectPort) へのTCP接続。踏み台から接続先までの接続は次の「サーバー初期応答の受信」に含まれます"
+        } else { "$($ct.ConnectHost):$($ct.ConnectPort) の名前解決とTCP 3ウェイハンドシェイク" }
+        $greetDetail = "TCP接続後、接続先が送る初期ハンドシェイク（サーバーバージョン: $(Get-ReportText $ct.ServerVersion) / 接続ID: $serverId）を受信するまで"
+        if ($viaSsh) { $greetDetail += '。SSHチャネルの開設と、踏み台から接続先へのTCP接続を含みます' }
+        $tlsDetail = if ($ct.TlsActive) {
+            "SSLRequest送信からTLSネゴシエーション完了まで（$(Get-ReportText $ct.TlsProtocol) / $(Get-ReportText $ct.TlsCipher) / SslMode=$($ct.SslModeRequested)）"
+        } else { "TLSなし（SslMode=$($ct.SslModeRequested)）" }
+        $authDetail = "HandshakeResponse送信からOKパケット受信まで（認証プラグイン: $(Get-ReportText $ct.AuthPlugin) / 経路: $(Get-ReportText $ct.AuthPath) / サーバー応答 $($ct.AuthServerPackets) パケット）"
+        if (-not $ct.Succeeded) { $failures.Add("${prefix}$($ct.FailedPhase)で失敗: $(Format-SqlPerfText $ct.Error 160)") }
+
+        $no++; $phaseRows.Add(@([double]$no, '接続確立', "${prefix}TCP接続（名前解決を含む）", $tcpDetail, (& $startOf 0), $tcp, (Get-Share $tcp $grandTotal), $tcp))
+        $no++; $phaseRows.Add(@([double]$no, '接続確立', "${prefix}サーバー初期応答の受信", $greetDetail, (& $startOf $tcp), $greet, (Get-Share $greet $grandTotal), ($tcp + $greet)))
+        $no++; $phaseRows.Add(@([double]$no, '接続確立', "${prefix}TLSハンドシェイク", $tlsDetail, (& $startOf ($tcp + $greet)), $tls, (Get-Share $tls $grandTotal), ($tcp + $greet + $tls)))
+        $no++; $phaseRows.Add(@([double]$no, '認証', "${prefix}MySQL認証", $authDetail, (& $startOf ($tcp + $greet + $tls)), $auth, (Get-Share $auth $grandTotal), ($tcp + $greet + $tls + $auth)))
+    }
+    $phaseFooter = $null
+    if ($connections.Count -gt 0) {
+        $footerDetail = Format-ReportInvariant '接続確立 {0:N2} ms（TCP接続＋初期応答＋TLS） ＋ 認証 {1:N2} ms' $grandConnect $grandAuth
+        if ($failures.Count -gt 0) { $footerDetail = '要注意（接続失敗）: ' + ($failures -join ' / ') }
+        $footerName = if ($multi) { "接続確立＋認証 合計（$($connections.Count)接続）" } else { '接続確立＋認証 合計' }
+        $footerStart = $connections[0].StartedAt.ToString($timeFmt, $inv)
+        $phaseFooter = @('', '合計', $footerName, $footerDetail, $footerStart, $grandTotal, $(if ($grandTotal -gt 0) { 1.0 } else { 0.0 }), $(if ($multi) { '-' } else { $grandTotal }))
+    }
+
+    # Per statement: category and target table.
+    $items = foreach ($q in $queries) {
+        [PSCustomObject]@{ Q = $q; Category = (Get-SqlPerfCategory $q.Sql); Table = (Get-SqlPerfTargetTable $q.Sql) }
+    }
+    $items = @($items)
+    $grandMs = 0.0
+    foreach ($it in $items) { $grandMs += $it.Q.TotalMs }
+
+    # 2. Totals per statement category.
+    $catDesc = @{
+        $script:SqlPerfCategories[0] = 'SET NAMES / SET SESSION TRANSACTION READ ONLY / START TRANSACTION READ ONLY / COMMIT'
+        $script:SqlPerfCategories[1] = 'SHOW FULL TABLES / information_schema（TABLES・COLUMNS・STATISTICS 等）/ SHOW GLOBAL STATUS・VARIABLES / performance_schema（SQL統計）'
+        $script:SqlPerfCategories[2] = 'SELECT * FROM 各テーブル（全行を受信しながら解析・CSV出力）'
+        $script:SqlPerfCategories[3] = '上記以外のSQL'
+    }
+    function New-CategoryRow($No, [string]$Name, [string]$Desc, [object[]]$Group, [double]$Grand) {
+        $sumTotal = 0.0; $sumWait = 0.0; $sumClient = 0.0; $sumRows = 0.0; $sumBytes = 0.0; $ttfbSum = 0.0; $ttfbCount = 0; $ttfbMax = -1.0; $errs = 0
+        foreach ($g in $Group) {
+            $q = $g.Q
+            $sumTotal += $q.TotalMs; $sumWait += $q.ReceiveWaitMs; $sumClient += $q.ClientProcessingMs; $sumBytes += $q.BytesReceived
+            if ($q.Rows -ge 0) { $sumRows += $q.Rows }
+            if ($q.FirstResponseMs -ge 0) { $ttfbSum += $q.FirstResponseMs; $ttfbCount++; if ($q.FirstResponseMs -gt $ttfbMax) { $ttfbMax = $q.FirstResponseMs } }
+            if (-not $q.Succeeded) { $errs++ }
+        }
+        $avg = if ($ttfbCount -gt 0) { [double]($ttfbSum / $ttfbCount) } else { '-' }
+        $max = if ($ttfbCount -gt 0) { [double]$ttfbMax } else { '-' }
+        $share = if ($Grand -gt 0) { [double]($sumTotal / $Grand) } else { 0.0 }
+        return , @($No, $Name, [double]$Group.Count, $Desc, [double]$errs, $share, $avg, $sumTotal, $sumWait, $sumClient, $sumRows, $sumBytes, $max)
+    }
+    $catRows = [Collections.Generic.List[object[]]]::new()
+    $ci = 0
+    foreach ($cat in $script:SqlPerfCategories) {
+        $group = @($items | Where-Object { $_.Category -eq $cat })
+        if ($group.Count -eq 0) { continue }
+        $ci++
+        $catRows.Add((New-CategoryRow ([double]$ci) $cat $catDesc[$cat] $group $grandMs))
+    }
+    if ($items.Count -gt 0) {
+        $catRows.Add((New-CategoryRow '' '全SQL合計' '接続確立・認証を除く、この実行で発行した全SQL' $items $grandMs))
+    }
+
+    # 3. Slowest statements (execution time, top 15).
+    $topRows = [Collections.Generic.List[object[]]]::new()
+    $rank = 0
+    foreach ($it in @($items | Sort-Object -Property @{ Expression = { $_.Q.TotalMs }; Descending = $true }, @{ Expression = { $_.Q.Sequence } } | Select-Object -First 15)) {
+        $q = $it.Q
+        $rank++
+        $what = if ($it.Table) { $it.Table } else { Format-SqlPerfText $q.Sql 28 }
+        $topRows.Add(@([double]$rank, $it.Category, ('No.{0} {1}' -f $q.Sequence, $what), (Format-SqlPerfText $q.Sql), $q.StartedAt.ToString($timeFmt, $inv),
+            (Get-MsOrDash $q.SinceConnectStartMs), (Get-MsOrDash $q.FirstResponseMs), [double]$q.TotalMs, [double]$q.ReceiveWaitMs, [double]$q.ClientProcessingMs,
+            $(if ($q.Rows -ge 0) { [double]$q.Rows } else { '-' }), [double]$q.BytesReceived))
+    }
+
+    # 4. How the figures are measured.
+    $proxyNote = if ($isProxy) {
+        "$endpoint は RDS Proxy のエンドポイント形式（*.proxy-*.<リージョン>.rds.amazonaws.com）です。"
+    } else {
+        "要注意: $(Get-ReportText $endpoint) は RDS Proxy のエンドポイント形式（*.proxy-*.<リージョン>.rds.amazonaws.com）ではありません。DNS別名（CNAME）などで RDS Proxy に接続している場合はそのまま参照できますが、Aurora のクラスター／インスタンスエンドポイントへ直接接続している場合、計測値に RDS Proxy の処理は含まれません。"
+    }
+    $defRows = [Collections.Generic.List[object[]]]::new()
+    $defRows.Add(@(1.0, '接続確立', 'TCP接続＋サーバー初期応答＋TLS', '接続先へのTCP接続（名前解決を含む）から、初期ハンドシェイクの受信、TLSネゴシエーション完了まで。RDS Proxy 経由ではクライアントと RDS Proxy の間の接続確立時間です。RDS Proxy がDB接続を割り当てる時間（接続プールの再利用または新規接続）は、最初のSQLの応答開始に含まれる場合があります。'))
+    $defRows.Add(@(2.0, '認証', 'HandshakeResponse送信〜OK受信', 'MySQL認証のやり取りに要した時間です。RDS Proxy 経由では RDS Proxy がクライアントを認証します（caching_sha2_password はTLS接続が必要）。fast_auth_success は認証キャッシュの利用、perform_full_authentication は完全認証、AuthSwitchRequest は認証方式の切替です。'))
+    $defRows.Add(@(3.0, '応答開始', 'COM_QUERY送信〜最初の応答パケット受信', 'SQLの解析・実行開始までのDB処理時間に、RDS Proxy の中継とネットワーク往復を加えた時間です。DB・RDS Proxy 側のレイテンシの目安になります。'))
+    $defRows.Add(@(4.0, '実行完了', 'COM_QUERY送信〜最終パケット受信', '結果セットの全行（またはOK/ERR）を受信し終えるまでの時間です。データ取得SQLは本ツールが行を受信しながら解析・CSV出力するため、その処理時間を含みます。'))
+    $defRows.Add(@(5.0, '受信待ち', 'ソケット読取の合計', '結果の受信でソケットからの読取に要した時間の合計です（DB・RDS Proxy・ネットワークの待ち時間）。'))
+    $defRows.Add(@(6.0, 'クライアント処理', '実行完了 − 受信待ち', '行の解析・統計集計・CSV書込など本ツール側の処理時間です。受信待ちより大きい場合は、DBではなくクライアント側の処理が律速です。'))
+    $defRows.Add(@(7.0, '接続開始からの経過', 'TCP接続開始〜SQL送信', '接続開始からそのSQLを送信するまでの経過時間です。SQLとSQLの間隔には、本ツール側の処理や待機の時間も含まれます。'))
+    $defRows.Add(@(8.0, 'RDS Proxy判定', '接続先ホスト名', $proxyNote))
+    $defRows.Add(@(9.0, 'DB接続の共有', 'トランザクション単位の多重化', 'RDS Proxy はトランザクションの境界でDB接続を共有（多重化）します。本ツールは全SQLを1つの読み取り専用トランザクションで実行するため、計測中は同じDB接続を使います。時間の計測のためのSQLは発行しません（シート「11_SQL別実行時間」用に、開始時と終了時に performance_schema を読み取ります）。'))
+    if ($viaSsh) {
+        $defRows.Add(@(10.0, 'SSHトンネル経由', 'EC2踏み台', 'TCP接続はローカル待受ポートまでの時間です。踏み台から接続先への接続はサーバー初期応答の受信に、踏み台経由の往復時間は応答開始・受信待ちに含まれます。'))
+    }
+
+    # 5. Every statement in execution order.
+    $sqlRows = [Collections.Generic.List[object[]]]::new()
+    foreach ($it in $items) {
+        $q = $it.Q
+        $result = if ($q.Succeeded) { '成功' } else { "要注意（エラー）: $(Format-SqlPerfText $q.Error 160)" }
+        $sqlRows.Add(@([double]$q.Sequence, $it.Category, (Get-ReportText $it.Table), (Format-SqlPerfText $q.Sql), $q.StartedAt.ToString($timeFmt, $inv),
+            (Get-MsOrDash $q.SinceConnectStartMs), (Get-MsOrDash $q.FirstResponseMs), [double]$q.TotalMs, [double]$q.ReceiveWaitMs, [double]$q.ClientProcessingMs,
+            $(if ($q.Rows -ge 0) { [double]$q.Rows } else { '-' }), [double]$q.BytesReceived, $result))
+    }
+
+    $summary = Get-ConnectionPerformanceSummary -Recorder $Recorder
+    $first = $connections | Select-Object -First 1
+    $measuredAt = if ($null -ne $first) { $first.StartedAt.ToString('yyyy/MM/dd HH:mm:ss', $inv) } else { '-' }
+    $route = if ($isProxy) { 'RDS Proxyエンドポイント（ホスト名で判定）' } else { '【要確認】RDS Proxyのエンドポイント形式ではないホスト名' }
+    $pathText = if ($viaSsh) { 'SSHトンネル（EC2踏み台）経由' } else { '直接接続' }
+    $dbLabelPart = if ([string]::IsNullOrWhiteSpace($DbLabel)) { '' } else { "  |  A5M2登録DB: $DbLabel" }
+    $subtitle = "計測日時: $measuredAt  |  接続先: $(Get-ReportText $endpoint):$($Recorder.EndpointPort)/$($Recorder.DatabaseName)$dbLabelPart  |  $route  |  $pathText  |  $($summary.Text)"
+
+    $msFmt = '#,##0.00'
+    $topCount = $topRows.Count
+    return @{
+        SheetName = $script:ConnectionPerfSheetName
+        Title     = 'RDS Proxy経由の接続確立・認証時間と、実行SQL別のクエリ実行時間'
+        Subtitle  = $subtitle
+        Widths    = [double[]]@(7, 22, 26, 58, 13, 15, 13, 13, 13, 15, 12, 14, 36)
+        Summary   = $summary
+        Main      = @{
+            Headers    = @('No', '区分', 'フェーズ', '計測範囲・詳細', '開始時刻', '所要時間(ms)', '構成比（接続確立＋認証）', '接続開始からの経過(ms)')
+            Rows       = $phaseRows.ToArray()
+            Footer     = $phaseFooter
+            Formats    = @{ 1 = '#,##0'; 6 = $msFmt; 7 = '0.0%'; 8 = $msFmt }
+            CenterCols = @(1, 2, 5)
+            RightCols  = @(6, 7, 8)
+            WrapCols   = @(3, 4)
+            WarnCols   = @(4)
+        }
+        Sections  = @(
+            @{
+                Key = 'cat'; Title = '2. SQL区分別の実行時間（接続確立・認証の後に実行したSQL）'
+                Headers = @('No', '区分', 'SQL件数', '主なSQL・計測内容', 'エラー件数', '構成比（実行完了）', '応答開始 平均(ms)', '実行完了 合計(ms)', '受信待ち 合計(ms)', 'クライアント処理 合計(ms)', '返却行数', '受信バイト', '応答開始 最大(ms)')
+                Rows = $catRows.ToArray()
+                Formats = @{ 1 = '#,##0'; 3 = '#,##0'; 5 = '#,##0'; 6 = '0.0%'; 7 = $msFmt; 8 = $msFmt; 9 = $msFmt; 10 = $msFmt; 11 = '#,##0'; 12 = '#,##0'; 13 = $msFmt }
+                CenterCols = @(1, 2); RightCols = @(3, 5, 6, 7, 8, 9, 10, 11, 12, 13); WrapCols = @(2, 4); WarnCols = @(); WarnPositiveIntCols = @(5); MinRows = 0
+            },
+            @{
+                Key = 'top'; Title = '3. 実行完了時間の長いSQL（上位15件）'
+                Headers = @('順位', '区分', '対象（実行順No.・テーブル／SQL概要）', '実行SQL', '開始時刻', '接続開始からの経過(ms)', '応答開始(ms)', '実行完了(ms)', '受信待ち(ms)', 'クライアント処理(ms)', '返却行数', '受信バイト')
+                Rows = $topRows.ToArray()
+                Formats = @{ 1 = '#,##0'; 6 = $msFmt; 7 = $msFmt; 8 = $msFmt; 9 = $msFmt; 10 = $msFmt; 11 = '#,##0'; 12 = '#,##0' }
+                CenterCols = @(1, 2, 5); RightCols = @(6, 7, 8, 9, 10, 11, 12); WrapCols = @(2, 3, 4); WarnCols = @(); WarnPositiveIntCols = @()
+                MinRows = $(if ($topCount -gt 0) { $topCount + 26 } else { 0 })
+            },
+            @{
+                Key = 'def'; Title = '4. 計測方法と指標の読み方'
+                Headers = @('No', '指標', '計測範囲', '定義・読み方')
+                Rows = $defRows.ToArray()
+                Formats = @{ 1 = '#,##0' }
+                CenterCols = @(1); RightCols = @(); WrapCols = @(2, 3, 4); WarnCols = @(4); WarnPositiveIntCols = @(); MinRows = 0
+            },
+            @{
+                Key = 'sql'; Title = '5. 実行SQL別の性能一覧（実行順）'
+                Headers = @('No', '区分', '対象テーブル', '実行SQL', '開始時刻', '接続開始からの経過(ms)', '応答開始(ms)', '実行完了(ms)', '受信待ち(ms)', 'クライアント処理(ms)', '返却行数', '受信バイト', '結果')
+                Rows = $sqlRows.ToArray()
+                Formats = @{ 1 = '#,##0'; 6 = $msFmt; 7 = $msFmt; 8 = $msFmt; 9 = $msFmt; 10 = $msFmt; 11 = '#,##0'; 12 = '#,##0' }
+                CenterCols = @(1, 2, 5); RightCols = @(6, 7, 8, 9, 10, 11, 12); WrapCols = @(2, 3, 4, 13); WarnCols = @(13); WarnPositiveIntCols = @(); MinRows = 0
+            }
+        )
+        Chart     = @{
+            Section = 'top'
+            Title   = '実行完了時間の長いSQL 上位15件（応答開始 / 実行完了, ms）'
+            CatCol  = 'C'; ValCols = @('G', 'H')
+            Names   = @('応答開始(ms)', '実行完了(ms)')
+            Colors  = @('#737373', $script:THEME.AccentHex)
+        }
+    }
+}
+
+# ==============================================================================
+#  11_SQL別実行時間 (analysis) / 09_SQL別実行時間の変化 (comparison): statement digest statistics of
+#  performance_schema.events_statements_summary_by_digest. Shared by Excel COM and OpenXML.
+# ==============================================================================
+$script:StatementDigestSheetName = '11_SQL別実行時間'
+$script:StatementDigestDeltaSheetName = '09_SQL別実行時間の変化'
+$script:StatementDigestListLimit = 500
+
+function Get-DigestNote([int]$ToolClass, [string]$Digest) {
+    if ([string]::IsNullOrEmpty($Digest)) { return 'ダイジェスト表の上限を超えたSQLの合算' }
+    if ($ToolClass -eq 2) { return '本ツールの接続ごとの実行（各1回）を含む' }
+    if ($ToolClass -eq 1) { return '本ツールの分析用SQL（推定）' }
+    return ''
+}
+
+function Get-DigestLabel([int]$Rank, [string]$DigestText) {
+    $text = if ([string]::IsNullOrEmpty($DigestText)) { '（上限超過分の合算）' } else { Format-SqlPerfText $DigestText 46 }
+    return ('{0}. {1}' -f $Rank, $text)
+}
+
+function Get-StatementDigestDefinitionRows([switch]$Comparison) {
+    $rows = [Collections.Generic.List[object[]]]::new()
+    $rows.Add(@(1.0, '集計単位', '【SQLダイジェスト】リテラル値を ? に置き換えて正規化したSQL（ダイジェスト）とスキーマの組み合わせごとの集計です。値だけが違うSQLは同じ行にまとまります。SQLの実際の値（QUERY_SAMPLE_TEXT）は読み取りません。'))
+    $rows.Add(@(2.0, '対象', '【DBで実行された全SQL】performance_schema はDBインスタンス単位の統計です。コンテナなど他のアプリが RDS Proxy 経由で発行したSQLも、DBで実行された時点で含まれます。RDS Proxy 経由では接続元が RDS Proxy になるため、アプリ別の区別はできません（スキーマ単位まで）。'))
+    if ($Comparison) {
+        $rows.Add(@(3.0, '期間の値', '【開始前の終了時〜開始後の開始時】開始前の分析ファイルが取得した終了時点の累計と、開始後の分析ファイルが取得した開始時点の累計の差です。テスト期間中に実行された分だけを表します。'))
+        $rows.Add(@(4.0, '判定', '【新規 / 増加 / リセット後の累計 / 差分不明】新規: 開始前に無かったSQL。増加: 開始前より実行回数が増えたSQL。リセット後の累計: 統計がリセットされた（再起動など）ため、リセット後の累計値をそのまま使ったSQL。差分不明: 開始前の取得上限（合計時間の上位10,000件）の外にあったSQLで、集計から除外しています。'))
+        $rows.Add(@(5.0, '最大・P95・P99', '【累計値】最大と分位点（P95/P99）は差分を求められないため、開始後の分析ファイル取得時点の累計値（期間外の実行を含む）です。'))
+    }
+    else {
+        $rows.Add(@(3.0, '累計の起点', '【サーバー起動または統計リセット以降】値は取得時点までの累計です。テスト期間だけの値は、テスト前と後の分析ファイルを比較モードで比較すると「09_SQL別実行時間の変化」に出力されます。'))
+        $rows.Add(@(4.0, '最大・P95・P99', '【MAX_TIMER_WAIT / QUANTILE_95 / QUANTILE_99】1回の実行時間の最大値と分位点です。分位点は performance_schema のヒストグラムからの近似値です。'))
+    }
+    $n = $rows.Count
+    $rows.Add(@([double]($n + 1), '合計時間・平均', '【SUM_TIMER_WAIT / 実行回数】DB内でSQLの実行に要した時間（ピコ秒をミリ秒に換算）。RDS Proxy の中継時間とネットワーク時間は含みません。'))
+    $rows.Add(@([double]($n + 2), '調査行数・返却行数', '【SUM_ROWS_EXAMINED / SUM_ROWS_SENT】調査行数が返却行数より大きく上回るSQLは、インデックスが効いていない可能性があります。'))
+    $rows.Add(@([double]($n + 3), 'インデックス未使用・フルスキャン・一時ディスク表', '【SUM_NO_INDEX_USED / SUM_SELECT_SCAN / SUM_CREATED_TMP_DISK_TABLES】インデックスを使わずにテーブルを走査した回数、最初のテーブルを全件走査した回数、ディスク上に一時テーブルを作成した回数です。0より大きい値はバーガンディで表示します。'))
+    $rows.Add(@([double]($n + 4), '本ツールのSQL', '【推定して集計から除外】SELECT * FROM `テーブル`、SHOW FULL TABLES、information_schema・performance_schema の参照は、本ツールの分析用SQLと推定して集計から除外し、末尾に別表で示します。COMMIT・SET NAMES・START TRANSACTION READ ONLY などは本ツールの1回分を含みます。'))
+    $rows.Add(@([double]($n + 5), '取得の前提', '【performance_schema が有効・SELECT権限】Aurora では DBパラメータグループの performance_schema、または Performance Insights の設定で有効にします。接続ユーザーに performance_schema の SELECT 権限が必要です。取得は読み取り（SELECT）だけで、統計のリセットは行いません。'))
+    return $rows.ToArray()
+}
+
+function Get-StatementDigestSheetData {
+    param(
+        [Parameter(Mandatory = $true)][AuroraAnalyzer.StatementDigestCapture]$Capture,
+        [string]$DbLabel = ''
+    )
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $snap = $Capture.Latest
+    $msFmt = '#,##0.00'
+    $listLimit = $script:StatementDigestListLimit
+    $available = $null -ne $snap -and $snap.Available
+
+    $appRows = @(); $toolRows = @()
+    if ($available) {
+        $sorted = @($snap.Rows | Sort-Object -Property @{ Expression = { $_.SumTimerWait }; Descending = $true })
+        $appRows = @($sorted | Where-Object { [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql($_.DigestText) -ne 1 })
+        $toolRows = @($sorted | Where-Object { [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql($_.DigestText) -eq 1 })
+    }
+    $totalCount = 0.0; $totalMs = 0.0
+    foreach ($r in $appRows) { $totalCount += $r.CountStar; $totalMs += [AuroraAnalyzer.StatementDigestRow]::PicoToMs($r.SumTimerWait) }
+
+    function ConvertTo-DigestListRow($R, [int]$No) {
+        $sumMs = [AuroraAnalyzer.StatementDigestRow]::PicoToMs($R.SumTimerWait)
+        $q = { param($v) if ($v -lt 0) { '-' } else { [AuroraAnalyzer.StatementDigestRow]::PicoToMs($v) } }
+        $ratio = if ($R.SumRowsSent -gt 0) { [double]($R.SumRowsExamined / [double]$R.SumRowsSent) } else { '-' }
+        $share = if ($totalMs -gt 0 -and [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql($R.DigestText) -ne 1) { [double]($sumMs / $totalMs) } else { '-' }
+        return , @([double]$No, (Get-ReportText $R.SchemaName), (Get-ReportText $R.DigestText '（上限超過分の合算）'), [double]$R.CountStar, $sumMs, $share,
+            [AuroraAnalyzer.StatementDigestRow]::PicoToMs($R.AvgTimerWait), [AuroraAnalyzer.StatementDigestRow]::PicoToMs($R.MaxTimerWait),
+            (& $q $R.Quantile95), (& $q $R.Quantile99), [AuroraAnalyzer.StatementDigestRow]::PicoToMs($R.SumLockTime),
+            [double]$R.SumRowsSent, [double]$R.SumRowsExamined, $ratio, [double]$R.SumRowsAffected, [double]$R.SumErrors, [double]$R.SumWarnings,
+            [double]$R.SumCreatedTmpDiskTables, [double]$R.SumSelectScan, [double]$R.SumNoIndexUsed,
+            (Get-ReportText $R.FirstSeen), (Get-ReportText $R.LastSeen),
+            (Get-DigestNote ([AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql($R.DigestText)) $R.Digest), (Get-ReportText $R.Digest))
+    }
+
+    $allRows = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($r in @($appRows | Select-Object -First $listLimit)) { $i++; $allRows.Add((ConvertTo-DigestListRow $r $i)) }
+    $toolList = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($r in @($toolRows | Select-Object -First $listLimit)) { $i++; $toolList.Add((ConvertTo-DigestListRow $r $i)) }
+    $topRows = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($r in @($appRows | Select-Object -First 15)) {
+        $i++
+        $full = ConvertTo-DigestListRow $r $i
+        $topRows.Add(@([double]$i, $full[1], (Get-DigestLabel $i $r.DigestText), $full[3], $full[4], $full[5], $full[6], $full[7], $full[8], $full[9]))
+    }
+
+    # 1. Summary
+    $summary = [Collections.Generic.List[object[]]]::new()
+    $hostText = if ($null -ne $snap) { Get-ReportText $snap.ServerHostname '不明' } else { '不明' }
+    $psText = if ($null -eq $snap) { '未取得' } elseif ($available) { '有効（取得済み）' } else { "要注意: $($snap.Status)" }
+    $atText = if ($null -ne $snap -and $snap.CapturedAtServer) { $snap.CapturedAtServer } else { '-' }
+    $summary.Add(@(1.0, '取得日時（サーバー時刻）', $atText))
+    $summary.Add(@(2.0, '接続先インスタンス', $hostText))
+    $summary.Add(@(3.0, 'performance_schema', $psText))
+    if ($available) {
+        $top10Ms = 0.0
+        foreach ($r in @($appRows | Select-Object -First 10)) { $top10Ms += [AuroraAnalyzer.StatementDigestRow]::PicoToMs($r.SumTimerWait) }
+        $limitNote = if ($snap.Truncated) { "（合計時間の上位 $($snap.RowLimit.ToString('N0', $inv)) 件まで取得）" } else { '' }
+        $summary.Add(@(4.0, 'SQL（ダイジェスト）の種類', (Format-ReportInvariant '{0:N0} 種類（集計対象 {1:N0} / 本ツールの分析用SQLと推定 {2:N0}）{3}' $snap.Rows.Count $appRows.Count $toolRows.Count $limitNote)))
+        $summary.Add(@(5.0, '実行回数の合計', (Format-ReportInvariant '{0:N0} 回' $totalCount)))
+        $summary.Add(@(6.0, '合計実行時間', (Format-ReportInvariant '{0:N2} ms' $totalMs)))
+        $summary.Add(@(7.0, '合計時間の上位10種類が占める割合', $(if ($totalMs -gt 0) { Format-ReportInvariant '{0:0.0%}' ($top10Ms / $totalMs) } else { '-' })))
+        $errSql = @($appRows | Where-Object { $_.SumErrors -gt 0 }).Count
+        $noIdxSql = @($appRows | Where-Object { $_.SumNoIndexUsed -gt 0 }).Count
+        $tmpSql = @($appRows | Where-Object { $_.SumCreatedTmpDiskTables -gt 0 }).Count
+        $summary.Add(@(8.0, 'エラーが発生したSQL', $(if ($errSql -gt 0) { "要注意: $errSql 種類" } else { '0 種類' })))
+        $summary.Add(@(9.0, 'インデックスを使わずに実行されたSQL', $(if ($noIdxSql -gt 0) { "要注意: $noIdxSql 種類" } else { '0 種類' })))
+        $summary.Add(@(10.0, 'ディスク上に一時テーブルを作成したSQL', $(if ($tmpSql -gt 0) { "要注意: $tmpSql 種類" } else { '0 種類' })))
+    }
+    $summary.Add(@([double]($summary.Count + 1), '値の範囲', 'サーバー起動または統計リセット以降の累計です。テスト期間だけの値は、テスト前と後の分析ファイルを比較モードで比較すると「09_SQL別実行時間の変化」に出力されます。'))
+
+    $dbLabelPart = if ([string]::IsNullOrWhiteSpace($DbLabel)) { '' } else { "  |  A5M2登録DB: $DbLabel" }
+    $subtitle = "取得日時: $atText  |  インスタンス: $hostText$dbLabelPart  |  performance_schema.events_statements_summary_by_digest（サーバー起動以降の累計）  |  " +
+        $(if ($available) { Format-ReportInvariant '集計対象 {0:N0} 種類・実行 {1:N0} 回・合計 {2:N2} ms' $appRows.Count $totalCount $totalMs } else { $psText })
+
+    $listHeaders = @('No', 'スキーマ', 'SQL（ダイジェスト・値は ? に置換）', '実行回数', '合計時間(ms)', '構成比', '平均(ms)', '最大(ms)', 'P95(ms)', 'P99(ms)',
+        'ロック待ち合計(ms)', '返却行数', '調査行数', '調査行数/返却行数', '影響行数', 'エラー', '警告', '一時ディスク表', 'フルスキャン', 'インデックス未使用',
+        '初回実行', '最終実行', '備考', 'ダイジェスト')
+    $listFormats = @{ 1 = '#,##0'; 4 = '#,##0'; 5 = $msFmt; 6 = '0.0%'; 7 = $msFmt; 8 = $msFmt; 9 = $msFmt; 10 = $msFmt; 11 = $msFmt
+        12 = '#,##0'; 13 = '#,##0'; 14 = '#,##0.00'; 15 = '#,##0'; 16 = '#,##0'; 17 = '#,##0'; 18 = '#,##0'; 19 = '#,##0'; 20 = '#,##0' }
+    $sections = [Collections.Generic.List[object]]::new()
+    if ($topRows.Count -gt 0) {
+        $sections.Add(@{
+            Key = 'top'; Title = '2. 合計実行時間の上位15種類'
+            Headers = @('順位', 'スキーマ', 'SQL（先頭部分）', '実行回数', '合計時間(ms)', '構成比', '平均(ms)', '最大(ms)', 'P95(ms)', 'P99(ms)')
+            Rows = $topRows.ToArray()
+            Formats = @{ 1 = '#,##0'; 4 = '#,##0'; 5 = $msFmt; 6 = '0.0%'; 7 = $msFmt; 8 = $msFmt; 9 = $msFmt; 10 = $msFmt }
+            CenterCols = @(1); RightCols = @(4, 5, 6, 7, 8, 9, 10); WrapCols = @(2, 3); WarnCols = @(); WarnPositiveIntCols = @()
+            MinRows = $topRows.Count + 26
+        })
+    }
+    $sections.Add(@{
+        Key = 'def'; Title = $(if ($topRows.Count -gt 0) { '3. 指標の読み方' } else { '2. 指標の読み方' })
+        Headers = @('No', '指標', '【値の出所】読み方'); Rows = (Get-StatementDigestDefinitionRows)
+        Formats = @{ 1 = '#,##0' }; CenterCols = @(1); RightCols = @(); WrapCols = @(2, 3); WarnCols = @(); WarnPositiveIntCols = @(); MinRows = 0
+    })
+    if ($available) {
+        $sections.Add(@{
+            Key = 'all'; Title = "SQL別の実行時間一覧（合計時間順・上位 $listLimit 種類まで / 本ツールの分析用SQLを除く）"
+            Headers = $listHeaders; Rows = $allRows.ToArray(); Formats = $listFormats
+            CenterCols = @(1); RightCols = @(4..20); WrapCols = @(2, 3, 21, 22, 23, 24); WarnCols = @(23); WarnPositiveIntCols = @(16, 18, 20); MinRows = 0
+        })
+        if ($toolList.Count -gt 0) {
+            $sections.Add(@{
+                Key = 'tool'; Title = '本ツールの分析用SQLと推定したSQL（上の集計から除外）'
+                Headers = $listHeaders; Rows = $toolList.ToArray(); Formats = $listFormats
+                CenterCols = @(1); RightCols = @(4..20); WrapCols = @(2, 3, 21, 22, 23, 24); WarnCols = @(); WarnPositiveIntCols = @(); MinRows = 0
+            })
+        }
+    }
+    $n = 1
+    foreach ($sec in $sections) {
+        $n++
+        if ($sec.Key -in 'all', 'tool') { $sec.Title = "$n. $($sec.Title)" }
+    }
+
+    return @{
+        SheetName = $script:StatementDigestSheetName
+        Title     = 'SQL別の実行時間（performance_schema のSQLダイジェスト集計）'
+        Subtitle  = $subtitle
+        Widths    = [double[]]@(6, 20, 60, 12, 14, 9, 11, 11, 11, 11, 13, 12, 13, 11, 11, 9, 9, 10, 10, 11, 19, 19, 30, 24)
+        Available = $available
+        Main      = @{
+            Headers = @('No', '指標', '内容'); Rows = $summary.ToArray(); Footer = $null
+            Formats = @{ 1 = '#,##0' }; CenterCols = @(1); RightCols = @(); WrapCols = @(2, 3); WarnCols = @(3)
+        }
+        Sections  = $sections.ToArray()
+        Chart     = @{
+            Section = 'top'
+            Title   = '合計実行時間の上位15種類（ms）'
+            ValueFormat = '#,##0'
+            CatCol  = 'C'; ValCols = @('E')
+            Names   = @('合計時間(ms)')
+            Colors  = @($script:THEME.AccentHex)
+        }
+    }
+}
+
+function Get-StatementDigestComparisonSheetData {
+    param([Parameter(Mandatory = $true)]$Comparison)
+    $cmp = $Comparison.StatementDigests
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $msFmt = '#,##0.00'
+    $listLimit = $script:StatementDigestListLimit
+    $items = @($cmp.Items)
+    $counted = @($items | Where-Object { $_.Counted -and $_.ToolClass -ne 1 })
+    $unknown = @($items | Where-Object { -not $_.Counted -and $_.ToolClass -ne 1 })
+    $tool = @($items | Where-Object { $_.ToolClass -eq 1 })
+    $totalCount = 0.0; $totalMs = 0.0
+    foreach ($it in $counted) { $totalCount += $it.DeltaCount; $totalMs += $it.DeltaSumMs }
+    $perSecDiv = if ($cmp.IntervalSeconds -gt 0) { $cmp.IntervalSeconds } else { 0.0 }
+
+    function ConvertTo-DeltaRow($It, [int]$No) {
+        $share = if ($It.Counted -and $It.ToolClass -ne 1 -and $totalMs -gt 0) { [double]($It.DeltaSumMs / $totalMs) } else { '-' }
+        $perSec = if ($perSecDiv -gt 0) { [double]($It.DeltaCount / $perSecDiv) } else { '-' }
+        $m = { param([double]$v) if ($v -lt 0) { '-' } else { $v } }
+        $note = @((Get-DigestNote $It.ToolClass $It.Digest), $It.Note | Where-Object { $_ }) -join ' / '
+        return , @([double]$No, (Get-ReportText $It.SchemaName), (Get-ReportText $It.DigestText '（上限超過分の合算）'), $It.Judgement,
+            [double]$It.DeltaCount, [double]$It.DeltaSumMs, $share, [double]$It.AvgMs, $perSec, (& $m $It.CumMaxMs), (& $m $It.CumP95Ms), (& $m $It.CumP99Ms),
+            [double]$It.DeltaLockMs, [double]$It.DeltaRowsSent, [double]$It.DeltaRowsExamined, [double]$It.DeltaRowsAffected, [double]$It.DeltaErrors,
+            [double]$It.DeltaWarnings, [double]$It.DeltaTmpDiskTables, [double]$It.DeltaSelectScan, [double]$It.DeltaNoIndexUsed,
+            (Get-ReportText $It.LastSeen), (Get-ReportText $note), (Get-ReportText $It.Digest))
+    }
+
+    $allRows = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($it in @(@($counted) + @($unknown) | Select-Object -First $listLimit)) { $i++; $allRows.Add((ConvertTo-DeltaRow $it $i)) }
+    $toolRows = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($it in @($tool | Select-Object -First $listLimit)) { $i++; $toolRows.Add((ConvertTo-DeltaRow $it $i)) }
+    $topRows = [Collections.Generic.List[object[]]]::new()
+    $i = 0
+    foreach ($it in @($counted | Select-Object -First 15)) {
+        $i++
+        $full = ConvertTo-DeltaRow $it $i
+        $topRows.Add(@([double]$i, $full[1], (Get-DigestLabel $i $it.DigestText), $full[3], $full[4], $full[5], $full[6], $full[7], $full[8], $full[9]))
+    }
+
+    $elapsed = if ($cmp.IntervalSeconds -ge 0) { Format-ReportInvariant '（{0:N0} 秒）' $cmp.IntervalSeconds } else { '' }
+    $period = "$(Get-ReportText $cmp.BeforeCapturedAt '不明') 〜 $(Get-ReportText $cmp.AfterCapturedAt '不明') $elapsed".Trim()
+    $summary = [Collections.Generic.List[object[]]]::new()
+    $summary.Add(@(1.0, '比較期間（サーバー時刻）', "開始前の分析ファイルの終了時 〜 開始後の分析ファイルの開始時: $period"))
+    $hostText = if ($cmp.HostDiffers) { "要注意: インスタンスが異なります（開始前 $($cmp.BeforeHost) / 開始後 $($cmp.AfterHost)）" } else { Get-ReportText $cmp.AfterHost (Get-ReportText $cmp.BeforeHost '不明') }
+    $summary.Add(@(2.0, '接続先インスタンス', $hostText))
+    $statusText = if (-not $cmp.Comparable) { "要注意: $($cmp.Status)" } else { $cmp.Status }
+    if (-not $cmp.BeforeAvailable) { $statusText += " / 開始前: $($cmp.BeforeStatus)" }
+    if (-not $cmp.AfterAvailable) { $statusText += " / 開始後: $($cmp.AfterStatus)" }
+    $summary.Add(@(3.0, '算出状態', $statusText))
+    if ($cmp.Comparable) {
+        $top10 = 0.0
+        foreach ($it in @($counted | Select-Object -First 10)) { $top10 += $it.DeltaSumMs }
+        $newN = @($counted | Where-Object { $_.Judgement -eq '新規' }).Count
+        $incN = @($counted | Where-Object { $_.Judgement -eq '増加' }).Count
+        $resetN = @($counted | Where-Object { $_.Judgement -eq 'リセット後の累計' }).Count
+        $summary.Add(@(4.0, '期間中に実行されたSQLの種類', (Format-ReportInvariant '{0:N0} 種類（新規 {1:N0} / 増加 {2:N0} / リセット後の累計 {3:N0}）。差分不明 {4:N0} 種類と本ツールの分析用SQL {5:N0} 種類は集計から除外' `
+            $counted.Count $newN $incN $resetN $unknown.Count $tool.Count)))
+        $rateText = if ($perSecDiv -gt 0) { Format-ReportInvariant '（期間平均 {0:N2} 回/秒）' ($totalCount / $perSecDiv) } else { '' }
+        $summary.Add(@(5.0, '実行回数の合計', (Format-ReportInvariant '{0:N0} 回{1}' $totalCount $rateText)))
+        $summary.Add(@(6.0, '合計実行時間', (Format-ReportInvariant '{0:N2} ms' $totalMs)))
+        $summary.Add(@(7.0, '合計時間の上位10種類が占める割合', $(if ($totalMs -gt 0) { Format-ReportInvariant '{0:0.0%}' ($top10 / $totalMs) } else { '-' })))
+        $errSql = @($counted | Where-Object { $_.DeltaErrors -gt 0 }).Count
+        $noIdx = @($counted | Where-Object { $_.DeltaNoIndexUsed -gt 0 }).Count
+        $tmpD = @($counted | Where-Object { $_.DeltaTmpDiskTables -gt 0 }).Count
+        $summary.Add(@(8.0, '期間中にエラーが発生したSQL', $(if ($errSql -gt 0) { "要注意: $errSql 種類" } else { '0 種類' })))
+        $summary.Add(@(9.0, '期間中にインデックスを使わずに実行されたSQL', $(if ($noIdx -gt 0) { "要注意: $noIdx 種類" } else { '0 種類' })))
+        $summary.Add(@(10.0, '期間中にディスク上に一時テーブルを作成したSQL', $(if ($tmpD -gt 0) { "要注意: $tmpD 種類" } else { '0 種類' })))
+        if ($cmp.BeforeTruncated -or $cmp.AfterTruncated) {
+            $summary.Add(@(11.0, '取得上限', '要注意: 開始前または開始後の取得が上限（合計時間の上位10,000種類）に達しています。上限の外にあったSQLは「差分不明」として集計から除外しています。'))
+        }
+    }
+    $summary.Add(@([double]($summary.Count + 1), '本ツールの影響', '比較期間の両端で、本ツールは COMMIT・SET NAMES・SET SESSION TRANSACTION READ ONLY・START TRANSACTION READ ONLY と performance_schema の読み取りを各1回実行します。分析用SQL（SELECT * FROM 各テーブル等）は集計から除外しています。'))
+
+    $subtitle = "比較期間: $period  |  開始前: $($Comparison.BeforeFileName)  |  開始後: $($Comparison.AfterFileName)  |  " +
+        $(if ($cmp.Comparable) { Format-ReportInvariant '期間中のSQL {0:N0} 種類・実行 {1:N0} 回・合計 {2:N2} ms' $counted.Count $totalCount $totalMs } else { $statusText })
+
+    $listHeaders = @('No', 'スキーマ', 'SQL（ダイジェスト・値は ? に置換）', '判定', '実行回数（期間）', '合計時間（期間, ms）', '構成比', '平均（期間, ms）', '実行回数/秒',
+        '最大（累計, ms）', 'P95（累計, ms）', 'P99（累計, ms）', 'ロック待ち（期間, ms）', '返却行数（期間）', '調査行数（期間）', '影響行数（期間）', 'エラー（期間）',
+        '警告（期間）', '一時ディスク表（期間）', 'フルスキャン（期間）', 'インデックス未使用（期間）', '最終実行', '備考', 'ダイジェスト')
+    $listFormats = @{ 1 = '#,##0'; 5 = '#,##0'; 6 = $msFmt; 7 = '0.0%'; 8 = $msFmt; 9 = '#,##0.00'; 10 = $msFmt; 11 = $msFmt; 12 = $msFmt; 13 = $msFmt
+        14 = '#,##0'; 15 = '#,##0'; 16 = '#,##0'; 17 = '#,##0'; 18 = '#,##0'; 19 = '#,##0'; 20 = '#,##0'; 21 = '#,##0' }
+    $sections = [Collections.Generic.List[object]]::new()
+    if ($topRows.Count -gt 0) {
+        $sections.Add(@{
+            Key = 'top'; Title = '期間中の合計実行時間の上位15種類'
+            Headers = @('順位', 'スキーマ', 'SQL（先頭部分）', '判定', '実行回数（期間）', '合計時間（期間, ms）', '構成比', '平均（期間, ms）', '実行回数/秒', '最大（累計, ms）')
+            Rows = $topRows.ToArray()
+            Formats = @{ 1 = '#,##0'; 5 = '#,##0'; 6 = $msFmt; 7 = '0.0%'; 8 = $msFmt; 9 = '#,##0.00'; 10 = $msFmt }
+            CenterCols = @(1, 4); RightCols = @(5, 6, 7, 8, 9, 10); WrapCols = @(2, 3); WarnCols = @(); WarnPositiveIntCols = @(); MinRows = $topRows.Count + 26
+        })
+    }
+    $sections.Add(@{
+        Key = 'def'; Title = '指標の読み方'; Headers = @('No', '指標', '【値の出所】読み方'); Rows = (Get-StatementDigestDefinitionRows -Comparison)
+        Formats = @{ 1 = '#,##0' }; CenterCols = @(1); RightCols = @(); WrapCols = @(2, 3); WarnCols = @(); WarnPositiveIntCols = @(); MinRows = 0
+    })
+    if ($cmp.Comparable) {
+        $sections.Add(@{
+            Key = 'all'; Title = "期間中に実行されたSQL別の実行時間一覧（期間の合計時間順・上位 $listLimit 種類まで / 本ツールの分析用SQLを除く）"
+            Headers = $listHeaders; Rows = $allRows.ToArray(); Formats = $listFormats
+            CenterCols = @(1, 4); RightCols = @(5..21); WrapCols = @(2, 3, 22, 23, 24); WarnCols = @(23); WarnPositiveIntCols = @(); MinRows = 0
+        })
+        if ($toolRows.Count -gt 0) {
+            $sections.Add(@{
+                Key = 'tool'; Title = '本ツールの分析用SQLと推定したSQL（上の集計から除外）'
+                Headers = $listHeaders; Rows = $toolRows.ToArray(); Formats = $listFormats
+                CenterCols = @(1, 4); RightCols = @(5..21); WrapCols = @(2, 3, 22, 23, 24); WarnCols = @(); WarnPositiveIntCols = @(); MinRows = 0
+            })
+        }
+    }
+    $n = 1
+    foreach ($sec in $sections) { $n++; $sec.Title = "$n. $($sec.Title)" }
+
+    return @{
+        SheetName = $script:StatementDigestDeltaSheetName
+        Title     = 'テスト期間中に実行されたSQL別の実行時間（performance_schema の差分）'
+        Subtitle  = $subtitle
+        Widths    = [double[]]@(6, 20, 60, 13, 12, 14, 9, 11, 11, 11, 11, 11, 13, 12, 13, 11, 9, 9, 10, 10, 11, 19, 30, 24)
+        Main      = @{
+            Headers = @('No', '指標', '内容'); Rows = $summary.ToArray(); Footer = $null
+            Formats = @{ 1 = '#,##0' }; CenterCols = @(1); RightCols = @(); WrapCols = @(2, 3); WarnCols = @(3)
+        }
+        Sections  = $sections.ToArray()
+        Chart     = @{
+            Section = 'top'
+            Title   = '期間中の合計実行時間の上位15種類（ms）'
+            ValueFormat = '#,##0'
+            CatCol  = 'C'; ValCols = @('F')
+            Names   = @('合計時間（期間, ms）')
+            Colors  = @($script:THEME.AccentHex)
+        }
     }
 }
 
@@ -17072,6 +18675,79 @@ function Get-ComColumnFormats {
     return $all
 }
 
+# Writes a report sheet given as @{ Title; Subtitle; Widths; Main; Sections; Chart } (sheets 10 / 11 and the
+# comparison sheet 09). The OpenXML engines stream the same structure with the same values.
+function Write-ComReportDataSheet {
+    param($Sheet, [Parameter(Mandatory = $true)][hashtable]$Data, [scriptblock]$CheckCancellation = $null)
+    $navyOle = ConvertTo-ExcelOleColor $script:THEME.AccentHex
+    $warnOle = ConvertTo-ExcelOleColor $script:THEME.WarnHex
+    $totalBgOle = ConvertTo-ExcelOleColor $script:THEME.TotalBgHex
+    $borderOle = ConvertTo-ExcelOleColor $script:THEME.BorderHex
+    $cols = $Data.Widths.Count
+    Set-ColumnWidths -Sheet $Sheet -Widths $Data.Widths
+    Set-SheetTitleBanner -Sheet $Sheet -Title $Data.Title -Subtitle $Data.Subtitle -EndCol $cols
+    $m = $Data.Main
+    $mainCols = $m.Headers.Count
+    $mainFormats = Get-ComColumnFormats -Formats $m.Formats -ColumnCount $mainCols
+    $mainEnd = Write-StyledTable -CheckCancellation $CheckCancellation -Sheet $Sheet -StartRow 4 -StartCol 1 `
+        -Headers $m.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $m.Rows -ColumnCount $mainCols) -RowCount $m.Rows.Count `
+        -ColumnFormats $mainFormats -CenterCols $m.CenterCols -RightCols $m.RightCols -WrapCols $m.WrapCols -WarnCheckCols $m.WarnCols
+    $row = $mainEnd + 2
+    if ($null -ne $m.Footer -and $m.Rows.Count -gt 0) {
+        # Total row separated by 1 blank row, as on 02_テーブル一覧.
+        $tRow = $mainEnd + 2
+        $rng = $Sheet.Range($Sheet.Cells.Item($tRow, 1), $Sheet.Cells.Item($tRow, $mainCols))
+        $rng.Font.Name = $script:THEME.FontName; $rng.Font.Size = 9.5; $rng.Font.Bold = $true; $rng.Font.Color = $navyOle
+        $rng.Interior.Color = $totalBgOle; $rng.VerticalAlignment = -4108; $rng.HorizontalAlignment = -4131
+        foreach ($edge in @(7, 8, 9, 10, 11)) {
+            try { $b = $rng.Borders.Item($edge); $b.LineStyle = 1; $b.Weight = 2; $b.Color = if ($edge -eq 8 -or $edge -eq 9) { $navyOle } else { $borderOle } } catch { }
+        }
+        for ($c = 1; $c -le $mainCols; $c++) {
+            $cell = $Sheet.Cells.Item($tRow, $c)
+            $cell.NumberFormat = $mainFormats[$c]
+            Set-ExcelCellValue -Cell $cell -Value $m.Footer[$c - 1]
+            if ($m.CenterCols -contains $c) { $cell.HorizontalAlignment = -4108 }
+            elseif ($m.RightCols -contains $c) { $cell.HorizontalAlignment = -4152 }
+        }
+        $Sheet.Rows.Item($tRow).RowHeight = 25
+        $row = $mainEnd + 4
+    }
+    foreach ($sec in $Data.Sections) {
+        Set-SectionHeader -Sheet $Sheet -Row $row -StartCol 1 -EndCol $cols -Text $sec.Title
+        $secCols = $sec.Headers.Count
+        $secStart = $row + 1
+        $secEnd = Write-StyledTable -CheckCancellation $CheckCancellation -Sheet $Sheet -StartRow $secStart -StartCol 1 `
+            -Headers $sec.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $sec.Rows -ColumnCount $secCols) -RowCount $sec.Rows.Count `
+            -ColumnFormats (Get-ComColumnFormats -Formats $sec.Formats -ColumnCount $secCols) `
+            -CenterCols $sec.CenterCols -RightCols $sec.RightCols -WrapCols $sec.WrapCols -WarnCheckCols $sec.WarnCols
+        for ($r = 0; $r -lt $sec.Rows.Count; $r++) {
+            foreach ($wc in $sec.WarnPositiveIntCols) {
+                $v = $sec.Rows[$r][$wc - 1]
+                if (($v -is [double] -or $v -is [int] -or $v -is [long]) -and [double]$v -gt 0) {
+                    $cell = $Sheet.Cells.Item($secStart + 1 + $r, $wc)
+                    $cell.Font.Color = $warnOle
+                    $cell.Font.Bold = $true
+                }
+            }
+        }
+        $row = $secEnd + 2
+        $chart = $Data.Chart
+        if ($null -ne $chart -and $sec.Key -eq $chart.Section -and $sec.Rows.Count -gt 0) {
+            $chartTop = $Sheet.Rows.Item($secEnd + 2).Top
+            $chartLeft = $Sheet.Columns.Item(1).Left
+            $chartWidth = [double]$Sheet.Columns.Item(5).Left - [double]$chartLeft
+            $firstData = $secStart + 1
+            $valueAddresses = @($chart.ValCols | ForEach-Object { "$($_)${firstData}:$($_)$secEnd" })
+            [void](Add-StyledExcelChart -Sheet $Sheet -Left $chartLeft -Top $chartTop -Width $chartWidth -Height 330 `
+                -ChartType 57 -Title $chart.Title -CategoryAddress "$($chart.CatCol)${firstData}:$($chart.CatCol)$secEnd" `
+                -ValueAddresses $valueAddresses -SeriesNames $chart.Names -SeriesColors $chart.Colors -ShowLegend $true -ReverseCategories $true `
+                -PrimaryAxisFormat $(if ($chart.ContainsKey('ValueFormat')) { [string]$chart.ValueFormat } else { '' }))
+            $row = (Get-RowBelowPoints -Sheet $Sheet -StartRow ($secEnd + 2) -TargetTopPt ($chartTop + 345)) + 1
+        }
+    }
+    Format-ExcelSheetCommon -Sheet $Sheet -FreezeRow 4 -AutoFilterRange "A4:$(ConvertTo-ExcelColLetter $mainCols)$mainEnd" -Landscape $true
+}
+
 function Export-AnalysisToExcelCom {
     param(
         [Parameter(Mandatory = $true)]$Analysis,
@@ -17080,7 +18756,9 @@ function Export-AnalysisToExcelCom {
         [switch]$DetailedAnalysis,
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        # Adds the 10_RDS Proxy接続・SQL性能 sheet when given.
+        [AuroraAnalyzer.MySqlTimingRecorder]$ConnectionPerformance = $null
     )
 
     function Write-XlsLog {
@@ -17105,7 +18783,11 @@ function Export-AnalysisToExcelCom {
     $sheetsToRelease = New-Object System.Collections.Generic.List[object]
 
     try {
+        $hasPerfSheet = $null -ne $ConnectionPerformance
+        $hasDigestSheet = $null -ne $Analysis.StatementDigests
         $modeSheetText = if ($DetailedAnalysis) { '詳細分析9シート' } else { '標準4シート' }
+        if ($hasPerfSheet) { $modeSheetText += '＋RDS Proxy接続性能' }
+        if ($hasDigestSheet) { $modeSheetText += '＋SQL別実行時間' }
         Write-XlsLog "Excelレポート生成開始 (Excel COM / $modeSheetText / Meiryo UI モノトーン仕様)..." 60
         try { $excel = New-Object -ComObject Excel.Application }
         catch [System.Runtime.InteropServices.COMException] {
@@ -17116,7 +18798,8 @@ function Export-AnalysisToExcelCom {
         $excel.DisplayAlerts = $false
         $excel.ScreenUpdating = $false
         try { $excel.EnableEvents = $false } catch { }
-        $targetSheetCount = if ($DetailedAnalysis) { 9 } else { 4 }
+        $baseSheetCount = if ($DetailedAnalysis) { 9 } else { 4 }
+        $targetSheetCount = $baseSheetCount + $(if ($hasPerfSheet) { 1 } else { 0 }) + $(if ($hasDigestSheet) { 1 } else { 0 })
         try { $origSheetsInNew = [int]$excel.SheetsInNewWorkbook } catch { $origSheetsInNew = $null }
         $excel.SheetsInNewWorkbook = $targetSheetCount
         $wb = $excel.Workbooks.Add()
@@ -17141,9 +18824,24 @@ function Export-AnalysisToExcelCom {
             $wsGuide = $wb.Worksheets.Item(8); $wsGuide.Name = '08_性能試験ガイド・警告'
             $initSheets = @($wsSummary, $wsTables, $wsCols, $wsDist, $wsNum, $wsTime, $wsRel, $wsGuide)
         }
-        $wsIndex = $wb.Worksheets.Item($targetSheetCount)
+        $wsIndex = $wb.Worksheets.Item($baseSheetCount)
         $wsIndex.Name = '09_インデックス・統計設定'
         $initSheets += ,$wsIndex
+        $wsPerf = $null
+        $wsDigest = $null
+        $nextSheet = $baseSheetCount
+        if ($hasPerfSheet) {
+            $nextSheet++
+            $wsPerf = $wb.Worksheets.Item($nextSheet)
+            $wsPerf.Name = $script:ConnectionPerfSheetName
+            $initSheets += ,$wsPerf
+        }
+        if ($hasDigestSheet) {
+            $nextSheet++
+            $wsDigest = $wb.Worksheets.Item($nextSheet)
+            $wsDigest.Name = $script:StatementDigestSheetName
+            $initSheets += ,$wsDigest
+        }
 
         foreach ($s in $initSheets) {
             $sheetsToRelease.Add($s)
@@ -18079,6 +19777,22 @@ function Export-AnalysisToExcelCom {
         }
         Format-ExcelSheetCommon -Sheet $wsIndex -FreezeRow 4 -AutoFilterRange "A4:$(ConvertTo-ExcelColLetter $colCount)$endRow" -Landscape $true
 
+        # ======================================================================
+        #  SHEET 10 (optional): 10_RDS Proxy接続・SQL性能 (connection phases & statement timings)
+        # ======================================================================
+        if ($hasPerfSheet) {
+            Write-XlsLog "シート作成中: $($script:ConnectionPerfSheetName)..." 97
+            Write-ComReportDataSheet -Sheet $wsPerf -Data (Get-ConnectionPerformanceSheetData -Recorder $ConnectionPerformance -DbLabel $DbLabel) -CheckCancellation $checkReport
+        }
+
+        # ======================================================================
+        #  SHEET 11 (optional): 11_SQL別実行時間 (performance_schema statement digests)
+        # ======================================================================
+        if ($hasDigestSheet) {
+            Write-XlsLog "シート作成中: $($script:StatementDigestSheetName)..." 97
+            Write-ComReportDataSheet -Sheet $wsDigest -Data (Get-StatementDigestSheetData -Capture $Analysis.StatementDigests -DbLabel $DbLabel) -CheckCancellation $checkReport
+        }
+
         # Embed lossless full-fidelity snapshot via standard OOXML CustomXMLPart (zero visible sheet clutter)
         $snapshotXml = [AuroraAnalyzer.AnalysisSnapshotCodec]::SerializeToXml($Analysis, $DbLabel)
         if (-not [string]::IsNullOrEmpty($snapshotXml)) {
@@ -18205,7 +19919,9 @@ function Export-AnalysisToOpenXml {
         [switch]$DetailedAnalysis,
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        # Adds the 10_RDS Proxy接続・SQL性能 sheet when given.
+        [AuroraAnalyzer.MySqlTimingRecorder]$ConnectionPerformance = $null
     )
 
     if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
@@ -18243,6 +19959,8 @@ function Export-AnalysisToOpenXml {
     $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $stagingPath = New-AnalysisStagingPath $OutputPath
     $modeSheetText = if ($DetailedAnalysis) { '詳細分析9シート' } else { '標準4シート' }
+    if ($null -ne $ConnectionPerformance) { $modeSheetText += '＋RDS Proxy接続性能' }
+    if ($null -ne $Analysis.StatementDigests) { $modeSheetText += '＋SQL別実行時間' }
     if ($null -ne $LogCallback) { & $LogCallback "Excelレポート生成中 (OpenXML / $modeSheetText)" 60 }
 
     $isDirectDb = [bool]$Analysis.IsDirectDb
@@ -18481,10 +20199,13 @@ function Export-AnalysisToOpenXml {
                 [int[]]$SummaryFooterWarnCols = @(),
                 [hashtable]$CellStyles = @{},
                 [object[]]$Sections = @(),
-                [scriptblock]$BuildCharts = $null
+                [scriptblock]$BuildCharts = $null,
+                # Title, subtitle and section bars span this many columns when it exceeds the main table's.
+                [int]$BannerColumns = 0
             )
             if ($null -ne $PumpCallback) { & $PumpCallback }
             if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $bannerCols = [Math]::Max($Headers.Count, $BannerColumns)
             $sheetNames.Add($SheetName)
             $sheetIdx = $sheetNames.Count
             $layout = @{}
@@ -18502,8 +20223,8 @@ function Export-AnalysisToOpenXml {
 
                 $merges = New-Object System.Collections.Generic.List[string]
                 $endL = ColLetter $Headers.Count
-                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $Headers.Count, 1, $Title)
-                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $Headers.Count, 2, $Subtitle)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $bannerCols, 1, $Title)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $bannerCols, 2, $Subtitle)
                 $sw.Write('<row r="3" ht="10" customHeight="1"/>')
 
                 [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, 4, 28.0, $Headers, 3)
@@ -18540,7 +20261,7 @@ function Export-AnalysisToOpenXml {
                 foreach ($sec in $Sections) {
                     $rNum++
                     $titleRow = $rNum
-                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $Headers.Count, 24, [string]$sec.Title)
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $bannerCols, 24, [string]$sec.Title)
                     $secHdrs = [string[]]$sec.Headers
                     [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, ($titleRow + 1), 28.0, $secHdrs, 3)
                     $secJRows = ConvertTo-JaggedRows @($sec.Rows)
@@ -18791,9 +20512,9 @@ function Export-AnalysisToOpenXml {
                         $isHM = ($w.Severity -eq '高' -or $w.Severity -eq '中')
                         $s0 = if ($isHM) { 21 } else { if ($z) { 17 } else { 16 } }
                         $s2 = if ($z) { 5 } else { 4 }
-                        $sW = if ($z) { 19 } else { 18 }
+                        $sWarnSt = if ($z) { 19 } else { 18 }
                         $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($w.MetricValue, $actTxt), [double[]]@(34.0, 76.0), 24.0, 85.0)
-                        Add-XmlMergedRow $r $wSpans @($w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.MetricValue, $actTxt) @($s0, $s0, $s2, $s2, $sW, $sW) $ht; $r++
+                        Add-XmlMergedRow $r $wSpans @($w.Severity, $w.Category, $w.TableName, $w.ColumnName, $w.MetricValue, $actTxt) @($s0, $s0, $s2, $s2, $sWarnSt, $sWarnSt) $ht; $r++
                     }
                 }
                 $r++
@@ -18808,10 +20529,10 @@ function Export-AnalysisToOpenXml {
                 else {
                     for ($i = 0; $i -lt $topR.Count; $i++) {
                         $rl = $topR[$i]; $z = (($i % 2) -eq 1)
-                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sP = if ($z) { 11 } else { 10 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
+                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sP = if ($z) { 11 } else { 10 }; $sC = if ($z) { 17 } else { 16 }; $sWarnSt = if ($z) { 19 } else { 18 }
                         $sOrp = if ($rl.StatsAvailable -and $rl.OrphanRows -gt 0) { 22 } else { $sI }
                         $sRsk = if ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($rl.RiskLevel)) { 21 } else { $sC }
-                        $sNt  = if ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($rl.Note)) { 20 } else { $sW }
+                        $sNt  = if ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($rl.Note)) { 20 } else { $sWarnSt }
                         $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($rl.Note), [double[]]@(40.0), 22.0, 65.0)
                         Add-XmlMergedRow $r $rSpans @([double]($i + 1), "$($rl.ParentTable).$($rl.ParentColumn) → $($rl.ChildTable).$($rl.ChildColumn)", $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.MatchRate } else { $script:ReportNotComputed }), $(if ($rl.StatsAvailable) { Get-KnownNumber $rl.OrphanRows } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { "平均 {0:0.00} / P95 {1:0.0}" -f $rl.FanOutAvg, $rl.FanOutP95 } else { $script:ReportNotComputed }), $(if ($rl.FanOutAvailable) { Get-KnownNumber $rl.FanOutMax } else { $script:ReportNotComputed }), $rl.RiskLevel, $rl.Note) @($sIC, $sT, $sP, $sOrp, $sC, $sI, $sRsk, $sNt) $ht; $r++
                     }
@@ -18827,10 +20548,10 @@ function Export-AnalysisToOpenXml {
                 else {
                     for ($i = 0; $i -lt $topJ.Count; $i++) {
                         $jc = $topJ[$i]; $z = (($i % 2) -eq 1)
-                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sC = if ($z) { 17 } else { 16 }; $sW = if ($z) { 19 } else { 18 }
+                        $sT = if ($z) { 5 } else { 4 }; $sI = if ($z) { 7 } else { 6 }; $sIC = if ($z) { 48 } else { 47 }; $sC = if ($z) { 17 } else { 16 }; $sWarnSt = if ($z) { 19 } else { 18 }
                         $sSuit = if ($jc.Suitability -like '最適*') { if ($z) { 38 } else { 37 } } elseif ([AuroraAnalyzer.OoxmlSheetWriter]::IsWarningCellText($jc.Suitability)) { 21 } else { $sC }
                         $ht = [AuroraAnalyzer.OoxmlSheetWriter]::EstimateRowHeight([string[]]@($jc.RecommendedUsage), [double[]]@(76.0), 22.0, 65.0)
-                        Add-XmlMergedRow $r $jSpans @([double]($i + 1), $jc.TableName, $jc.KeyColumn, $jc.DataType, [double]$jc.UniqueCount, $jc.Suitability, $jc.RecommendedUsage) @($sIC, $sT, $sT, $sC, $sI, $sSuit, $sW) $ht; $r++
+                        Add-XmlMergedRow $r $jSpans @([double]($i + 1), $jc.TableName, $jc.KeyColumn, $jc.DataType, [double]$jc.UniqueCount, $jc.Suitability, $jc.RecommendedUsage) @($sIC, $sT, $sT, $sC, $sI, $sSuit, $sWarnSt) $ht; $r++
                     }
                 }
                 $r++
@@ -19019,6 +20740,39 @@ function Export-AnalysisToOpenXml {
             -Rows $indexSheet.Rows -ColWidths $indexSheet.Widths -NumColStyles (Get-OxNumStyles $indexSheet.Formats) `
             -CenterCols $indexSheet.CenterCols -WrapCols $indexSheet.WrapCols -WarnColPatterns $indexSheet.WarnColPatterns
 
+        # Report sheets given as @{ Title; Subtitle; Widths; Main; Sections; Chart } (10 / 11); same values as Excel COM.
+        function Stream-ReportDataSheet([hashtable]$Data) {
+            $dataSections = @(foreach ($sec in $Data.Sections) {
+                @{ Key = $sec.Key; Title = $sec.Title; Headers = $sec.Headers; Rows = $sec.Rows; NumColStyles = (Get-OxNumStyles $sec.Formats)
+                   CenterCols = $sec.CenterCols; WrapCols = $sec.WrapCols; WarnCols = $sec.WarnCols; WarnPositiveIntCols = $sec.WarnPositiveIntCols; MinRows = $sec.MinRows }
+            })
+            $dataChart = $Data.Chart
+            $dataSheetName = $Data.SheetName
+            Stream-SheetEntry -SheetName $Data.SheetName -Title $Data.Title -Subtitle $Data.Subtitle -Headers $Data.Main.Headers `
+                -Rows $Data.Main.Rows -ColWidths $Data.Widths -NumColStyles (Get-OxNumStyles $Data.Main.Formats) `
+                -CenterCols $Data.Main.CenterCols -WrapCols $Data.Main.WrapCols -WarnCols $Data.Main.WarnCols `
+                -SummaryFooterRow $Data.Main.Footer -SummaryFooterStyles (Get-OxFooterStyles $Data.Main.Formats) `
+                -BannerColumns $Data.Widths.Count -Sections $dataSections `
+                -BuildCharts {
+                    param($dataLayout)
+                    if ($null -eq $dataChart) { return @() }
+                    $L = $dataLayout[$dataChart.Section]
+                    if ($null -eq $L -or $L.Count -eq 0) { return @() }
+                    return @(New-OxChart -Kind 'bar' -Title $dataChart.Title -Sheet $dataSheetName -CatCol $dataChart.CatCol -ValCols $dataChart.ValCols -ValueFormat $(if ($dataChart.ContainsKey('ValueFormat')) { [string]$dataChart.ValueFormat } else { '' }) `
+                        -Names $dataChart.Names -Colors $dataChart.Colors -FirstRow $L.FirstRow -LastRow $L.LastRow `
+                        -FromCol 0 -FromRow ($L.LastRow + 1) -ToCol 4 -ToRow ($L.LastRow + 23) -Legend $true -Reverse $true)
+                }
+        }
+
+        if ($null -ne $ConnectionPerformance) {
+            if ($null -ne $LogCallback) { & $LogCallback "シート作成中: $($script:ConnectionPerfSheetName)..." 97 }
+            Stream-ReportDataSheet (Get-ConnectionPerformanceSheetData -Recorder $ConnectionPerformance -DbLabel $DbLabel)
+        }
+        if ($null -ne $Analysis.StatementDigests) {
+            if ($null -ne $LogCallback) { & $LogCallback "シート作成中: $($script:StatementDigestSheetName)..." 97 }
+            Stream-ReportDataSheet (Get-StatementDigestSheetData -Capture $Analysis.StatementDigests -DbLabel $DbLabel)
+        }
+
         $hasSharedStrings = $sst.UniqueCount -gt 0
         if ($hasSharedStrings) {
             if ($null -ne $PumpCallback) { & $PumpCallback }
@@ -19090,13 +20844,15 @@ function Export-AnalysisReport {
         [switch]$DetailedAnalysis,
         [scriptblock]$LogCallback = $null,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        # Adds the 10_RDS Proxy接続・SQL性能 sheet when given.
+        [AuroraAnalyzer.MySqlTimingRecorder]$ConnectionPerformance = $null
     )
 
     if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
 
     if ($Engine -eq 'OpenXml') {
-        Export-AnalysisToOpenXml -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+        Export-AnalysisToOpenXml -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -ConnectionPerformance $ConnectionPerformance
         return 'OpenXml'
     }
 
@@ -19111,7 +20867,7 @@ function Export-AnalysisReport {
 
     if ($comAvailable) {
         try {
-            Export-AnalysisToExcelCom -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+            Export-AnalysisToExcelCom -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -ConnectionPerformance $ConnectionPerformance
             return 'Com'
         }
         catch [AuroraAnalyzer.ExcelActivationException] {
@@ -19123,7 +20879,7 @@ function Export-AnalysisReport {
     }
     if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
     if ($null -ne $LogCallback) { & $LogCallback 'Excel COM を利用できないため OpenXML でレポートを生成します。' 60 }
-    Export-AnalysisToOpenXml -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+    Export-AnalysisToOpenXml -Analysis $Analysis -OutputPath $OutputPath -DbLabel $DbLabel -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -ConnectionPerformance $ConnectionPerformance
     return 'OpenXml'
 }
 
@@ -19602,7 +21358,8 @@ function Export-ComparisonToExcelCom {
         $excel.DisplayAlerts = $false
         $excel.ScreenUpdating = $false
         try { $excel.EnableEvents = $false } catch { }
-        $targetCmpSheets = 8
+        $hasSqlDeltaSheet = $null -ne $Comparison.StatementDigests
+        $targetCmpSheets = if ($hasSqlDeltaSheet) { 9 } else { 8 }
         try { $origSheetsInNew = [int]$excel.SheetsInNewWorkbook } catch { $origSheetsInNew = $null }
         $excel.SheetsInNewWorkbook = $targetCmpSheets
         $wb = $excel.Workbooks.Add()
@@ -19622,8 +21379,14 @@ function Export-ComparisonToExcelCom {
         $wsDiffs     = $wb.Worksheets.Item(6); $wsDiffs.Name     = '06_カラム・統計差分詳細'
         $wsAllCols   = $wb.Worksheets.Item(7); $wsAllCols.Name   = '07_全カラム比較一覧'
         $wsPerfDb    = $wb.Worksheets.Item(8); $wsPerfDb.Name    = '08_性能・DB・時系列・品質変化'
+        $cmpSheets = @($wsSummary, $wsAll, $wsUpdated, $wsAdded, $wsUnchanged, $wsDiffs, $wsAllCols, $wsPerfDb)
+        $wsSqlDelta = $null
+        if ($hasSqlDeltaSheet) {
+            $wsSqlDelta = $wb.Worksheets.Item(9); $wsSqlDelta.Name = $script:StatementDigestDeltaSheetName
+            $cmpSheets += ,$wsSqlDelta
+        }
 
-        foreach ($s in @($wsSummary, $wsAll, $wsUpdated, $wsAdded, $wsUnchanged, $wsDiffs, $wsAllCols, $wsPerfDb)) {
+        foreach ($s in $cmpSheets) {
             $sheetsToRelease.Add($s)
             Initialize-ExcelSheetStyle -Sheet $s
         }
@@ -20168,6 +21931,14 @@ function Export-ComparisonToExcelCom {
         }
         Format-ExcelSheetCommon -Sheet $wsPerfDb -FreezeRow 0 -Landscape $true
 
+        # ======================================================================
+        #  SHEET 9 (when both files hold performance_schema digests): 09_SQL別実行時間の変化
+        # ======================================================================
+        if ($hasSqlDeltaSheet) {
+            Write-CmpLog "シート作成中: $($script:StatementDigestDeltaSheetName)..." 92
+            Write-ComReportDataSheet -Sheet $wsSqlDelta -Data (Get-StatementDigestComparisonSheetData -Comparison $Comparison) -CheckCancellation $checkReport
+        }
+
         $wsSummary.Activate()
         $excel.Calculation = -4105 # xlCalculationAutomatic
         $excel.ScreenUpdating = $true
@@ -20653,10 +22424,13 @@ function Export-ComparisonToOpenXml {
                 [hashtable]$TotalColStyles = @{},
                 [int[]]$TotalCenterCols = @(),
                 [object[]]$Sections = @(),
-                [scriptblock]$BuildCharts = $null
+                [scriptblock]$BuildCharts = $null,
+                # Title, subtitle and section bars span this many columns when it exceeds the main table's.
+                [int]$BannerColumns = 0
             )
             if ($null -ne $PumpCallback) { & $PumpCallback }
             if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+            $bannerCols = [Math]::Max($Headers.Count, $BannerColumns)
             $sheetNames.Add($SheetName)
             $sheetIdx = $sheetNames.Count
             $layout = @{}
@@ -20674,8 +22448,8 @@ function Export-ComparisonToOpenXml {
                 [AuroraAnalyzer.OoxmlSheetWriter]::WriteCols($sw, $ColWidths)
                 $sw.Write('<sheetData>')
 
-                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $Headers.Count, 1, $Title)
-                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $Headers.Count, 2, $Subtitle)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 1, 32.0, $bannerCols, 1, $Title)
+                [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, 2, 22.0, $bannerCols, 2, $Subtitle)
                 $sw.Write('<row r="3" ht="10" customHeight="1"/>')
 
                 [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, 4, 28.0, $Headers, 3)
@@ -20695,7 +22469,7 @@ function Export-ComparisonToOpenXml {
                 foreach ($sec in $Sections) {
                     $rNum++
                     $titleRow = $rNum
-                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $Headers.Count, 49, [string]$sec.Title)
+                    [AuroraAnalyzer.OoxmlSheetWriter]::WriteMergedTextRow($sw, $sst, $merges, $titleRow, 25.0, $bannerCols, 49, [string]$sec.Title)
                     $secHdrs = [string[]]$sec.Headers
                     [AuroraAnalyzer.OoxmlSheetWriter]::WriteHeaderRow($sw, $sst, ($titleRow + 1), 28.0, $secHdrs, 3)
                     $secJRows = ConvertTo-JaggedRows $sec.Rows
@@ -20881,6 +22655,32 @@ function Export-ComparisonToOpenXml {
             -Title 'テスト有意情報サマリー (性能警告推移・FK整合性・時系列増分・Aurora/MySQL負荷＆物理容量・JMeter適性)' -Subtitle $subInfo `
             -ColWidths @(16, 24, 16, 16, 15, 15, 16, 18, 22, 34, 24) -Sections $s8Sections
 
+        if ($null -ne $Comparison.StatementDigests) {
+            if ($null -ne $LogCallback) { & $LogCallback "シート作成中: $($script:StatementDigestDeltaSheetName)..." 92 }
+            $sqlData = Get-StatementDigestComparisonSheetData -Comparison $Comparison
+            # Comparison workbook styles: 6 #,##0 / 8 #,##0.00 / 10 0.0% / 12 #,##0.0 (zebra = +1).
+            $cmpNumMap = @{ '#,##0' = 6; '#,##0.00' = 8; '0.0%' = 10; '#,##0.0' = 12 }
+            $toCmpStyles = { param([hashtable]$Formats) $st = @{}; foreach ($k in $Formats.Keys) { if ($cmpNumMap.ContainsKey([string]$Formats[$k])) { $st[$k] = $cmpNumMap[[string]$Formats[$k]] } }; $st }
+            $sqlSections = @(foreach ($sec in $sqlData.Sections) {
+                @{ Key = $sec.Key; Title = $sec.Title; Headers = $sec.Headers; Rows = $sec.Rows; NumColStyles = (& $toCmpStyles $sec.Formats)
+                   AlertCol = $(if (@($sec.WarnCols).Count -gt 0) { [int]@($sec.WarnCols)[0] } else { 0 }); CenterCols = $sec.CenterCols; WrapCols = $sec.WrapCols; MinRows = $sec.MinRows }
+            })
+            $sqlChart = $sqlData.Chart
+            $sqlSheetName = $sqlData.SheetName
+            Stream-CmpSheetEntry -SheetName $sqlData.SheetName -Title $sqlData.Title -Subtitle $sqlData.Subtitle -Headers $sqlData.Main.Headers `
+                -Rows $sqlData.Main.Rows -ColWidths $sqlData.Widths -NumColStyles (& $toCmpStyles $sqlData.Main.Formats) `
+                -AlertCol $(if (@($sqlData.Main.WarnCols).Count -gt 0) { [int]@($sqlData.Main.WarnCols)[0] } else { 0 }) `
+                -CenterCols $sqlData.Main.CenterCols -WrapCols $sqlData.Main.WrapCols -BannerColumns $sqlData.Widths.Count -Sections $sqlSections `
+                -BuildCharts {
+                    param($sqlLayout)
+                    $L = $sqlLayout[$sqlChart.Section]
+                    if ($null -eq $L -or $L.Count -eq 0) { return @() }
+                    return @(New-OxChart -Kind 'bar' -Title $sqlChart.Title -Sheet $sqlSheetName -CatCol $sqlChart.CatCol -ValCols $sqlChart.ValCols -ValueFormat $(if ($sqlChart.ContainsKey('ValueFormat')) { [string]$sqlChart.ValueFormat } else { '' }) `
+                        -Names $sqlChart.Names -Colors $sqlChart.Colors -FirstRow $L.FirstRow -LastRow $L.LastRow `
+                        -FromCol 0 -FromRow ($L.LastRow + 1) -ToCol 4 -ToRow ($L.LastRow + 23) -Legend $true -Reverse $true)
+                }
+        }
+
         $hasSharedStrings = $sst.UniqueCount -gt 0
         if ($hasSharedStrings) {
             if ($null -ne $PumpCallback) { & $PumpCallback }
@@ -20908,7 +22708,7 @@ function Export-ComparisonToOpenXml {
         Add-CmpZipText '[Content_Types].xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' + $ctSst + $sheetCtSb.ToString() + $ctExtraSb.ToString() + '</Types>')
         Add-CmpZipText '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
         Add-CmpZipText 'xl/workbook.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $wbSheetsSb.ToString() + '</sheets></workbook>')
-        Add-CmpZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' + $wbRelsSb.ToString() + '</Relationships>')
+        Add-CmpZipText 'xl/_rels/workbook.xml.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $wbRelsSb.ToString() + '</Relationships>')
         Add-CmpZipText 'xl/styles.xml' $stylesXml
 
         $zip.Dispose()
@@ -20988,7 +22788,9 @@ function Invoke-AnalyzerPipeline {
         [switch]$Resume,
         [switch]$DetailedAnalysis,
         [AuroraAnalyzer.OperationCancelState]$CancelState = $null,
-        [scriptblock]$PumpCallback = $null
+        [scriptblock]$PumpCallback = $null,
+        # Records the connection phases and every statement of the DB session for the 10_RDS Proxy接続・SQL性能 sheet.
+        [switch]$RdsProxyPerformance
     )
 
     function Log([string]$m, [int]$p = -1) {
@@ -20997,6 +22799,23 @@ function Invoke-AnalyzerPipeline {
     }
 
     if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
+
+    # Timing is recorded only when the sheet was asked for and the run connects to the DB and writes a report.
+    $perfRecorder = $null
+    $digestCapture = $null
+    if ($RdsProxyPerformance) {
+        if ($RunMode -in 'DirectAnalyze', 'ExportAndAnalyze') {
+            $perfRecorder = New-Object AuroraAnalyzer.MySqlTimingRecorder
+            # Statement digests (performance_schema) for the 11_SQL別実行時間 sheet and the before/after comparison.
+            $digestCapture = New-Object AuroraAnalyzer.StatementDigestCapture
+            if ($null -ne $ConnConfig -and -not (Test-RdsProxyEndpoint ([string]$ConnConfig.ServerName))) {
+                Log ("接続先ホスト名 '{0}' は RDS Proxy のエンドポイント形式 (*.proxy-*.<リージョン>.rds.amazonaws.com) ではありません。計測値はこの接続先に対するものです。" -f $ConnConfig.ServerName) -1
+            }
+        }
+        else {
+            Log 'RDS Proxy接続性能シートは、DB接続を伴う分析モード (DB直接分析 / CSV一括出力＋分析) でのみ出力します。' -1
+        }
+    }
 
     if ($RunMode -eq 'CompareAnalysis') {
         if ([string]::IsNullOrWhiteSpace($BeforeAnalysisPath) -or [string]::IsNullOrWhiteSpace($AfterAnalysisPath)) {
@@ -21018,6 +22837,11 @@ function Invoke-AnalyzerPipeline {
             $comparison.UnchangedTableCount, $comparison.TotalUniqueColumnCount, $comparison.ChangedColumnTotal, `
             $comparison.UnchangedColumnTotal, $comparison.AllColumnDiffs.Count) 40
 
+        if ($null -ne $comparison.StatementDigests) {
+            $sd = $comparison.StatementDigests
+            $sdCount = @($sd.Items | Where-Object { $_.Counted -and $_.ToolClass -ne 1 }).Count
+            Log ("SQL別実行時間の差分 (performance_schema): {0} / テスト期間中に実行されたSQL {1} 種類" -f $sd.Status, $sdCount) -1
+        }
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
         $usedEngine = Export-ComparisonReport -Comparison $comparison -OutputPath $ExcelOutputPath -Engine $Engine -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
         Log ("比較レポート出力完了 (Engine=$usedEngine): $ExcelOutputPath") 100
@@ -21048,18 +22872,22 @@ function Invoke-AnalyzerPipeline {
             -ExcludeTables $ExcTables `
             -LogCallback $LogCallback `
             -CancelState $CancelState `
-            -PumpCallback $PumpCallback
+            -PumpCallback $PumpCallback `
+            -TimingRecorder $perfRecorder `
+            -DigestCapture $digestCapture
 
         if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
-        $usedEngine = Export-AnalysisReport -Analysis $analysis -OutputPath $ExcelOutputPath -DbLabel $DbLabel -Engine $Engine -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+        if ($null -ne $perfRecorder) { Log ('RDS Proxy接続性能: ' + (Get-ConnectionPerformanceSummary -Recorder $perfRecorder).Text) -1 }
+        $usedEngine = Export-AnalysisReport -Analysis $analysis -OutputPath $ExcelOutputPath -DbLabel $DbLabel -Engine $Engine -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -ConnectionPerformance $perfRecorder
         Log ("完了 (DB直接分析 / Engine=$usedEngine): $ExcelOutputPath") 100
 
         return [PSCustomObject]@{
-            ExportedTables = @()
-            Analysis       = $analysis
-            Comparison     = $null
-            OutputPath     = $ExcelOutputPath
-            ExcelEngine    = $usedEngine
+            ExportedTables        = @()
+            Analysis              = $analysis
+            Comparison            = $null
+            OutputPath            = $ExcelOutputPath
+            ExcelEngine           = $usedEngine
+            ConnectionPerformance = $perfRecorder
         }
     }
 
@@ -21082,7 +22910,8 @@ function Invoke-AnalyzerPipeline {
             $exported = @(Invoke-AuroraBulkCsvExport `
                 -ConnConfig $ConnConfig -ExportFolder $CsvFolder -FolderLock $folderLock `
                 -MaxRowsPerTable $MaxRows -IncludeTables $IncTables -ExcludeTables $ExcTables `
-                -LogCallback $LogCallback -Resume:$Resume -CancelState $CancelState -PumpCallback $PumpCallback -ExportEndPercent $endPct -ExportAnalysis $exportAnalysis)
+                -LogCallback $LogCallback -Resume:$Resume -CancelState $CancelState -PumpCallback $PumpCallback -ExportEndPercent $endPct -ExportAnalysis $exportAnalysis `
+                -TimingRecorder $perfRecorder -DigestCapture $digestCapture)
             $selectedFiles = [string[]]$exported.CsvPath
         }
         if ($RunMode -eq 'AnalyzeOnly' -and (@($IncTables).Count -gt 0 -or @($ExcTables).Count -gt 0)) {
@@ -21110,10 +22939,12 @@ function Invoke-AnalyzerPipeline {
                     if ($ta.FilePath -ieq $ex.CsvPath) { $ta.SourceNote = $script:RowLimitWithoutKeyNote }
                 }
             }
+            if ($null -ne $digestCapture) { $analysis.StatementDigests = $digestCapture }
             Log ("CSV解析完了: {0} テーブル / 総レコード {1:N0} 件 / 検出警告 {2} 件 (高リスク {3} 件)" -f $analysis.TableCount, $analysis.TotalRows, $analysis.TotalWarningCount, $analysis.HighWarningCount) 58
 
             if ($null -ne $CancelState) { $CancelState.ThrowIfCancelled() }
-            $usedEngine = Export-AnalysisReport -Analysis $analysis -OutputPath $ExcelOutputPath -DbLabel $DbLabel -Engine $Engine -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback
+            if ($null -ne $perfRecorder) { Log ('RDS Proxy接続性能: ' + (Get-ConnectionPerformanceSummary -Recorder $perfRecorder).Text) -1 }
+            $usedEngine = Export-AnalysisReport -Analysis $analysis -OutputPath $ExcelOutputPath -DbLabel $DbLabel -Engine $Engine -DetailedAnalysis:$DetailedAnalysis -LogCallback $LogCallback -CancelState $CancelState -PumpCallback $PumpCallback -ConnectionPerformance $perfRecorder
             if ($RunMode -eq 'ExportAndAnalyze') {
                 $checkpoint = Read-ExportProgress $CsvFolder
                 $checkpoint.Status = 'Completed'
@@ -21125,11 +22956,12 @@ function Invoke-AnalyzerPipeline {
     finally { if ($null -ne $folderLock) { $folderLock.Dispose() } }
 
     return [PSCustomObject]@{
-        ExportedTables = $exported
-        Analysis       = $analysis
-        Comparison     = $null
-        OutputPath     = $ExcelOutputPath
-        ExcelEngine    = $usedEngine
+        ExportedTables        = $exported
+        Analysis              = $analysis
+        Comparison            = $null
+        OutputPath            = $ExcelOutputPath
+        ExcelEngine           = $usedEngine
+        ConnectionPerformance = $perfRecorder
     }
 }
 
@@ -21152,7 +22984,8 @@ function New-AnalyzerGuiForm {
         [string]$InitialMode = '',
         [switch]$InitialResume,
         [switch]$InitialDetailedAnalysis,
-        [ValidateSet('Auto','Com','OpenXml')][string]$InitialExcelEngine = 'Auto'
+        [ValidateSet('Auto','Com','OpenXml')][string]$InitialExcelEngine = 'Auto',
+        [switch]$InitialRdsProxyPerformance
     )
 
     Add-Type -AssemblyName System.Windows.Forms
@@ -21175,7 +23008,7 @@ function New-AnalyzerGuiForm {
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Aurora Serverless v2 (MySQL 8.4.7) A5:SQL Mk-2 CSV一括出力・性能試験データ分析ツール'
     $form.AutoScaleMode = 'Dpi'
-    $form.Size = New-Object System.Drawing.Size(820, 788)
+    $form.Size = New-Object System.Drawing.Size(820, 812)
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
@@ -21563,6 +23396,16 @@ function New-AnalyzerGuiForm {
     $chkResume.Checked = [bool]$InitialResume
     $form.Controls.Add($chkResume)
 
+    # Off by default: connection / statement timing is recorded only when this is checked.
+    $chkProxyPerf = New-Object System.Windows.Forms.CheckBox
+    $chkProxyPerf.Name = 'RdsProxyPerformance'
+    $chkProxyPerf.Text = 'RDS Proxy接続・SQL性能シートを出力する (接続・認証・SQL別実行時間)'
+    $chkProxyPerf.Font = $fontMain; $chkProxyPerf.ForeColor = $cText
+    $chkProxyPerf.Location = New-Object System.Drawing.Point(16, 732)
+    $chkProxyPerf.AutoSize = $true
+    $chkProxyPerf.Checked = [bool]$InitialRdsProxyPerformance
+    $form.Controls.Add($chkProxyPerf)
+
     $btnRun = New-Object System.Windows.Forms.Button
     $btnRun.Text = '実行開始'
     $btnRun.Font = $fontBold
@@ -21602,6 +23445,7 @@ function New-AnalyzerGuiForm {
     # script functions too, since GetNewClosure() runs callbacks in a new module scope.
     $getRegisteredDatabases = ${function:Get-A5RegisteredDatabases}
     $runPipeline = ${function:Invoke-AnalyzerPipeline}
+    $getPerfSummary = ${function:Get-ConnectionPerformanceSummary}
     $getResumeSummary = ${function:Get-ExportFolderResumeSummary}
     $guiA5Map = @{}
     $guiRunState = @{
@@ -21770,6 +23614,8 @@ function New-AnalyzerGuiForm {
         $chkDetailedAnalysis.Enabled = $needAnalysisOut -and (-not $guiRunState.IsRunning)
         $chkOpenExcel.Enabled = $needOut -and (-not $guiRunState.IsRunning)
         $chkResume.Enabled = $needResume -and (-not $guiRunState.IsRunning)
+        # Only modes that connect to the DB and write an analysis report can measure and output the sheet.
+        $chkProxyPerf.Enabled = ($rbFull.Checked -or $isDirect) -and (-not $guiRunState.IsRunning)
         if ($needResume -and -not [string]::IsNullOrWhiteSpace($txtInFolder.Text)) { & $inspectResumeFolder }
         $txtSshHost.Enabled = $chkSsh.Checked
         $txtSshPort.Enabled = $chkSsh.Checked
@@ -22014,6 +23860,7 @@ function New-AnalyzerGuiForm {
         $maxR = 0; [void][int]::TryParse($txtMaxRows.Text, [ref]$maxR)
         $useResume = $chkResume.Checked -and ($runMode -eq 'ExportAndAnalyze' -or $runMode -eq 'ExportOnly')
         $useDetailed = $chkDetailedAnalysis.Checked -and ($runMode -eq 'AnalyzeOnly' -or $runMode -eq 'ExportAndAnalyze' -or $runMode -eq 'DirectAnalyze')
+        $useProxyPerf = $chkProxyPerf.Checked -and ($runMode -eq 'ExportAndAnalyze' -or $runMode -eq 'DirectAnalyze')
 
         $cancelState = New-Object AuroraAnalyzer.OperationCancelState
         $guiRunState.IsRunning = $true
@@ -22027,6 +23874,7 @@ function New-AnalyzerGuiForm {
         $chkDetailedAnalysis.Enabled = $false
         $chkOpenExcel.Enabled = $false
         $chkResume.Enabled = $false
+        $chkProxyPerf.Enabled = $false
         $btnRun.Enabled = $false
         $btnCancel.Enabled = $true
         $btnCancel.BackColor = $cWarn
@@ -22050,10 +23898,21 @@ function New-AnalyzerGuiForm {
                 -AfterAnalysisPath $afterFile `
                 -Resume:$useResume `
                 -DetailedAnalysis:$useDetailed `
+                -RdsProxyPerformance:$useProxyPerf `
                 -CancelState $cancelState `
                 -PumpCallback $pumpUi
 
             $sheetModeLabel = if ($useDetailed) { '詳細分析 (9シート)' } else { '標準出力 (4シート)' }
+            $perfLine = ''
+            if ($useProxyPerf -and $null -ne $res.ConnectionPerformance) {
+                $sheetModeLabel += ' ＋ 10_RDS Proxy接続・SQL性能'
+                $perfLine = "`nRDS Proxy接続性能: " + (& $getPerfSummary -Recorder $res.ConnectionPerformance).Text
+            }
+            if ($useProxyPerf -and $null -ne $res.Analysis -and $null -ne $res.Analysis.StatementDigests) {
+                $sheetModeLabel += ' ＋ 11_SQL別実行時間'
+                $digestSnap = $res.Analysis.StatementDigests.Latest
+                $perfLine += if ($null -ne $digestSnap -and $digestSnap.Available) { "`nSQL別実行時間 (performance_schema): $($digestSnap.Rows.Count) 種類を取得" } else { "`nSQL別実行時間 (performance_schema): $(if ($null -ne $digestSnap) { $digestSnap.Status } else { '未取得' })" }
+            }
             $msgDone = if ($runMode -eq 'ExportOnly') {
                 $skipCnt = @($res.ExportedTables | Where-Object { $_.Skipped }).Count
                 $newCnt = $res.ExportedTables.Count - $skipCnt
@@ -22066,13 +23925,13 @@ function New-AnalyzerGuiForm {
             }
             elseif ($runMode -eq 'CompareAnalysis') {
                 $cmp = $res.Comparison
-                "テスト前後の分析ファイル比較レポートの出力が完了しました。`n`n出力ファイル: $($res.OutputPath)`n照合方式: $($cmp.PrecisionLabel)`n比較対象テーブル: $($cmp.TotalUniqueTableCount) 件 (変更 $($cmp.ChangedTableCount) [更新 $($cmp.UpdatedSheetCount) / 追加 $($cmp.AddedSheetCount) / 削除 $($cmp.DeletedTableCount)] / 変更なし $($cmp.UnchangedTableCount))`n比較対象カラム: $($cmp.TotalUniqueColumnCount) 列 (変更あり $($cmp.ChangedColumnTotal) 列 / 変更なし $($cmp.UnchangedColumnTotal) 列)`n総レコード増減: $(if ($cmp.TotalRowDelta -gt 0) { '+' } else { '' })$($cmp.TotalRowDelta.ToString('N0')) 件"
+                "テスト前後の分析ファイル比較レポートの出力が完了しました。`n`n出力ファイル: $($res.OutputPath)`n照合方式: $($cmp.PrecisionLabel)`n比較対象テーブル: $($cmp.TotalUniqueTableCount) 件 (変更 $($cmp.ChangedTableCount) [更新 $($cmp.UpdatedSheetCount) / 追加 $($cmp.AddedSheetCount) / 削除 $($cmp.DeletedTableCount)] / 変更なし $($cmp.UnchangedTableCount))`n比較対象カラム: $($cmp.TotalUniqueColumnCount) 列 (変更あり $($cmp.ChangedColumnTotal) 列 / 変更なし $($cmp.UnchangedColumnTotal) 列)`n総レコード増減: $(if ($cmp.TotalRowDelta -gt 0) { '+' } else { '' })$($cmp.TotalRowDelta.ToString('N0')) 件$(if ($null -ne $cmp.StatementDigests) { "`nSQL別実行時間の変化: $($cmp.StatementDigests.Status)（シート 09_SQL別実行時間の変化）" })"
             }
             elseif ($runMode -eq 'DirectAnalyze') {
-                "DB直接接続による性能試験用データ分析レポートの出力が完了しました（CSV未出力）。`n`n出力ファイル: $($res.OutputPath)`n出力シート構成: $sheetModeLabel`n対象テーブル数: $($res.Analysis.TableCount) / 総レコード数: $($res.Analysis.TotalRows.ToString('N0')) 件`n検出警告: 高 $($res.Analysis.HighWarningCount) 件 / 合計 $($res.Analysis.TotalWarningCount) 件"
+                "DB直接接続による性能試験用データ分析レポートの出力が完了しました（CSV未出力）。`n`n出力ファイル: $($res.OutputPath)`n出力シート構成: $sheetModeLabel`n対象テーブル数: $($res.Analysis.TableCount) / 総レコード数: $($res.Analysis.TotalRows.ToString('N0')) 件`n検出警告: 高 $($res.Analysis.HighWarningCount) 件 / 合計 $($res.Analysis.TotalWarningCount) 件$perfLine"
             }
             else {
-                "性能試験用データ分析レポートの出力が完了しました。`n`n出力ファイル: $($res.OutputPath)`n出力シート構成: $sheetModeLabel`n対象テーブル数: $($res.Analysis.TableCount) / 総レコード数: $($res.Analysis.TotalRows.ToString('N0')) 件`n検出警告: 高 $($res.Analysis.HighWarningCount) 件 / 合計 $($res.Analysis.TotalWarningCount) 件"
+                "性能試験用データ分析レポートの出力が完了しました。`n`n出力ファイル: $($res.OutputPath)`n出力シート構成: $sheetModeLabel`n対象テーブル数: $($res.Analysis.TableCount) / 総レコード数: $($res.Analysis.TotalRows.ToString('N0')) 件`n検出警告: 高 $($res.Analysis.HighWarningCount) 件 / 合計 $($res.Analysis.TotalWarningCount) 件$perfLine"
             }
             & $ShowMessage $form $msgDone '完了' 'Information'
 
@@ -22172,7 +24031,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             -InitialA5DbName $A5DbName `
             -InitialBeforeAnalysisPath $BeforeAnalysisPath `
             -InitialAfterAnalysisPath $AfterAnalysisPath `
-            -InitialResume:$Resume -InitialDetailedAnalysis:$DetailedAnalysis -InitialExcelEngine $ExcelEngine
+            -InitialResume:$Resume -InitialDetailedAnalysis:$DetailedAnalysis -InitialExcelEngine $ExcelEngine `
+            -InitialRdsProxyPerformance:$RdsProxyPerformance
         [void]$frm.ShowDialog()
         $frm.Dispose()
         exit 0
@@ -22311,6 +24171,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             -Engine $ExcelEngine `
             -Resume:$Resume `
             -DetailedAnalysis:$DetailedAnalysis `
+            -RdsProxyPerformance:$RdsProxyPerformance `
             -CancelState $cliCancelState -PumpCallback $consolePump
 
         if ($OpenAfterCreate -and $resolvedMode -ne 'ExportOnly' -and (Test-Path -LiteralPath $res.OutputPath)) {

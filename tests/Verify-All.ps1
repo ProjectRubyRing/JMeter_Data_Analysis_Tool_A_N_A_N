@@ -60,6 +60,53 @@ function Get-IndexSheetRows([string]$Path) {
     finally { $zip.Dispose() }
 }
 
+# Every non-empty row of a worksheet as @{ Row = n; A = ...; B = ... } (shared strings resolved).
+function Get-SheetRows([string]$Path, [string]$SheetName) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        function Read-Part([string]$Name) {
+            $reader = [IO.StreamReader]::new($zip.GetEntry($Name).Open())
+            try { return [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        $wb = Read-Part 'xl/workbook.xml'
+        $sheet = $wb.workbook.sheets.sheet | Where-Object name -ceq $SheetName
+        if ($null -eq $sheet) { return }
+        $rid = $sheet.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships')
+        $rels = Read-Part 'xl/_rels/workbook.xml.rels'
+        $target = ($rels.Relationships.Relationship | Where-Object Id -ceq $rid).Target
+        $part = [Uri]::new([Uri]'http://workbook/xl/workbook.xml', $target).AbsolutePath.TrimStart('/')
+        $xml = Read-Part $part
+        $strings = @()
+        if ($null -ne $zip.GetEntry('xl/sharedStrings.xml')) {
+            $strings = @((Read-Part 'xl/sharedStrings.xml').DocumentElement.ChildNodes | ForEach-Object { $_.InnerText })
+        }
+        # Every column key exists (null when empty) so filters can read any column under StrictMode.
+        $letters = @([char[]](65..90) | ForEach-Object { [string]$_ }) + @('AA', 'AB', 'AC', 'AD')
+        foreach ($row in $xml.worksheet.sheetData.row) {
+            $cells = @{ Row = [int]$row.r }
+            foreach ($l in $letters) { $cells[$l] = $null }
+            $hasValue = $false
+            foreach ($cell in @($row.GetElementsByTagName('c'))) {
+                $col = $cell.r -replace '\d+$', ''
+                $cells[$col] = if ($cell.GetAttribute('t') -eq 's') { $strings[[int]$cell.v] } else { $cell.InnerText }
+                if (-not [string]::IsNullOrEmpty([string]$cells[$col])) { $hasValue = $true }
+            }
+            if ($hasValue) { $cells }
+        }
+    }
+    finally { $zip.Dispose() }
+}
+
+function Get-WorkbookSheetNames([string]$Path) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $reader = [IO.StreamReader]::new($zip.GetEntry('xl/workbook.xml').Open())
+        try { $wb = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+        return @($wb.workbook.sheets.sheet | ForEach-Object { $_.name })
+    }
+    finally { $zip.Dispose() }
+}
+
 function Test-ReadOnlyQuerySequence([string[]]$Queries) {
     # Each session: SET NAMES, SET SESSION TRANSACTION READ ONLY, START TRANSACTION READ ONLY, then only
     # SELECT / SHOW, ending with COMMIT. File-writing or locking reads are rejected.
@@ -251,6 +298,17 @@ namespace AuroraTestMock
         public bool MemoBinaryMeta { get; set; }
         // True when the client asked for the server RSA public key (0x02) during full authentication.
         public bool PublicKeyRequested { get; private set; }
+        // performance_schema.events_statements_summary_by_digest rows (DigestColumns order); null = empty table.
+        public string[][] DigestRows { get; set; }
+        public bool DigestDenied { get; set; }
+        public string ServerNow { get; set; }
+        public string ServerHostname { get; set; }
+        public string PerformanceSchemaEnabled { get; set; }
+        public static readonly string[] DigestColumns = {
+            "SCHEMA_NAME", "DIGEST", "DIGEST_TEXT", "COUNT_STAR", "SUM_TIMER_WAIT", "MIN_TIMER_WAIT", "AVG_TIMER_WAIT", "MAX_TIMER_WAIT",
+            "QUANTILE_95", "QUANTILE_99", "QUANTILE_999", "SUM_LOCK_TIME", "SUM_ERRORS", "SUM_WARNINGS", "SUM_ROWS_AFFECTED",
+            "SUM_ROWS_SENT", "SUM_ROWS_EXAMINED", "SUM_CREATED_TMP_DISK_TABLES", "SUM_CREATED_TMP_TABLES", "SUM_SELECT_FULL_JOIN",
+            "SUM_SELECT_SCAN", "SUM_SORT_ROWS", "SUM_NO_INDEX_USED", "SUM_NO_GOOD_INDEX_USED", "FIRST_SEEN", "LAST_SEEN" };
         public string LastError { get; private set; }
         private readonly object _sqlSync = new object();
         private readonly List<string> _executedSqls = new List<string>();
@@ -478,6 +536,19 @@ namespace AuroraTestMock
                     if (sql.StartsWith("SET ", StringComparison.OrdinalIgnoreCase) || sql.StartsWith("START TRANSACTION", StringComparison.OrdinalIgnoreCase) || sql == "COMMIT")
                     {
                         WritePkt(ns, new byte[] { 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 }, ref seq);
+                    }
+                    else if (sql.IndexOf("AS CAPTURED_AT", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        SendResultSet(ns, new string[] { "CAPTURED_AT", "SERVER_HOSTNAME", "PERFORMANCE_SCHEMA_ENABLED" }, new string[][] {
+                            new string[] { ServerNow ?? "2026-12-01 10:00:00.000000", ServerHostname ?? "ip-10-0-0-1", PerformanceSchemaEnabled ?? "1" }
+                        }, ref seq, false);
+                    }
+                    else if (sql.IndexOf("performance_schema.events_statements_summary_by_digest", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (DigestDenied)
+                            WritePkt(ns, new byte[] { 0xFF, 0x76, 0x04, 35, 52, 50, 48, 48, 48 }, ref seq); // 1142 / 42000
+                        else
+                            SendResultSet(ns, DigestColumns, DigestRows ?? new string[0][], ref seq, false);
                     }
                     else if (sql.IndexOf("KEY_COLUMN_USAGE", StringComparison.OrdinalIgnoreCase) >= 0 && sql.IndexOf("'PRIMARY'", StringComparison.Ordinal) >= 0)
                     {
@@ -3831,6 +3902,309 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
     })
     Assert-True ($eqMismatch.Count -eq 0) "02-#6 / 03 After splitting FinalizeColumn and the optimisations, counts, Gini, Top-N, percentiles, dates and relationships equal the pre-split engine ($($eqLines.Count) lines)"
     if ($eqMismatch.Count -gt 0) { $eqMismatch | Select-Object -First 5 | ForEach-Object { Write-Host "    $_" -ForegroundColor Red } }
+
+    Write-Host "`n=== 12. RDS Proxy Connection / Authentication / SQL Timing Sheet (opt-in checkbox / -RdsProxyPerformance) ===" -ForegroundColor Cyan
+    $perfSheetName = '10_RDS Proxy接続・SQL性能'
+
+    # Endpoint name rule
+    $proxyHosts = @('app.proxy-abc123xyz.ap-northeast-1.rds.amazonaws.com', 'ro.endpoint.proxy-abc123xyz.ap-northeast-1.rds.amazonaws.com', 'p.proxy-q1w2e3.cn-north-1.rds.amazonaws.com.cn', 'APP.PROXY-ABC123.US-EAST-1.RDS.AMAZONAWS.COM.')
+    $nonProxyHosts = @('db.cluster-abc123xyz.ap-northeast-1.rds.amazonaws.com', 'db-1.abc123xyz.ap-northeast-1.rds.amazonaws.com', '127.0.0.1', '', 'proxy-abc.example.com')
+    Assert-True (@($proxyHosts | Where-Object { -not (Test-RdsProxyEndpoint $_) }).Count -eq 0 -and @($nonProxyHosts | Where-Object { Test-RdsProxyEndpoint $_ }).Count -eq 0) 'RDS Proxy endpoint names (default, custom, China region, case, trailing dot) are recognised; cluster/instance endpoints and other hosts are not'
+
+    # Client-level timing: phases add up, the auth path is named and every statement is recorded.
+    $expectedPath = @{ fast = 'fast_auth_success'; rsa = 'RSA公開鍵'; native = 'AuthSwitchRequest（mysql_native_password）' }
+    foreach ($authKind in 'fast', 'rsa', 'native') {
+        $tm = New-Object AuroraTestMock.MockMySql84Server($authKind, 'pw')
+        try {
+            $rec = New-Object AuroraAnalyzer.MySqlTimingRecorder
+            $tc = New-Object AuroraAnalyzer.MySql84Client
+            $tc.AllowPublicKeyRetrieval = $true
+            $tc.TimingRecorder = $rec
+            $tc.Connect('127.0.0.1', $tm.Port, '127.0.0.1', 'tester', 'pw', 'mockdb', 'Disabled', '', 10)
+            $setSql = 'SET NAMES utf8mb4'
+            [void]$tc.ExecuteQuery($setSql)
+            $streamed = $tc.StreamQuery('SELECT * FROM `mock_users`', 0, $null, $null)
+            $tc.Dispose()
+            $ct = @($rec.GetConnections())
+            $qs = @($rec.GetQueries())
+            $c0 = $ct[0]
+            $phaseSum = $c0.TcpConnectMs + $c0.GreetingMs + $c0.TlsHandshakeMs + $c0.AuthMs
+            Assert-True ($ct.Count -eq 1 -and $c0.Succeeded -and [Math]::Abs($phaseSum - $c0.TotalMs) -lt 0.001 -and $c0.TcpConnectMs -ge 0 -and $c0.GreetingMs -gt 0 -and $c0.TlsHandshakeMs -eq 0 -and -not $c0.TlsActive -and $c0.AuthMs -gt 0) "[$authKind] Connection phases (TCP / greeting / TLS / auth) are consecutive and add up to the total ($([Math]::Round($c0.TotalMs, 3)) ms)"
+            Assert-True ($c0.ServerVersion -eq '8.4.7-aurora-mock' -and $c0.ServerConnectionId -eq 1 -and $c0.AuthPlugin -eq 'caching_sha2_password' -and $c0.AuthPath.Contains($expectedPath[$authKind]) -and $c0.AuthPath.EndsWith('OK受信')) "[$authKind] Server version, connection ID and authentication path are recorded ($($c0.AuthPath))"
+            Assert-True ($qs.Count -eq 2 -and $qs[0].Sequence -eq 1 -and $qs[1].Sequence -eq 2 -and $qs[0].Sql -ceq $setSql -and $qs[0].Rows -eq 0 -and $qs[1].Rows -eq 3 -and $streamed -eq 3 -and @($qs | Where-Object { -not $_.Succeeded }).Count -eq 0) "[$authKind] Each statement is recorded once, in order, with its row count"
+            Assert-True (@($qs | Where-Object { $_.FirstResponseMs -lt 0 -or $_.FirstResponseMs -gt $_.TotalMs -or $_.ReceiveWaitMs -gt $_.TotalMs -or $_.ClientProcessingMs -lt 0 -or $_.SinceConnectStartMs -lt $c0.TotalMs -or $_.BytesReceived -le 0 }).Count -eq 0 -and $qs[0].BytesSent -eq (4 + 1 + $setSql.Length)) "[$authKind] First response <= execution time, receive wait <= execution time, and sent/received bytes are counted"
+        }
+        finally { $tm.Dispose() }
+    }
+    $plainMock = New-Object AuroraTestMock.MockMySql84Server('fast', 'pw')
+    try {
+        $plain = New-Object AuroraAnalyzer.MySql84Client
+        $plain.Connect('127.0.0.1', $plainMock.Port, '127.0.0.1', 'tester', 'pw', 'mockdb', 'Disabled', '', 10)
+        $plainRows = $plain.ExecuteQuery("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'").Rows.Count
+        $plain.Dispose()
+        Assert-True ($null -eq $plain.TimingRecorder -and $plainRows -eq 2) 'Without a recorder the client records nothing and queries work unchanged'
+    }
+    finally { $plainMock.Dispose() }
+
+    $perfMock = New-Object AuroraTestMock.MockMySql84Server('rsa', 'SuperSecret84!')
+    try {
+        $perfCfg = @{
+            ServerName = '127.0.0.1'; Port = $perfMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'SuperSecret84!'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''; AllowPublicKeyRetrieval = $true
+        }
+        $perfMock.LimitMetadata = $true  # the information_schema.STATISTICS query fails with error 1142
+
+        # Checkbox off (default): no timing, no sheet.
+        $perfOffPath = Join-Path $workDir 'perf_off.xlsx'
+        $perfMock.ClearExecutedSqls()
+        $perfOff = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $perfCfg -ExcelOutputPath $perfOffPath -Engine OpenXml -LogCallback { param($m, $p) }
+        $offSheets = Get-WorkbookSheetNames $perfOffPath
+        $offServed = @($perfMock.GetExecutedSqls())
+        Assert-True ($null -eq $perfOff.ConnectionPerformance -and $null -eq $perfOff.Analysis.StatementDigests -and $offSheets.Count -eq 4 -and $offSheets -notcontains $perfSheetName -and @($offServed -match 'performance_schema|CAPTURED_AT').Count -eq 0) "Without -RdsProxyPerformance the report keeps its 4 sheets, nothing is timed and performance_schema is not read ($($offSheets -join ', '))"
+
+        # Checkbox on: same SQL as without it, all of it measured.
+        foreach ($eng in 'OpenXml', 'Com') {
+            $perfMock.ClearExecutedSqls()
+            $perfPath = Join-Path $workDir "perf_on_$eng.xlsx"
+            $perfLogs = New-Object System.Collections.Generic.List[string]
+            $perfRes = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $perfCfg -DbLabel 'Proxy検証' -ExcelOutputPath $perfPath -Engine $eng -RdsProxyPerformance -LogCallback { param($m, $p) $perfLogs.Add([string]$m) }.GetNewClosure()
+            $served = @($perfMock.GetExecutedSqls())
+            $recorded = @($perfRes.ConnectionPerformance.GetQueries())
+            Assert-ReadOnlyQueries $served "DirectAnalyze with -RdsProxyPerformance ($eng)"
+            Assert-True ($recorded.Count -eq $served.Count -and $recorded.Count -gt 5 -and (@($recorded | ForEach-Object { $_.Sql.Trim() }) -join "`n") -ceq ($served -join "`n")) "[$eng] Every statement the server received is timed, in order ($($recorded.Count) statements)"
+            $extra = @($served | Where-Object { $offServed -cnotcontains $_ })
+            Assert-True ($served.Count -eq $offServed.Count + 4 -and $extra.Count -eq 4 -and @($served -match 'AS CAPTURED_AT').Count -eq 2 -and @($served -match 'FROM performance_schema\.events_statements_summary_by_digest').Count -eq 2) "[$eng] The only added statements are the two performance_schema reads at the start and the end of the session"
+            $failed = @($recorded | Where-Object { -not $_.Succeeded })
+            Assert-True ($failed.Count -eq 1 -and $failed[0].Sql -match 'information_schema\.STATISTICS' -and $failed[0].Error -match '1142' -and $failed[0].Rows -eq -1) "[$eng] A statement that fails on the server is recorded with its error"
+            Assert-True (@($perfLogs | Where-Object { $_ -like 'RDS Proxy接続性能: 接続確立 *' }).Count -eq 1 -and @($perfLogs | Where-Object { $_ -like '*RDS Proxy のエンドポイント形式*ではありません*' }).Count -eq 1) "[$eng] The run log shows the timing summary and notes that 127.0.0.1 is not an RDS Proxy endpoint"
+
+            $onSheets = Get-WorkbookSheetNames $perfPath
+            Assert-True ($onSheets.Count -eq 6 -and $onSheets[4] -ceq $perfSheetName -and $onSheets[5] -ceq '11_SQL別実行時間' -and $onSheets[3] -ceq '09_インデックス・統計設定') "[$eng] With -RdsProxyPerformance sheets 10 and 11 are added after 09 ($($onSheets -join ', '))"
+            $rows = @(Get-SheetRows $perfPath $perfSheetName)
+            $byRow = @{}; foreach ($r in $rows) { $byRow[$r.Row] = $r }
+            $phaseNames = @(5..8 | ForEach-Object { $byRow[$_].C })
+            Assert-True ($byRow[1].A -like 'RDS Proxy経由の接続確立・認証時間*' -and $byRow[2].A -match '【要確認】RDS Proxyのエンドポイント形式ではないホスト名' -and $byRow[2].A -match 'A5M2登録DB: Proxy検証' -and $byRow[4].F -eq '所要時間(ms)') "[$eng] Title, subtitle (endpoint check, DB label) and phase headers are written"
+            Assert-True (($phaseNames -join '|') -ceq 'TCP接続（名前解決を含む）|サーバー初期応答の受信|TLSハンドシェイク|MySQL認証' -and $byRow[7].D -eq 'TLSなし（SslMode=Disabled）' -and $byRow[8].D -match 'perform_full_authentication（RSA公開鍵を取得して暗号化） → OK受信') "[$eng] Connection establishment phases and authentication are separate rows"
+            $total = $byRow[10]
+            $c0 = @($perfRes.ConnectionPerformance.GetConnections())[0]
+            Assert-True ($total.B -eq '合計' -and [Math]::Abs([double]$total.F - $c0.TotalMs) -lt 0.0001 -and [double]$total.G -eq 1 -and $total.E -match '^\d{2}:\d{2}:\d{2}\.\d{3}$' -and [Math]::Abs((5..8 | ForEach-Object { [double]$byRow[$_].F } | Measure-Object -Sum).Sum - [double]$total.F) -lt 0.0001) "[$eng] Total row equals the sum of the phases (start time stays text)"
+            $sqlHeader = $rows | Where-Object { $_.A -eq 'No' -and $_.M -eq '結果' }
+            $sqlRows = @($rows | Where-Object { $_.Row -gt $sqlHeader.Row })
+            $errRows = @($sqlRows | Where-Object { $_.M -like '要注意（エラー）*1142*' })
+            $userRow = $sqlRows | Where-Object { $_.C -ceq 'mock_users' }
+            Assert-True ($sqlRows.Count -eq $recorded.Count -and $errRows.Count -eq 1 -and $userRow.B -eq 'データ取得（テーブル読込）' -and $userRow.K -eq '3' -and [double]$userRow.H -ge [double]$userRow.G) "[$eng] Every statement has a row with category, target table, timings, rows and result"
+            $catTotal = $rows | Where-Object { $_.B -eq '全SQL合計' }
+            Assert-True ($null -ne $catTotal -and [int]$catTotal.C -eq $recorded.Count -and [int]$catTotal.E -eq 1) "[$eng] Category summary totals all statements and errors"
+            Assert-True (@($rows | Where-Object { $_.B -eq 'RDS Proxy判定' -and $_.D -like '要注意: 127.0.0.1 は RDS Proxy*' }).Count -eq 1) "[$eng] Measurement notes flag a non-proxy endpoint"
+        }
+        $chartsOn = 0; $chartsOff = 0
+        foreach ($pair in @(@{ P = (Join-Path $workDir 'perf_on_OpenXml.xlsx'); On = $true }, @{ P = $perfOffPath; On = $false })) {
+            $z = [IO.Compression.ZipFile]::OpenRead($pair.P)
+            try { $n = @($z.Entries | Where-Object { $_.FullName -match '^xl/charts/chart\d+\.xml$' }).Count } finally { $z.Dispose() }
+            if ($pair.On) { $chartsOn = $n } else { $chartsOff = $n }
+        }
+        Assert-True ($chartsOn -eq $chartsOff + 1) "Sheet 10 adds one chart (slowest statements); sheet 11 adds none without digest rows ($chartsOff -> $chartsOn)"
+
+        # Builder: an RDS Proxy endpoint and an SSH tunnel change the wording, not the measured values.
+        $proxyRec = $perfRes.ConnectionPerformance
+        $proxyRec.EndpointHost = 'app.proxy-abc123xyz.ap-northeast-1.rds.amazonaws.com'
+        $proxyRec.UsedSshTunnel = $true
+        $proxyRec.SshTunnelMs = 123.5
+        $pd = Get-ConnectionPerformanceSheetData -Recorder $proxyRec
+        $defProxy = @($pd.Sections | Where-Object Key -eq 'def')[0].Rows | Where-Object { $_[1] -eq 'RDS Proxy判定' }
+        Assert-True ($pd.Subtitle -match 'RDS Proxyエンドポイント（ホスト名で判定）' -and $pd.Subtitle -match 'SSHトンネル（EC2踏み台）経由' -and $defProxy[3] -notmatch '要注意' -and $pd.Main.Rows[0][1] -eq '参考' -and $pd.Main.Rows[0][5] -eq 123.5 -and [Math]::Abs($pd.Main.Footer[5] - $c0.TotalMs) -lt 0.0001) 'An RDS Proxy endpoint is recognised and the SSH tunnel time is shown for reference, outside the total'
+
+        # ExportAndAnalyze measures the export session; ExportOnly writes no report, so nothing is timed.
+        $perfExpDir = Join-Path $workDir 'perf_export'
+        $perfExp = Invoke-AnalyzerPipeline -RunMode ExportAndAnalyze -ConnConfig $perfCfg -CsvFolder $perfExpDir -ExcelOutputPath (Join-Path $perfExpDir 'perf.xlsx') -Engine OpenXml -RdsProxyPerformance -LogCallback { param($m, $p) }
+        $expQs = @($perfExp.ConnectionPerformance.GetQueries())
+        Assert-True ((Get-WorkbookSheetNames (Join-Path $perfExpDir 'perf.xlsx')) -contains $perfSheetName -and @($expQs | Where-Object { $_.Sql -ceq 'SELECT * FROM `mock_orders`' -and $_.Rows -eq 3 }).Count -eq 1) 'ExportAndAnalyze with -RdsProxyPerformance times the CSV export statements and adds the sheet'
+        $perfOnlyDir = Join-Path $workDir 'perf_exportonly'
+        $perfOnly = Invoke-AnalyzerPipeline -RunMode ExportOnly -ConnConfig $perfCfg -CsvFolder $perfOnlyDir -RdsProxyPerformance -LogCallback { param($m, $p) }
+        Assert-True ($null -eq $perfOnly.ConnectionPerformance) 'ExportOnly ignores -RdsProxyPerformance (no report is written)'
+
+        # CLI through the .bat launcher.
+        $perfMock.LimitMetadata = $false
+        $perfList = Join-Path $workDir 'perf.a5dblist'
+        [IO.File]::WriteAllLines($perfList, @('[DatabaseList]', "Proxy検証DB=ProviderName=MySQL;ServerName=127.0.0.1;Port=$($perfMock.Port);Database=mockdb;UserName=tester;UseSSL=False;AllowPublicKeyRetrieval=True"), [Text.Encoding]::UTF8)
+        $perfBatOut = Join-Path $workDir 'perf_bat.xlsx'
+        $perfBatLog = & $batPath -Mode DirectAnalyze -NoGui -A5DbListPath $perfList -A5DbName 'Proxy検証DB' -DbPassword 'SuperSecret84!' -OutputPath $perfBatOut -ExcelEngine OpenXml -RdsProxyPerformance
+        Assert-True ($LASTEXITCODE -eq 0 -and (Get-WorkbookSheetNames $perfBatOut) -contains $perfSheetName) '.bat -RdsProxyPerformance adds the sheet from the command line'
+        if ($LASTEXITCODE -ne 0) { Write-Host ($perfBatLog -join "`n") -ForegroundColor Red }
+
+        # GUI checkbox
+        $perfNotice = @{ Caption = ''; Text = '' }
+        $recordPerfNotice = { param($owner, $text, $caption, $icon) $perfNotice.Caption = $caption; $perfNotice.Text = $text }.GetNewClosure()
+        $perfForm = New-AnalyzerGuiForm -InitialRegistryRoot $testRegRoot -InitialA5DbListPath $perfList -InitialA5DbName 'Proxy検証DB' -InitialMode 'DirectAnalyze' -ShowMessage $recordPerfNotice
+        try {
+            $perfChk = $perfForm.Controls.Find('RdsProxyPerformance', $true)[0]
+            $pRun = $perfForm.Controls | Where-Object Text -eq '実行開始'
+            $pModes = $perfForm.Controls | Where-Object Text -eq '1. 実行モード選択'
+            $pAnalyze = $pModes.Controls | Where-Object Text -like '既存CSV*'
+            $pExportOnly = $pModes.Controls | Where-Object Text -eq 'CSV一括出力のみ'
+            $pFull = $pModes.Controls | Where-Object Text -like 'A5M2*'
+            $pCompare = $perfForm.Controls.Find('CompareMode', $true)[0]
+            $pDirect = $perfForm.Controls.Find('DirectAnalyzeMode', $true)[0]
+            $perfForm.Show()
+            Assert-True ($null -ne $perfChk -and -not $perfChk.Checked -and $perfChk.Right -lt $pRun.Left -and $perfChk.Bottom -le $perfForm.ClientSize.Height) "GUI has the RDS Proxy checkbox, unchecked by default, left of the Run button and inside the dialog (Bottom=$($perfChk.Bottom) <= $($perfForm.ClientSize.Height))"
+            $enabledBy = @{}
+            foreach ($opt in @(@{ N = 'Direct'; C = $pDirect }, @{ N = 'Full'; C = $pFull }, @{ N = 'Analyze'; C = $pAnalyze }, @{ N = 'ExportOnly'; C = $pExportOnly }, @{ N = 'Compare'; C = $pCompare })) {
+                $opt.C.Checked = $true
+                $enabledBy[$opt.N] = $perfChk.Enabled
+            }
+            Assert-True ($enabledBy.Direct -and $enabledBy.Full -and -not $enabledBy.Analyze -and -not $enabledBy.ExportOnly -and -not $enabledBy.Compare) 'The checkbox is enabled only for DirectAnalyze and ExportAndAnalyze'
+            $pDirect.Checked = $true
+            ($perfForm.Controls | Where-Object Text -like '完了後にExcel*').Checked = $false
+            $pPathBoxes = @(($perfForm.Controls | Where-Object Text -like '2. 入力フォルダ*').Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Sort-Object Top)
+            $pPathBoxes[1].Text = Join-Path $workDir 'perf_gui.xlsx'
+            $pDb = $perfForm.Controls | Where-Object Text -like '3. A5:*'
+            ($pDb.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] -and $_.UseSystemPasswordChar } | Sort-Object Left | Select-Object -First 1).Text = 'SuperSecret84!'
+            $perfChk.Checked = $true
+            $pRun.PerformClick()
+            $guiPerfSheets = Get-WorkbookSheetNames (Join-Path $workDir 'perf_gui.xlsx')
+            Assert-True ($perfNotice.Caption -eq '完了' -and $guiPerfSheets -contains $perfSheetName -and $perfNotice.Text -match 'RDS Proxy接続性能: 接続確立' -and $perfChk.Enabled) "GUI run with the checkbox checked adds the sheet and reports the timing summary"
+        }
+        finally { $perfForm.Dispose() }
+    }
+    finally { $perfMock.Dispose() }
+
+    Write-Host "`n=== 13. performance_schema SQL Digest Timing (11_SQL別実行時間 / Before-After 09_SQL別実行時間の変化) ===" -ForegroundColor Cyan
+    $digestSheetName = '11_SQL別実行時間'
+    $deltaSheetName = '09_SQL別実行時間の変化'
+    Assert-True ([AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('SELECT * FROM `mock_users`') -eq 1 -and
+        [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('SELECT * FROM `t` ORDER BY `a` , `b` LIMIT ?') -eq 1 -and
+        [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('SELECT `TABLE_NAME` FROM `information_schema` . `TABLES`') -eq 1 -and
+        [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('COMMIT') -eq 2 -and
+        [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('SELECT * FROM `orders` WHERE `id` = ?') -eq 0 -and
+        [AuroraAnalyzer.StatementDigestTools]::ClassifyToolSql('UPDATE `orders` SET `status` = ?') -eq 0) 'Digest texts of the tool''s own analysis SQL are recognised; application SQL (even SELECT * with WHERE) is not'
+
+    # Digest rows in the mock's DigestColumns order; times in ms are stored as picoseconds.
+    function New-DigestRow($Schema, $Digest, $Text, [long]$Count, [decimal]$SumMs, [decimal]$MaxMs, [long]$Errors, [long]$Sent, [long]$Examined, [long]$NoIndex, $First, $Last) {
+        $ps = $SumMs * 1000000000; $max = $MaxMs * 1000000000
+        $avg = if ($Count -gt 0) { [decimal]::Truncate($ps / $Count) } else { 0 }
+        return , [string[]]@($Schema, $Digest, $Text, "$Count", "$ps", '1000', "$avg", "$max", "$max", "$max", "$max", '0', "$Errors", '0', '0',
+            "$Sent", "$Examined", '0', '0', '0', "$NoIndex", '0', "$NoIndex", '0', $First, $Last)
+    }
+    $t0 = '2026-11-30 09:00:00.000000'
+    $digestBefore = [string[][]]@(
+        (New-DigestRow 'appdb' 'd_a' 'SELECT `id` , `name` FROM `users` WHERE `id` = ?' 100 5000 120 0 100 100 0 $t0 '2026-12-01 09:59:00.000000'),
+        (New-DigestRow 'appdb' 'd_b' 'UPDATE `orders` SET `status` = ? WHERE `order_id` = ?' 50 2000 90 1 0 50 0 $t0 '2026-12-01 09:58:00.000000'),
+        (New-DigestRow 'appdb' 'd_u' 'SELECT COUNT ( * ) FROM `orders`' 7 700 100 0 7 7000 7 $t0 '2026-11-30 12:00:00.000000'),
+        (New-DigestRow 'appdb' 'd_r' 'DELETE FROM `sessions` WHERE `expires` < ?' 500 900 10 0 0 0 0 $t0 '2026-12-01 09:00:00.000000'),
+        (New-DigestRow 'mockdb' 'd_t' 'SELECT * FROM `mock_users`' 3 30 15 0 9 9 3 $t0 '2026-12-01 10:00:00.000000'),
+        (New-DigestRow '' 'd_c' 'COMMIT' 1000 100 2 0 0 0 0 $t0 '2026-12-01 10:00:00.000000'))
+    $digestAfter = [string[][]]@(
+        (New-DigestRow 'appdb' 'd_a' 'SELECT `id` , `name` FROM `users` WHERE `id` = ?' 250 12500 300 0 250 250 0 $t0 '2026-12-01 10:29:00.000000'),
+        (New-DigestRow 'appdb' 'd_b' 'UPDATE `orders` SET `status` = ? WHERE `order_id` = ?' 80 3500 95 3 0 80 0 $t0 '2026-12-01 10:28:00.000000'),
+        (New-DigestRow 'appdb' 'd_u' 'SELECT COUNT ( * ) FROM `orders`' 7 700 100 0 7 7000 7 $t0 '2026-11-30 12:00:00.000000'),
+        (New-DigestRow 'appdb' 'd_r' 'DELETE FROM `sessions` WHERE `expires` < ?' 20 40 5 0 0 0 0 '2026-12-01 10:10:00.000000' '2026-12-01 10:20:00.000000'),
+        (New-DigestRow 'appdb' 'd_n' 'INSERT INTO `orders` ( `user_id` , `amount` ) VALUES (...)' 400 8000 60 0 0 0 0 '2026-12-01 10:05:00.000000' '2026-12-01 10:29:30.000000'),
+        (New-DigestRow 'mockdb' 'd_t' 'SELECT * FROM `mock_users`' 6 60 15 0 18 18 6 $t0 '2026-12-01 10:30:00.000000'),
+        (New-DigestRow '' 'd_c' 'COMMIT' 1300 130 2 0 0 0 0 $t0 '2026-12-01 10:30:00.000000'))
+
+    $dgMock = New-Object AuroraTestMock.MockMySql84Server('fast', 'pw')
+    try {
+        $dgCfg = @{
+            ServerName = '127.0.0.1'; Port = $dgMock.Port; Database = 'mockdb'; UserName = 'tester'; Password = 'pw'
+            UseSshTunnel = $false; SshHost = ''; SshPort = 22; SshUser = ''; SshKeyPath = ''; SshPassphrase = ''
+            SslMode = 'Disabled'; SslCaCert = ''; AllowPublicKeyRetrieval = $false
+        }
+        $dgFiles = @{}
+        foreach ($eng in 'OpenXml', 'Com') {
+            $dgMock.DigestRows = $digestBefore; $dgMock.ServerNow = '2026-12-01 10:00:00.000000'
+            $dgFiles["before_$eng"] = Join-Path $workDir "digest_before_$eng.xlsx"
+            $dgBefore = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $dgCfg -ExcelOutputPath $dgFiles["before_$eng"] -Engine $eng -RdsProxyPerformance -LogCallback { param($m, $p) }
+            $dgMock.DigestRows = $digestAfter; $dgMock.ServerNow = '2026-12-01 10:30:00.000000'
+            $dgFiles["after_$eng"] = Join-Path $workDir "digest_after_$eng.xlsx"
+            $null = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $dgCfg -ExcelOutputPath $dgFiles["after_$eng"] -Engine $eng -RdsProxyPerformance -LogCallback { param($m, $p) }
+
+            $cap = $dgBefore.Analysis.StatementDigests
+            Assert-True ($null -ne $cap -and $cap.Start.Available -and $cap.End.Available -and $cap.Start.Rows.Count -eq 6 -and $cap.End.CapturedAtServer -eq '2026-12-01 10:00:00.000000' -and $cap.End.ServerHostname -eq 'ip-10-0-0-1' -and -not $cap.End.Truncated) "[$eng] performance_schema digests are read at the start and the end of the session"
+
+            $rows = @(Get-SheetRows $dgFiles["after_$eng"] $digestSheetName)
+            $byRow = @{}; foreach ($r in $rows) { $byRow[$r.Row] = $r }
+            $summary = @{}; foreach ($r in $rows | Where-Object { $_.Row -ge 5 -and $_.Row -le 16 }) { $summary[[string]$r.B] = [string]$r.C }
+            Assert-True ($byRow[1].A -like 'SQL別の実行時間*' -and $summary['取得日時（サーバー時刻）'] -eq '2026-12-01 10:30:00.000000' -and $summary['performance_schema'] -eq '有効（取得済み）' -and
+                $summary['SQL（ダイジェスト）の種類'] -like '7 種類（集計対象 6 / 本ツールの分析用SQLと推定 1）*' -and $summary['合計実行時間'] -eq '24,870.00 ms' -and $summary['エラーが発生したSQL'] -eq '要注意: 1 種類') "[$eng] 11_SQL別実行時間 summarises the digests without the tool's analysis SQL"
+            $listHeader = $rows | Where-Object { $_.A -eq 'No' -and $_.X -eq 'ダイジェスト' } | Select-Object -First 1
+            $toolHeader = $rows | Where-Object { $_.A -eq 'No' -and $_.X -eq 'ダイジェスト' } | Select-Object -Last 1
+            $list = @($rows | Where-Object { $_.Row -gt $listHeader.Row -and $_.Row -lt ($toolHeader.Row - 1) -and $_.X })
+            $toolList = @($rows | Where-Object { $_.Row -gt $toolHeader.Row -and $_.X })
+            Assert-True ($list.Count -eq 6 -and $list[0].X -eq 'd_a' -and [double]$list[0].E -eq 12500 -and [double]$list[0].D -eq 250 -and [double]$list[0].G -eq 50 -and $list[1].X -eq 'd_n' -and
+                ($list | Where-Object { $_.X -eq 'd_c' }).W -like '本ツールの接続ごとの実行*' -and $toolList.Count -eq 1 -and $toolList[0].X -eq 'd_t') "[$eng] The digest list is ordered by total time, converts picoseconds to ms, and keeps the tool's SQL in a separate table"
+        }
+
+        # Captured digests survive the CustomXML snapshot (the start capture stores texts only once).
+        $loaded = [AuroraAnalyzer.AnalysisComparisonEngine]::LoadAnalysisWorkbook($dgFiles['after_OpenXml'])
+        Assert-True ($null -ne $loaded.StatementDigests -and $loaded.StatementDigests.Start.Rows.Count -eq 7 -and @($loaded.StatementDigests.Start.Rows | Where-Object { [string]::IsNullOrEmpty($_.DigestText) }).Count -eq 0 -and
+            ($loaded.StatementDigests.End.Rows | Where-Object { $_.Digest -eq 'd_a' }).SumTimerWait -eq 12500000000000) 'Digest captures round-trip through the workbook snapshot without losing texts or picosecond precision'
+
+        # Before/after: the statements executed between the two runs.
+        $dgCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($dgFiles['before_Com'], $dgFiles['after_OpenXml'])
+        $sd = $dgCmp.StatementDigests
+        $item = @{}; foreach ($it in $sd.Items) { $item[$it.Digest] = $it }
+        Assert-True ($sd.Comparable -and $sd.IntervalSeconds -eq 1800 -and $sd.Items.Count -eq 6 -and -not $item.ContainsKey('d_u') -and
+            $item['d_a'].Judgement -eq '増加' -and $item['d_a'].DeltaCount -eq 150 -and $item['d_a'].DeltaSumMs -eq 7500 -and $item['d_a'].AvgMs -eq 50 -and
+            $item['d_b'].DeltaErrors -eq 2 -and $item['d_n'].Judgement -eq '新規' -and $item['d_n'].DeltaCount -eq 400 -and
+            $item['d_r'].Judgement -eq 'リセット後の累計' -and $item['d_r'].DeltaCount -eq 20 -and $item['d_t'].ToolClass -eq 1 -and $item['d_c'].ToolClass -eq 2 -and $sd.Items[0].Digest -eq 'd_n') 'The comparison keeps only statements executed in the period, flags new and reset digests, and orders by period time'
+
+        foreach ($eng in 'OpenXml', 'Com') {
+            $deltaOut = Join-Path $workDir "digest_diff_$eng.xlsx"
+            $null = Invoke-AnalyzerPipeline -RunMode CompareAnalysis -BeforeAnalysisPath $dgFiles["before_$eng"] -AfterAnalysisPath $dgFiles["after_$eng"] -ExcelOutputPath $deltaOut -Engine $eng -LogCallback { param($m, $p) }
+            $cmpSheets = Get-WorkbookSheetNames $deltaOut
+            $drows = @(Get-SheetRows $deltaOut $deltaSheetName)
+            $dsum = @{}; foreach ($r in $drows | Where-Object { $_.Row -ge 5 -and $_.Row -le 17 }) { $dsum[[string]$r.B] = [string]$r.C }
+            $topHeader = $drows | Where-Object { $_.A -eq '順位' } | Select-Object -First 1
+            $top1 = $drows | Where-Object { $_.Row -eq $topHeader.Row + 1 }
+            Assert-True ($cmpSheets.Count -eq 9 -and $cmpSheets[8] -ceq $deltaSheetName -and $dsum['期間中に実行されたSQLの種類'] -like '5 種類（新規 1 / 増加 3 / リセット後の累計 1）*' -and
+                $dsum['実行回数の合計'] -eq '900 回（期間平均 0.50 回/秒）' -and $dsum['合計実行時間'] -eq '17,070.00 ms' -and $top1.C -like '1. INSERT INTO*' -and [double]$top1.F -eq 8000) "[$eng] Comparison adds 09_SQL別実行時間の変化 with the period totals and the slowest statements"
+        }
+
+        # Excel opens the OpenXML comparison workbook (its workbook relationships use the package namespace).
+        $xlDg = $null; $xlDgPid = 0
+        try {
+            $xlDg = New-Object -ComObject Excel.Application
+            try { $xlDgPid = [AuroraAnalyzer.ComHelper]::GetWindowProcessId([int]$xlDg.Hwnd) } catch { $xlDgPid = 0 }
+            $xlDg.Visible = $false; $xlDg.DisplayAlerts = $false
+            $wbDg = $xlDg.Workbooks.Open((Join-Path $workDir 'digest_diff_OpenXml.xlsx'), 0, $true)
+            $dgOpenedSheets = $wbDg.Worksheets.Count
+            $wbDg.Close($false)
+            Assert-True ($dgOpenedSheets -eq 9) "Real Excel COM opens the OpenXML comparison workbook (Sheets=$dgOpenedSheets)"
+            $xlDg.Quit()
+        }
+        catch { Assert-True $false "Real Excel COM opens the OpenXML comparison workbook ($($_.Exception.Message))" }
+        finally {
+            if ($null -ne $xlDg) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlDg) } catch {} }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            if ($xlDgPid -gt 0) { try { $p = [Diagnostics.Process]::GetProcessById($xlDgPid); if (-not $p.HasExited -and -not $p.WaitForExit(1000)) { $p.Kill() } } catch {} }
+        }
+
+        # A workbook without digests on one side: no SQL sheet (older reports and unchecked runs stay comparable).
+        $plainCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks((Join-Path $workDir 'perf_off.xlsx'), $dgFiles['after_OpenXml'])
+        Assert-True ($null -eq $plainCmp.StatementDigests) 'Comparing with a workbook that has no digest capture adds no SQL sheet'
+
+        # Different instance: no deltas.
+        $hostB = New-Object AuroraAnalyzer.StatementDigestSnapshot; $hostB.Available = $true; $hostB.ServerHostname = 'ip-a'; $hostB.CapturedAtServer = '2026-12-01 10:00:00'
+        $hostA = New-Object AuroraAnalyzer.StatementDigestSnapshot; $hostA.Available = $true; $hostA.ServerHostname = 'ip-b'; $hostA.CapturedAtServer = '2026-12-01 10:30:00'
+        $hostCmp = [AuroraAnalyzer.StatementDigestComparison]::Compare($hostB, $hostA)
+        Assert-True ($hostCmp.HostDiffers -and -not $hostCmp.Comparable -and $hostCmp.Items.Count -eq 0) 'Digests from different instances are not subtracted'
+
+        # Missing privilege / performance_schema OFF: the run continues and the sheet says why.
+        $dgMock.DigestDenied = $true
+        $deniedPath = Join-Path $workDir 'digest_denied.xlsx'
+        $deniedLogs = New-Object System.Collections.Generic.List[string]
+        $denied = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $dgCfg -ExcelOutputPath $deniedPath -Engine OpenXml -RdsProxyPerformance -LogCallback { param($m, $p) $deniedLogs.Add([string]$m) }.GetNewClosure()
+        $deniedRows = @(Get-SheetRows $deniedPath $digestSheetName)
+        Assert-True (-not $denied.Analysis.StatementDigests.End.Available -and $denied.Analysis.StatementDigests.End.Status -match '1142' -and
+            @($deniedRows | Where-Object { $_.B -eq 'performance_schema' -and $_.C -like '要注意: 取得できません*' }).Count -eq 1 -and @($deniedLogs | Where-Object { $_ -like 'performance_schema SQL統計*取得できません*' }).Count -eq 2) 'A denied performance_schema read is reported on the sheet and does not stop the run'
+        $dgMock.DigestDenied = $false
+        $dgMock.PerformanceSchemaEnabled = '0'
+        $dgMock.ClearExecutedSqls()
+        $offPs = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $dgCfg -ExcelOutputPath (Join-Path $workDir 'digest_psoff.xlsx') -Engine OpenXml -RdsProxyPerformance -LogCallback { param($m, $p) }
+        Assert-True (-not $offPs.Analysis.StatementDigests.End.Available -and $offPs.Analysis.StatementDigests.End.Status -like 'performance_schema が無効*' -and @($dgMock.GetExecutedSqls() -match 'events_statements_summary_by_digest').Count -eq 0) 'With performance_schema OFF the digest table is not read and the sheet says it is disabled'
+    }
+    finally { $dgMock.Dispose() }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
     Write-Host "VERIFICATION SUMMARY: PASS = $passCount, FAIL = $failCount" -ForegroundColor $(if ($failCount -eq 0) { 'Green' } else { 'Red' })
