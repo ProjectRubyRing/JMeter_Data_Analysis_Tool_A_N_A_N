@@ -4283,7 +4283,7 @@ namespace AuroraAnalyzer
         public double NullRate;
         public long DistinctCount;
         public bool DistinctCapped;
-        internal bool SawDuplicateBeforeCap;
+        public bool SawDuplicateBeforeCap;
         public double CardinalityRate;
         public string SelectivityRating;
         public bool IsCandidatePk;
@@ -4343,7 +4343,7 @@ namespace AuroraAnalyzer
         public bool IsBinary;
         // Key-named column beyond the distinct cap with no NULL and no repeat seen before the cap.
         // Uniqueness is not asserted; it only allows a name-based relationship without counts.
-        internal bool LikelyUniqueBeyondCap;
+        public bool LikelyUniqueBeyondCap;
         public string SkewRisk;
         public bool IsCategorical;
         public List<ValueShareItem> TopValues;
@@ -4642,26 +4642,28 @@ namespace AuroraAnalyzer
             return s;
         }
 
-        internal void Add(string key)
+        // True when this exact key was already in the summary (a confirmed repeat, not an estimate).
+        internal bool Add(string key)
         {
             int p;
             if (_pos.TryGetValue(key, out p))
             {
                 _counts[p]++;
                 SiftDown(p);
-                return;
+                return true;
             }
             if (_size < _capacity)
             {
                 Place(_size, key, 1L, 0L);
                 _size++;
                 SiftUp(_size - 1);
-                return;
+                return false;
             }
             long floor = _counts[0];
             _pos.Remove(_keys[0]);
             Place(0, key, floor + 1L, floor);
             SiftDown(0);
+            return false;
         }
 
         // Largest estimated counts first, ties by ordinal key.
@@ -4956,7 +4958,8 @@ namespace AuroraAnalyzer
             }
             if (_heavy != null)
             {
-                _heavy.Add(fkey);
+                // A hit after the cap is a real repeat of that key, even though other counts are approximate.
+                if (_heavy.Add(fkey)) SawDuplicateBeforeCap = true;
             }
             else
             {
@@ -4975,7 +4978,7 @@ namespace AuroraAnalyzer
                     DistinctCapped = true;
                     _heavy = SpaceSavingSummary.FromFrequencies(Freq, HEAVY_HITTER_CAPACITY);
                     Freq = new Dictionary<string, long>(1, StringComparer.Ordinal);
-                    _heavy.Add(fkey);
+                    if (_heavy.Add(fkey)) SawDuplicateBeforeCap = true;
                 }
             }
 
@@ -6398,13 +6401,16 @@ namespace AuroraAnalyzer
             return name.Length > 2 && name.EndsWith("Id", StringComparison.Ordinal);
         }
 
-        // 実測の最古〜最新。1日未満を1日に切り上げない。
+        // 実測の最古〜最新。1日未満を1日に切り上げない。1分未満は秒にし、0.0分と表示しない。
         public static string FormatObservedSpan(double days)
         {
             if (double.IsNaN(days) || double.IsInfinity(days) || days < 0) days = 0;
+            if (days == 0) return "0.0分";
             if (days < (1.0 / 24.0))
             {
-                return string.Format(CultureInfo.InvariantCulture, "{0:0.0}分", days * 1440.0);
+                string minutes = string.Format(CultureInfo.InvariantCulture, "{0:0.0}分", days * 1440.0);
+                if (minutes != "0.0分") return minutes;
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0}秒", days * 86400.0);
             }
             if (days < 1.0)
             {
@@ -6684,7 +6690,11 @@ namespace AuroraAnalyzer
         private static void ComputeFrequencyDistribution(ColumnAnalysis ca, ColumnAccumulator acc)
         {
             SpaceSavingSummary heavy = acc.HeavyHitters;
-            List<KeyValuePair<string, long>> top = heavy != null ? heavy.Top(20) : SelectTopFrequencies(acc.Freq, 20);
+            // Categorical columns keep up to 25 distinct values. Top-20 would drop the tail and the
+            // distribution sheet's shares would no longer add up to the column.
+            int freqCount = heavy != null ? int.MaxValue : acc.Freq.Count;
+            int take = (freqCount > 20 && freqCount <= 25) ? freqCount : 20;
+            List<KeyValuePair<string, long>> top = heavy != null ? heavy.Top(take) : SelectTopFrequencies(acc.Freq, take);
 
             double cum = 0.0;
             for (int i = 0; i < top.Count; i++)
@@ -6770,6 +6780,12 @@ namespace AuroraAnalyzer
             ca.NumMax = acc.NumMax;
             ca.NumMean = acc.NumMean;
             ca.NumSum = (exact && acc.DecSumValid) ? (double)acc.DecSum : acc.NumSum + acc.NumSumComp;
+            // Welford's mean follows the double of each value. The decimal sum divided by the count
+            // is the mean of the original decimal text (1500.5 stays 1500.5).
+            if (exact && acc.DecSumValid && acc.NumCount > 0)
+            {
+                ca.NumMean = (double)(acc.DecSum / acc.NumCount);
+            }
             if (exact)
             {
                 ca.NumMinText = acc.DecMin.ToString(CultureInfo.InvariantCulture);
@@ -6818,7 +6834,16 @@ namespace AuroraAnalyzer
                 if (v < lowFence || v > highFence) outCnt++;
             }
             ca.OutlierRate = (double)outCnt / acc.NumSample.Count;
-            ca.OutlierCount = (long)Math.Round(ca.OutlierRate * acc.NumCount);
+            // The sample is the whole column here, so the count is the tally. Rounding rate * N
+            // can land one away from that tally when the division does not come back exactly.
+            if (!ca.NumericPercentilesSampled)
+            {
+                ca.OutlierCount = outCnt;
+            }
+            else
+            {
+                ca.OutlierCount = (long)Math.Round(ca.OutlierRate * acc.NumCount, MidpointRounding.AwayFromZero);
+            }
             // The full-data extremes are exact. A spike outside the sample still counts as an outlier.
             long extremes = (ca.NumMin < lowFence ? 1L : 0L) + (ca.NumMax > highFence ? 1L : 0L);
             if (ca.NumericPercentilesSampled && ca.OutlierCount < extremes)
@@ -6848,15 +6873,26 @@ namespace AuroraAnalyzer
                     if (b >= bins) b = bins - 1;
                     counts[b]++;
                 }
-                double scale = (double)acc.NumCount / acc.NumSample.Count;
+                // Largest-remainder apportionment in decimal, so the bins sum to NumCount.
+                // A double scale can push a bin across an integer and the bins then overshoot.
+                long sampleCount = acc.NumSample.Count;
                 long[] est = new long[bins];
-                double[] remainder = new double[bins];
+                decimal[] remainder = new decimal[bins];
                 long assigned = 0;
                 for (int b = 0; b < bins; b++)
                 {
-                    double exactCount = counts[b] * scale;
-                    est[b] = (long)Math.Floor(exactCount);
-                    remainder[b] = exactCount - est[b];
+                    if (sampleCount == acc.NumCount)
+                    {
+                        est[b] = counts[b];
+                    }
+                    else
+                    {
+                        decimal numer = (decimal)counts[b] * (decimal)acc.NumCount;
+                        decimal denom = sampleCount;
+                        decimal quot = decimal.Truncate(numer / denom);
+                        est[b] = (long)quot;
+                        remainder[b] = numer - (quot * denom);
+                    }
                     assigned += est[b];
                 }
                 long deficit = acc.NumCount - assigned;
@@ -6868,7 +6904,7 @@ namespace AuroraAnalyzer
                         if (remainder[b] > remainder[best]) best = b;
                     }
                     est[best]++;
-                    remainder[best] = -1.0;
+                    remainder[best] = -1m;
                     deficit--;
                 }
                 string labelFmt = HistogramLabelFormat(step);
@@ -8048,7 +8084,7 @@ namespace AuroraAnalyzer
             result.AuroraInsights.Add(
                 "【指標の読み方】全体セルNULL率は、空欄・\\N・文字列NULL・(null) を欠損として全セル数で割った値です。カードがバーガンディになるのは30%以上のときで、これは画面上の注意表示であり統計的な有意差ではありません（列ごとの高NULL率警告は50%以上で、別の基準です）。推定InnoDB（行バイト概算）は (行バイト合計 + 行数×27) × 1.35 を16KBページへ切り上げた値で、セカンダリインデックスを含みません。推定ACU目安は、推定InnoDB容量(GB)を1.5で割り、0.5 ACU単位で切り上げたBuffer Pool換算です（下限0.5）。実測のACUやCPU使用率ではありません。偏り高リスクは、有効データ20件以上かつ値の種類が3以上で、最頻値の占有率が50%以上、ジニ係数が0.70以上、または占有率20%以上かつ占有率×種類数が10倍以上のときです。2種類だけの列は最頻値が95%以上のときだけ要注意にします。");
             result.AuroraInsights.Add(string.Format(CultureInfo.InvariantCulture,
-                "【算出条件と限界】パーセンタイルと外れ値率は5万件以下では全件、それを超えると無作為抽出5万件からの推定です。今回の抽出推定は {0} 列です。外れ値はTukey法（第1四分位−1.5×四分位範囲から第3四分位+1.5×四分位範囲）です。四分位範囲が0のときは、中央値から max(1, |中央値|) を超える値だけを外れ値とし、0と1の差だけでは外れ値にしません。抽出外の最小値・最大値がフェンス外なら外れ値率を0%にしません。±2^53を超える整数を含む列はパーセンタイルと外れ値率を未算出とします（今回 {3} 列。最小・最大・合計は10進で正確です）。日時の期間は最古と最新の実時間差で、1日未満を1日にしません。時間帯の件数は時刻を持つ行だけです。出現日あたり平均は、日付として解釈できた行をデータがあった日数で割った値であり、期間日数で割った値ではありません。値の種類が20万を超えた列はジニ係数・エントロピーを出さず、ユニーク数は20万以上（打切り）、最頻値は上位1,024件の近似です（今回 {1} 列）。2万件を超える列のP95長は2万件抽出の推定です（今回 {2} 列）。1:Nの平均ファンアウトは、子に出現した親キーの平均です。",
+                "【算出条件と限界】パーセンタイルと外れ値率は5万件以下では全件、それを超えると無作為抽出5万件からの推定です。今回の抽出推定は {0} 列です。外れ値はTukey法（第1四分位−1.5×四分位範囲から第3四分位+1.5×四分位範囲）です。四分位範囲が0のときは、中央値から max(1, |中央値|) を超える値だけを外れ値とし、0と1の差だけでは外れ値にしません。抽出外の最小値・最大値がフェンス外なら外れ値率を0%にしません。±2^53を超える整数を含む列はパーセンタイルと外れ値率を未算出とします（今回 {3} 列。最小・最大・合計は10進で正確です）。日時の期間は最古と最新の実時間差で、1日未満を1日にしません。1分未満は秒で示します。時間帯の件数は時刻を持つ行だけです。出現日あたり平均は、日付として解釈できた行をデータがあった日数で割った値であり、期間日数で割った値ではありません。値の種類が20万を超えた列はジニ係数・エントロピーを出さず、ユニーク数は20万以上（打切り）、最頻値は上位1,024件の近似です（今回 {1} 列）。2万件を超える列のP95長は2万件抽出の推定です（今回 {2} 列）。1:Nの平均ファンアウトは、子に出現した親キーの平均です。",
                 sampledNumericCols, cappedFreqCols, sampledByteCols, precisionLimitedCols));
         }
 

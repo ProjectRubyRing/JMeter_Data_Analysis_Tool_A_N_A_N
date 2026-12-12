@@ -3088,6 +3088,50 @@ namespace AuroraTestMock
     $expectTop1 = ($ascCounts[-1]) / 3000.0
     Assert-True (-not $cGrp.FrequencyCapped -and $cGrp.DistinctCount -eq $grpCounts.Count -and [Math]::Abs($cGrp.GiniCoefficient - $expectGini) -lt 1e-9 -and [Math]::Abs($cGrp.Top1Share - $expectTop1) -lt 1e-12) "03-#1 Below the distinct cap, Gini and Top1 equal the exact-dictionary values (gini=$($cGrp.GiniCoefficient) expected=$expectGini)"
 
+    # Decimal mean, exact outlier tally, full category shares, sub-minute span, histogram apportionment.
+    $numDir = Join-Path $revDir 'numeric_edges'
+    $meanRows = New-Object System.Collections.Generic.List[string]
+    $meanRows.Add('id,seq,cats,span')
+    for ($i = 1; $i -le 42; $i++) {
+        $cat = 'C{0:00}' -f ((($i - 1) % 21) + 1)
+        $when = if ($i -eq 1) { '2026-06-01 10:00:00' } else { '2026-06-01 10:00:01' }
+        $meanRows.Add("$i,$i,$cat,$when")
+    }
+    Write-RevCsv $numDir 'edges.csv' $meanRows
+    $histRows = New-Object System.Collections.Generic.List[string]
+    $histRows.Add('n')
+    for ($i = 1; $i -le 50000; $i++) { $histRows.Add('0') }
+    for ($i = 1; $i -le 4000; $i++) { $histRows.Add('1') }
+    $histRows.Add('100000')
+    Write-RevCsv $numDir 'hist_sample.csv' $histRows
+    $numAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($numDir)
+    $cSeq = @(@($numAn.Tables | Where-Object { $_.TableName -eq 'edges' })[0].Columns | Where-Object { $_.ColumnName -eq 'seq' })[0]
+    $cCats = @(@($numAn.Tables | Where-Object { $_.TableName -eq 'edges' })[0].Columns | Where-Object { $_.ColumnName -eq 'cats' })[0]
+    $cSpan = @(@($numAn.Tables | Where-Object { $_.TableName -eq 'edges' })[0].Columns | Where-Object { $_.ColumnName -eq 'span' })[0]
+    $cHist = @(@($numAn.Tables | Where-Object { $_.TableName -eq 'hist_sample' })[0].Columns | Where-Object { $_.ColumnName -eq 'n' })[0]
+    $seqMeanExact = [double]([decimal]$cSeq.NumSumText / [decimal]$cSeq.NonNullCount)
+    $catCountSum = 0L
+    foreach ($tv in $cCats.TopValues) { $catCountSum += [long]$tv.Count }
+    $histCountSum = 0L
+    foreach ($bin in $cHist.Histogram) { $histCountSum += [long]$bin.Count }
+    $spanLabel = [AuroraAnalyzer.CsvAnalysisEngine]::FormatObservedSpan($cSpan.DateSpanDays)
+    Assert-True ($cSeq.NumSumText -eq '903' -and $cSeq.NumMean -eq $seqMeanExact -and $cSeq.NumMean -eq 21.5) "Decimal sum/count is the reported mean (sum=$($cSeq.NumSumText), mean=$($cSeq.NumMean))"
+    Assert-True ($cCats.IsCategorical -and $cCats.TopValues.Count -eq 21 -and $catCountSum -eq $cCats.NonNullCount -and [Math]::Abs($cCats.TopValues[$cCats.TopValues.Count - 1].CumulativeShare - 1.0) -lt 1e-9) "A 21-value category keeps every value and its shares reach 100% (values=$($cCats.TopValues.Count), counts=$catCountSum)"
+    Assert-True ($spanLabel -eq '1.0秒' -and $cSpan.DetailStatsSummary -match '1\.0秒') "A 1 second span is shown in seconds ($spanLabel)"
+    Assert-True ($cHist.Histogram.Count -eq 10 -and $cHist.NumericPercentilesSampled -and $histCountSum -eq $cHist.NonNullCount) "Sampled histogram bins sum to the numeric row count ($histCountSum == $($cHist.NonNullCount))"
+
+    # A repeat seen only after the distinct cap is still a confirmed duplicate.
+    $dupDir = Join-Path $revDir 'cap_repeat'
+    $dupRows = New-Object System.Collections.Generic.List[string]
+    $dupRows.Add('id,code')
+    for ($i = 1; $i -le 200000; $i++) { $dupRows.Add("$i,k$i") }
+    $dupRows.Add('200001,DUP')
+    $dupRows.Add('200002,DUP')
+    Write-RevCsv $dupDir 'cap_repeat.csv' $dupRows
+    $dupAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($dupDir)
+    $cDup = @(@($dupAn.Tables | Where-Object { $_.TableName -eq 'cap_repeat' })[0].Columns | Where-Object { $_.ColumnName -eq 'code' })[0]
+    Assert-True ($cDup.DistinctCapped -and $cDup.SawDuplicateBeforeCap -and -not $cDup.LikelyUniqueBeyondCap) "A value repeated after the distinct cap is not treated as unseen (capped=$($cDup.DistinctCapped), duplicate=$($cDup.SawDuplicateBeforeCap), likelyUnique=$($cDup.LikelyUniqueBeyondCap))"
+
     # ---- 11.2 Distinct cap: selectivity, capped comparison, FK beyond the map limit (01: #2 #3 #15) ----
     $capB = Join-Path $revDir 'cap_before'
     $capA = Join-Path $revDir 'cap_after'
@@ -3820,8 +3864,9 @@ namespace AuroraTestMock
     finally { $rich2.Dispose() }
 
     # ---- 11.10 Refactoring equivalence (02-#6): the split FinalizeColumn reproduces the pre-split engine ----
-    # Golden lines were produced by the engine before FinalizeColumn was split, on this fixture (which none of the
-    # behaviour fixes touch). The 10-bin histogram is the one intended change and is not part of the lines.
+    # Golden lines were produced by the engine before FinalizeColumn was split, on this fixture.
+    # Numeric means are the later correction: decimal sum divided by the count, not the drifted Welford mean.
+    # The 10-bin histogram is not part of the lines.
     $eqDir = Join-Path $revDir 'equivalence'
     New-Item -ItemType Directory -Path $eqDir -Force | Out-Null
     $eqUsers = New-Object System.Collections.Generic.List[string]
@@ -3873,14 +3918,14 @@ namespace AuroraTestMock
     $eqGolden = @'
 T|order_items|rows=6000|bytes=170100|inno=409600|pages=25|minRow=17|avgRow=22.344666666666665|maxRow=23|nullRate=0|card=0.35163333333333335|role=中間・関連テーブル|pks=item_id
 C|order_items.item_id|整数 (Integer)|6000|6000|0|6000|1|True|PK/UK候補|1|3.8155|4|4|1|4|1|1|0.00016666666666666666|0.0005|0.00083333333333333328|0|1.0000000000000508|正常|False|1|6000|3000.5|3000.5|1500.75|4500.25|5700.05|5940.01|1732.1951391226105|18003000|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
-C|order_items.order_id|整数 (Integer)|6000|6000|0|3000|0.5|False|FK候補|1|3.631|4|4|1|4|1|2|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.4999999999975|1500.5|750.75|2250.25|2850.05|2970.01|866.09753347390517|9003000|0|0|0|0|-|-|0|0||0|1=2;10=2;100=2;1000=2;1001=2;1002=2;1003=2;1004=2;1005=2;1006=2;1007=2;1008=2;1009=2;101=2;1010=2;1011=2;1012=2;1013=2;1014=2;1015=2
+C|order_items.order_id|整数 (Integer)|6000|6000|0|3000|0.5|False|FK候補|1|3.631|4|4|1|4|1|2|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.05|2970.01|866.09753347390517|9003000|0|0|0|0|-|-|0|0||0|1=2;10=2;100=2;1000=2;1001=2;1002=2;1003=2;1004=2;1005=2;1006=2;1007=2;1008=2;1009=2;101=2;1010=2;1011=2;1012=2;1013=2;1014=2;1015=2
 C|order_items.sku|文字列 (VARCHAR)|6000|6000|0|640|0.10666666666666667|False|一般|8|8|8|8|8|8|SKU-0022|10|0.0016666666666666668|0.005|0.0083333333333333332|0.025000000000000133|0.99979536976633265|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|SKU-0022=10;SKU-0023=10;SKU-0024=10;SKU-0025=10;SKU-0026=10;SKU-0027=10;SKU-0028=10;SKU-0029=10;SKU-0030=10;SKU-0031=10;SKU-0032=10;SKU-0033=10;SKU-0055=10;SKU-0056=10;SKU-0057=10;SKU-0058=10;SKU-0059=10;SKU-0060=10;SKU-0061=10;SKU-0062=10
-C|order_items.qty|整数 (Integer)|6000|6000|0|9|0.0015|False|カテゴリ区分|1|1|1|1|1|1|2|667|0.11116666666666666|0.3335|0.55583333333333329|0.00033333333333329662|0.99999988620111924|正常|True|1|9|4.9995000000000012|5|3|7|9|9|2.5815261241214662|29997|0|0|0|0|-|-|0|0||0|2=667;3=667;4=667;5=667;6=667;7=667;1=666;8=666;9=666
-C|order_items.price|小数 (Decimal/Float)|6000|6000|0|900|0.15|False|一般|5|5.8981666666666666|6|6|5|6|11.17|7|0.0011666666666666668|0.0035000000000000005|0.0058333333333333336|0.033333333333333437|0.99962587290065952|正常|False|10|909.83|458.9450000000005|458.16|234.08|683.41|864.18|899.14170000000024|259.84305082140747|2753670|0|0|0|0|-|-|0|0||0|11.17=7;116.02=7;117.19=7;118.36=7;119.53=7;12.34=7;120.70=7;121.87=7;122.04=7;123.21=7;124.38=7;125.55=7;126.72=7;127.89=7;128.06=7;129.23=7;13.51=7;130.40=7;131.57=7;132.74=7
+C|order_items.qty|整数 (Integer)|6000|6000|0|9|0.0015|False|カテゴリ区分|1|1|1|1|1|1|2|667|0.11116666666666666|0.3335|0.55583333333333329|0.00033333333333329662|0.99999988620111924|正常|True|1|9|4.9995|5|3|7|9|9|2.5815261241214662|29997|0|0|0|0|-|-|0|0||0|2=667;3=667;4=667;5=667;6=667;7=667;1=666;8=666;9=666
+C|order_items.price|小数 (Decimal/Float)|6000|6000|0|900|0.15|False|一般|5|5.8981666666666666|6|6|5|6|11.17|7|0.0011666666666666668|0.0035000000000000005|0.0058333333333333336|0.033333333333333437|0.99962587290065952|正常|False|10|909.83|458.945|458.16|234.08|683.41|864.18|899.14170000000024|259.84305082140747|2753670|0|0|0|0|-|-|0|0||0|11.17=7;116.02=7;117.19=7;118.36=7;119.53=7;12.34=7;120.70=7;121.87=7;122.04=7;123.21=7;124.38=7;125.55=7;126.72=7;127.89=7;128.06=7;129.23=7;13.51=7;130.40=7;131.57=7;132.74=7
 T|orders|rows=3000|bytes=142231|inno=278528|pages=17|minRow=32|avgRow=40.394333333333336|maxRow=44|nullRate=0.0185|card=0.44035251843519552|role=中間・関連テーブル|pks=order_id
 C|orders.order_id|整数 (Integer)|3000|3000|0|3000|1|True|PK/UK候補|1|3.631|4|4|1|4|1|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.0499999999997|2970.0099999999998|866.16972932560975|4501500|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
-C|orders.user_id|整数 (Integer)|3000|3000|0|844|0.28133333333333332|False|FK候補|1|2.9013333333333335|3|5|1|5|10|4|0.0013333333333333333|0.004|0.0066666666666666662|0.096606635071089908|0.99495889790712289|正常|False|2|12000|602.54666666666458|408|203.75|613|776.04999999999973|10500.499999999989|1441.3090988617632|1807640|0|0|0.02|60|-|-|0|0||0|10=4;100=4;102=4;103=4;104=4;105=4;106=4;108=4;109=4;11=4;110=4;111=4;112=4;115=4;116=4;117=4;118=4;12=4;121=4;122=4
-C|orders.amount|整数 (Integer)|3000|3000|0|3000|1|False|一般|2|4.769333333333333|5|5|2|5|-102|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|-283|49686|24692.833333333285|24684.5|12193.75|37192.25|47200.7|49174.17|14436.888517113872|74078500|0|0.006|0|0|-|-|0|0||0|-102=1;-116=1;-133=1;-150=1;-167=1;-184=1;-20=1;-201=1;-215=1;-232=1;-249=1;-266=1;-283=1;-3=1;-34=1;-51=1;-68=1;-85=1;10009=1;1001=1
+C|orders.user_id|整数 (Integer)|3000|3000|0|844|0.28133333333333332|False|FK候補|1|2.9013333333333335|3|5|1|5|10|4|0.0013333333333333333|0.004|0.0066666666666666662|0.096606635071089908|0.99495889790712289|正常|False|2|12000|602.54666666666662|408|203.75|613|776.04999999999973|10500.499999999989|1441.3090988617632|1807640|0|0|0.02|60|-|-|0|0||0|10=4;100=4;102=4;103=4;104=4;105=4;106=4;108=4;109=4;11=4;110=4;111=4;112=4;115=4;116=4;117=4;118=4;12=4;121=4;122=4
+C|orders.amount|整数 (Integer)|3000|3000|0|3000|1|False|一般|2|4.769333333333333|5|5|2|5|-102|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|-283|49686|24692.833333333332|24684.5|12193.75|37192.25|47200.7|49174.17|14436.888517113872|74078500|0|0.006|0|0|-|-|0|0||0|-102=1;-116=1;-133=1;-150=1;-167=1;-184=1;-20=1;-201=1;-215=1;-232=1;-249=1;-266=1;-283=1;-3=1;-34=1;-51=1;-68=1;-85=1;10009=1;1001=1
 C|orders.status|文字列 (VARCHAR)|3000|3000|0|5|0.0016666666666666668|False|カテゴリ区分|4|7|9|9|4|9|CANCELLED|600|0.2|0.60000000000000009|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|CANCELLED=600;PAID=600;PENDING=600;REFUNDED=600;SHIPPED=600
 C|orders.ordered_at|日時 (DateTime)|3000|3000|0|840|0.28|False|日時軸|19|19|19|19|19|19|2026-01-01 00:36:00|4|0.0013333333333333333|0.004|0.0066666666666666662|0.0685714285714285|0.99855004359145461|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:00:00|2026-12-28T17:59:00|361.74930555555557|35.714285714285715|2026-02-02|36|2026-01-01 00:36:00=4;2026-01-01 00:48:00=4;2026-01-01 12:00:00=4;2026-01-01 12:12:00=4;2026-01-01 12:24:00=4;2026-01-05 00:00:00=4;2026-01-05 00:12:00=4;2026-01-05 00:24:00=4;2026-01-05 12:00:00=4;2026-01-05 12:36:00=4;2026-01-05 12:48:00=4;2026-01-09 00:00:00=4;2026-01-09 00:36:00=4;2026-01-09 00:48:00=4;2026-01-09 12:12:00=4;2026-01-09 12:24:00=4;2026-01-09 12:36:00=4;2026-01-13 00:12:00=4;2026-01-13 00:24:00=4;2026-01-13 00:36:00=4
 C|orders.note|文字列 (VARCHAR)|3000|2667|333|211|0.0791151106111736|False|一般|2|3.4788151481064866|4|4|2|4|n10|14|0.0052493438320209973|0.015748031496062992|0.026246719160104987|0.024629622718961075|0.99978328124432425|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|n10=14;n105=14;n115=14;n136=14;n146=14;n163=14;n173=14;n20=14;n204=14;n30=14;n47=14;n51=14;n68=14;n78=14;n88=14;n0=13;n100=13;n102=13;n104=13;n109=13
@@ -3888,7 +3933,7 @@ T|users|rows=800|bytes=41535|inno=81920|pages=5|minRow=37|avgRow=44.86625|maxRow
 C|users.user_id|整数 (Integer)|800|800|0|800|1|True|PK/UK候補|1|2.865|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|800|400.5|400.5|200.75|600.25|760.05|792.01|231.08440016582685|320400|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;101=1;102=1;103=1;104=1;105=1;106=1;107=1;108=1;109=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1
 C|users.name|文字列 (VARCHAR)|800|800|0|800|1|False|一般|6|7.865|8|8|6|8|user_1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|user_1=1;user_10=1;user_100=1;user_101=1;user_102=1;user_103=1;user_104=1;user_105=1;user_106=1;user_107=1;user_108=1;user_109=1;user_11=1;user_110=1;user_111=1;user_112=1;user_113=1;user_114=1;user_115=1;user_116=1
 C|users.plan|文字列 (VARCHAR)|800|800|0|4|0.005|False|カテゴリ区分|3|6.25|10|10|3|10|ENTERPRISE|200|0.25|0.75|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|ENTERPRISE=200;FREE=200;PRO=200;STANDARD=200
-C|users.score|整数 (Integer)|800|800|0|800|1|False|一般|1|2.885|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|996|492.85625000000005|491.5|242.75|741.25|941.05|981.01|286.90571045956096|394285|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;102=1;104=1;106=1;108=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1;117=1;118=1;119=1;12=1;120=1
+C|users.score|整数 (Integer)|800|800|0|800|1|False|一般|1|2.885|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|996|492.85625|491.5|242.75|741.25|941.05|981.01|286.90571045956096|394285|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;102=1;104=1;106=1;108=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1;117=1;118=1;119=1;12=1;120=1
 C|users.signup_at|日時 (DateTime)|800|800|0|800|1|False|日時軸|19|19|19|19|19|19|2026-01-01 00:12:00|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:12:00|2026-12-28T23:59:00|361.99097222222218|9.5238095238095237|2026-02-02|10|2026-01-01 00:12:00=1;2026-01-01 00:24:00=1;2026-01-01 00:36:00=1;2026-01-01 00:48:00=1;2026-01-01 12:00:00=1;2026-01-01 12:12:00=1;2026-01-01 12:24:00=1;2026-01-01 12:36:00=1;2026-01-01 12:48:00=1;2026-01-05 00:00:00=1;2026-01-05 00:12:00=1;2026-01-05 00:24:00=1;2026-01-05 00:36:00=1;2026-01-05 12:00:00=1;2026-01-05 12:12:00=1;2026-01-05 12:24:00=1;2026-01-05 12:36:00=1;2026-01-05 12:48:00=1;2026-01-09 00:00:00=1;2026-01-09 00:12:00=1
 C|users.region|文字列 (VARCHAR)|800|800|0|6|0.0075|False|カテゴリ区分|5|6.00125|7|7|5|7|sapporo|134|0.1675|0.50125|0.83375|0.0016666666666664831|0.99999651470453688|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|sapporo=134;sendai=134;fukuoka=133;nagoya=133;osaka=133;tokyo=133
 R|orders.order_id->order_items.order_id|parents=3000|child=6000|match=1|orphans=0|avg=2|p95=2|max=2
