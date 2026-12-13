@@ -6,7 +6,7 @@ rem  Aurora Serverless v2 (MySQL 8.4.7) A5:SQL Mk-2 Bulk CSV Export &
 rem  Performance Testing Data Analysis Tool Launcher
 rem  Windows 11 / PowerShell 5.1 (STA Mode)
 rem ============================================================================
-rem  Arguments are read from this cmd.exe process command line inside PowerShell.
+rem  Pass the original cmd.exe command line to PowerShell via the environment.
 rem  They are not written back with %*, so %name% is not expanded a second time.
 rem  Prefer AURORA_DB_PASSWORD / AURORA_SSH_PASSPHRASE so secrets are not on the
 rem  process command line. &, |, <, >, ^ and quotes can still be interpreted by
@@ -55,6 +55,12 @@ goto :collect_fb_loop
 
 :run_ps_replay
 set "AURORA_LAUNCHER_FB_COUNT=%_FB_IDX%"
+rem Read cmd's original command line even when CIM process queries are unavailable.
+rem Delayed expansion here prevents the contents from being parsed as commands.
+set "CMDCMDLINE="
+setlocal EnableDelayedExpansion
+set "AURORA_LAUNCHER_COMMAND_LINE=!CMDCMDLINE!"
+setlocal DisableDelayedExpansion
 "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -STA -File "%PS1_FILE%" -ReplayLauncherArgs
 
 :after_ps

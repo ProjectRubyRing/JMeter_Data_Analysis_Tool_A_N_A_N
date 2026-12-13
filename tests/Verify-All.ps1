@@ -2,11 +2,25 @@
 <#
 .SYNOPSIS
     End-to-End Verification Suite for AuroraCsvAnalyzer.ps1 and Run_AuroraCsvAnalyzer.bat
+.PARAMETER PortableOnly
+    Run sections 1-4B without the registry tests.
+.PARAMETER PortableOpenXml
+    Run through section 13 with portable DB profiles and OpenXML, excluding registry and real Excel COM tests.
 #>
-param([switch]$PortableOnly)
+param([switch]$PortableOnly, [switch]$PortableOpenXml)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($PortableOnly -and $PortableOpenXml) { throw 'Specify either -PortableOnly or -PortableOpenXml.' }
+$fullSuite = -not ($PortableOnly -or $PortableOpenXml)
+$reportEngines = @('OpenXml')
+if ($fullSuite) { $reportEngines += 'Com' }
+$primaryEngine = if ($fullSuite) { 'Com' } else { 'OpenXml' }
+$guiEngine = if ($fullSuite) { 'Auto' } else { 'OpenXml' }
+if ($PortableOpenXml) {
+    Write-Host 'Portable OpenXML verification (sections 1-13). Skipping registry and real Excel COM tests.' -ForegroundColor Cyan
+}
 
 $rootDir  = Split-Path -Parent $PSScriptRoot
 $batPath  = Join-Path $rootDir 'Run_AuroraCsvAnalyzer.bat'
@@ -181,6 +195,130 @@ try {
     Assert-True ($oleBurg -eq (0x80 + 0x00 * 256 + 0x20 * 65536)) "ConvertTo-ExcelOleColor('#800020') produces exact BGR ($oleBurg)"
     Assert-True ($oleGray -eq (0x33 + 0x33 * 256 + 0x33 * 65536)) "ConvertTo-ExcelOleColor('#333333') produces exact BGR ($oleGray)"
 
+    Write-Host "`n=== 2B. Numeric precision, report denominators and comparison windows ===" -ForegroundColor Cyan
+    $numericDir = Join-Path $workDir 'numeric'
+    [void][IO.Directory]::CreateDirectory($numericDir)
+    $numericCsv = Join-Path $numericDir 'measure.csv'
+    $numericLines = [string[]]@(
+        'id,edge,amount,tiny,big,scientific,scale,large_sd,small_sd,wide,code',
+        '1,0.0,10000000000000000000000000000,1e-28,9007199254740993,9007199254740993.0,1.5e-28,1e200,1e-200,123456789012345678901234567890.01,-0012',
+        '2,0.3,0.1,0,9007199254740994,9.007199254740993e15,1.5e-28,0,0,0,+0012',
+        '3,1.0,-10000000000000000000000000000,0,9007199254740995,0,1.5e-28,-1e200,-1e-200,0,-0012'
+    )
+    [IO.File]::WriteAllLines($numericCsv, $numericLines)
+    $mixed = @('id,amount,dt,is_ready') + @(1..19 | ForEach-Object { "$_,$_,2026-01-01,1" }) + @('20,invalid,invalid,0')
+    [IO.File]::WriteAllLines((Join-Path $numericDir 'mixed.csv'), [string[]]$mixed)
+    $dayFile = Join-Path $numericDir 'days.csv'
+    $dayLines = @('id,dt') + @(0..29 | ForEach-Object { "$_," + ([datetime]'2026-01-01').AddDays($_).ToString('yyyy-MM-dd') })
+    [IO.File]::WriteAllLines($dayFile, [string[]]$dayLines)
+    [IO.File]::WriteAllLines((Join-Path $numericDir 'limits.csv'), [string[]]@('id,total,spread', '1,1.6e308,-1.6e308', '2,1.6e308,1.6e308'))
+    [IO.File]::WriteAllLines((Join-Path $numericDir 'fences.csv'), [string[]]@('id,edge,rollover',
+        '1,0.1,-2147483648', '2,0.2,-2147483648', '3,0.25,2147483647', '4,0.3,2147483647', '5,0.45,0.01'))
+    $numericAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($numericDir)
+    $values = @{}
+    foreach ($c in @($numericAn.Tables | Where-Object TableName -eq 'measure')[0].Columns) { $values[$c.ColumnName] = $c }
+    $fences = @($numericAn.Tables | Where-Object TableName -eq 'fences')[0].Columns
+    Assert-True ($fences[1].OutlierCount -eq 0 -and $fences[1].NumP25 -eq 0.2 -and $fences[1].NumP75 -eq 0.3) '0.45 lies exactly on the Tukey upper fence and is included'
+    Assert-True ($fences[2].NumSumText -eq '-1.99' -and $fences[2].NumMedian -eq 0.01) 'Rescaling after a sum-of-squares rollover preserves all values'
+    Assert-True ($values.edge.Histogram.Count -eq 10 -and $values.edge.Histogram[2].Count -eq 0 -and
+        $values.edge.Histogram[3].Count -eq 1 -and $values.edge.Histogram[9].Count -eq 1) '0.3 starts the fourth bin of [0,1] and the last bin includes 1'
+    Assert-True ($values.amount.NumSumText -eq '0.1' -and [math]::Abs($values.amount.NumMean - 1.0/30) -lt 1e-16) 'Large opposing values preserve the intervening 0.1 in both sum and mean'
+    Assert-True ([math]::Abs($values.tiny.NumMean * 3e28 - 1) -lt 1e-14 -and $values.scale.NumSumText -eq '0.00000000000000000000000000045') 'A small mean and decimal digits beyond scale 28 are retained'
+    Assert-True ($values.big.NumStdDev -eq 1 -and $values.scientific.NumericPrecisionLimited -and
+        $values.scientific.NumSumText -match '^18014398509481986(\.0+)?$') 'Adjacent integers beyond 2^53 have sample SD 1 and equivalent decimal/exponent forms disable percentiles'
+    Assert-True ($values.wide.NumMaxText -eq '123456789012345678901234567890.01' -and
+        $values.wide.NumSumText -eq $values.wide.NumMaxText) 'Min/max and sum retain wide DECIMAL digits'
+    Assert-True ([math]::Abs($values.large_sd.NumStdDev / 1e200 - 1) -lt 1e-14 -and
+        [math]::Abs($values.small_sd.NumStdDev / 1e-200 - 1) -lt 1e-14) 'Sample SD is finite even if the variance overflows or underflows double'
+    Assert-True (-not $values.code.IsNumeric) 'Signed leading-zero codes stay out of numeric statistics'
+    $mixedCols = @($numericAn.Tables | Where-Object TableName -eq 'mixed')[0].Columns
+    Assert-True ($mixedCols[3].SkewRisk -like '要注意*') 'A two-valued Boolean flag at exactly 95% is skewed'
+    $numericPath = Join-Path $workDir 'numeric.xlsx'
+    Export-AnalysisToOpenXml -Analysis $numericAn -OutputPath $numericPath -DetailedAnalysis
+    $numRows = @(Get-SheetRows $numericPath '05_数値統計・ヒストグラム')
+    $dateRows = @(Get-SheetRows $numericPath '06_時系列分析')
+    $numericSnap = [AuroraAnalyzer.AnalysisComparisonEngine]::LoadAnalysisWorkbook($numericPath)
+    $mixedSnap = $numericSnap.Tables['mixed']
+    $limits = $numericSnap.Tables['limits'].NumericStats
+    Assert-True ($limits['total'].SumText -eq ('32' + '0' * 307) -and $limits['total'].Mean -eq 1.6e308 -and
+        [double]::IsNaN($limits['spread'].StdDev) -and @($numRows | Where-Object { $_.B -eq 'spread' -and $_.M -eq '未算出' }).Count -eq 1) 'An overflowing sum retains its digits and an unrepresentable sample SD is not stored as zero'
+    Assert-True ($mixedSnap.Columns['amount'].NonNullCount -eq 20 -and $mixedSnap.NumericStats['amount'].NonNullCount -eq 19 -and
+        $mixedSnap.DateTimeStats['dt'].NonNullCount -eq 19 -and
+        @($numRows | Where-Object { $_.A -eq 'mixed' -and $_.B -eq 'amount' -and $_.C -eq '19' }).Count -eq 1 -and
+        @($dateRows | Where-Object { $_.A -eq 'mixed' -and $_.B -eq 'dt' -and $_.C -eq '19' }).Count -eq 1) 'Sheets 05/06 and CustomXML use 19 parsed values while the column retains 20 non-null cells'
+    Assert-True (@($numRows | Where-Object { $_.B -eq 'wide' -and $_.L -eq '123456789012345678901234567890.01' }).Count -eq 1) 'Workbook keeps the wide decimal maximum as exact text'
+    $numericLines[1] = $numericLines[1].Replace('890.01', '890.02')
+    [IO.File]::WriteAllLines($numericCsv, $numericLines)
+    $moreDays = @($dayLines[0]) + @(32..30 | ForEach-Object { "$_," + ([datetime]'2026-01-01').AddDays($_).ToString('yyyy-MM-dd') }) + $dayLines[1..30]
+    [IO.File]::WriteAllLines($dayFile, [string[]]$moreDays)
+    $nextAn = [AuroraAnalyzer.CsvAnalysisEngine]::AnalyzeFolder($numericDir)
+    $nextPath = Join-Path $workDir 'numeric_next.xlsx'
+    Export-AnalysisToOpenXml -Analysis $nextAn -OutputPath $nextPath -DetailedAnalysis
+    $nextSnap = [AuroraAnalyzer.AnalysisComparisonEngine]::LoadAnalysisWorkbook($nextPath)
+    $numCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareSnapshots($numericSnap, $nextSnap)
+    Assert-True (@($numCmp.AllColumnComparisons | Where-Object { $_.ColumnName -eq 'wide' -and $_.NumericSumDeltaDisplay -eq '+0.01' }).Count -eq 1) 'The comparison preserves a one-cent change on a wide decimal'
+    $dayDiffs = @($numCmp.TimeSeriesDeltas | Where-Object { $_.Granularity -eq '日別' -and $_.TableColumn -eq 'days.dt' })
+    Assert-True ($dayDiffs.Count -eq 3 -and @($dayDiffs | Where-Object DeltaCount -ne 1).Count -eq 0 -and
+        $nextSnap.Tables['days'].DateTimeStats['dt'].PeakDay -eq '2026-01-01') 'Tied peak days are deterministic and crossing the 31-day window does not fabricate deletions'
+
+    # Revision 3 rounded this sum to zero and selected the first peak in input order.
+    $oldSnap = [AuroraAnalyzer.AnalysisComparisonEngine]::LoadAnalysisWorkbook($numericPath)
+    $oldSnap.EngineRevision = 3
+    $oldSnap.Tables['measure'].NumericStats['amount'].SumText = '0'
+    $oldSnap.Tables['measure'].NumericStats['amount'].Mean = 0
+    $oldSnap.Tables['days'].DateTimeStats['dt'].PeakDay = '2026-01-02'
+    $oldCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareSnapshots($oldSnap, $numericSnap)
+    Assert-True ($oldCmp.ChangedTableCount -eq 0 -and
+        @($oldCmp.AllColumnComparisons | Where-Object { $_.TableName -eq 'measure' -and $_.ColumnName -eq 'amount' -and $_.NumericSumDeltaDisplay -eq '0' }).Count -eq 1) 'With identical contents, a revision change cannot turn rounding or tie-breaking into a data change'
+
+    $dbBefore = [AuroraAnalyzer.AnalysisWorkbookSnapshot]::new()
+    $dbAfter = [AuroraAnalyzer.AnalysisWorkbookSnapshot]::new()
+    foreach ($snap in @($dbBefore, $dbAfter)) {
+        $snap.DbServer = [AuroraAnalyzer.DbServerMetadata]::new()
+        $snap.DbServer.HasStatus = $true
+        $snap.DbServer.StatusCounters['Innodb_buffer_pool_read_requests'] = 1000
+        $snap.DbServer.StatusCounters['Innodb_buffer_pool_reads'] = 100
+    }
+    $dbAfter.DbServer.StatusCounters['Innodb_buffer_pool_read_requests'] = 2000
+    $dbAfter.DbServer.StatusCounters['Innodb_buffer_pool_reads'] = 90
+    $dbCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareSnapshots($dbBefore, $dbAfter)
+    Assert-True (@($dbCmp.ServerMetricComparisons | Where-Object MetricName -like '*ヒット率*').Count -eq 0) 'A decreasing physical read counter cannot imply a 100% buffer pool hit rate'
+    $dbAfter.DbServer.StatusCounters['Innodb_buffer_pool_reads'] = 105
+    $dbCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareSnapshots($dbBefore, $dbAfter)
+    Assert-True (@($dbCmp.ServerMetricComparisons | Where-Object DisplayAfter -eq '99.50%').Count -eq 1) 'Five physical reads per thousand logical reads yield 99.50%'
+
+    $sqlBefore = [AuroraAnalyzer.StatementDigestSnapshot]::new()
+    $sqlAfter = [AuroraAnalyzer.StatementDigestSnapshot]::new()
+    foreach ($snap in @($sqlBefore, $sqlAfter)) {
+        $snap.Available = $true
+        $sqlRow = [AuroraAnalyzer.StatementDigestRow]::new()
+        $sqlRow.Digest = 'example'
+        $sqlRow.CountStar = 10
+        $sqlRow.SumTimerWait = 10000000000
+        $sqlRow.FirstSeen = '2026-01-01 09:00:00.000000'
+        $snap.Rows.Add($sqlRow)
+    }
+    $sqlBefore.CapturedAtServer = '2026-01-01 09:00:00'
+    $sqlAfter.CapturedAtServer = '2026-01-01 09:05:00'
+    $sqlAfter.Rows[0].CountStar = 12
+    $sqlAfter.Rows[0].SumTimerWait = 15000000000
+    $digestDelta = [AuroraAnalyzer.StatementDigestComparison]::Compare($sqlBefore, $sqlAfter)
+    Assert-True ($digestDelta.IncreasedCount -eq 1 -and $digestDelta.Items[0].AvgMs -eq 2.5) 'Equivalent timestamps with different fractional precision do not trigger a SQL reset'
+    $sqlBefore.CapturedAtServer = '2026-01-01 09:00:01'
+    $sqlAfter.Rows[0].SumTimerWait = 4000000000
+    $digestDelta = [AuroraAnalyzer.StatementDigestComparison]::Compare($sqlBefore, $sqlAfter)
+    Assert-True ($digestDelta.ResetCount -eq 1 -and $digestDelta.Items[0].DeltaSumMs -eq 4) 'A decrease in cumulative SQL time is a reset even if the execution count recovered'
+    $reverseDelta = [AuroraAnalyzer.StatementDigestComparison]::Compare($sqlAfter, $sqlBefore)
+    Assert-True (-not $reverseDelta.Comparable -and $reverseDelta.Items.Count -eq 0) 'Reversed SQL measurement windows cannot report executions or resets'
+
+    $sqlBefore.Truncated = $true
+    $sqlBefore.Rows.Clear()
+    $missingDelta = [AuroraAnalyzer.StatementDigestComparison]::Compare($sqlBefore, $sqlAfter)
+    $dbCmp.StatementDigests = $missingDelta
+    $digestData = Get-StatementDigestComparisonSheetData $dbCmp
+    $unknownRow = @($digestData.Sections | Where-Object Key -eq 'all')[0].Rows[0]
+    Assert-True ($unknownRow[3] -eq '差分不明' -and $unknownRow[8] -eq '-') 'An unknown SQL delta cannot yield a period execution rate'
+
     Write-Host "`n=== 3. A5:SQL Mk-2 portable DB list discovery ===" -ForegroundColor Cyan
     $listPath = Join-Path $workDir '接続先 [検証].a5dblist'
     $portableLines = @(
@@ -237,7 +375,7 @@ try {
     }
     finally { $portableForm.Dispose() }
 
-    if (-not $PortableOnly) {
+    if ($fullSuite) {
         Write-Host "`n=== A5:SQL Mk-2 Registry Discovery & SSH/SSL Connection String Parsing ===" -ForegroundColor Cyan
         $dsKey = Join-Path $testRegRoot 'A5M2(x64)\DataSources'
         New-Item -Path $dsKey -Force | Out-Null
@@ -745,7 +883,7 @@ namespace AuroraTestMock
                 $usersCsv = Get-Content -LiteralPath (Join-Path $expDir 'mock_users.csv') -Raw -Encoding UTF8
                 Assert-True ($usersCsv -match '"山田, 太郎"' -and $usersCsv -match '"佐藤 ""花子"""') "Exported CSV properly RFC-4180 quotes Japanese commas & quotes"
             }
-            if ($authMode -eq 'rsa' -and -not $PortableOnly) {
+            if ($authMode -eq 'rsa' -and $fullSuite) {
                 # Full two-stage .bat -> .ps1 ExportAndAnalyze by A5M2 Registered DB Name!
                 $mockRegConn = "__ConnectionType=Internal;ProviderName=MySQL;ServerName=127.0.0.1;Port=$($mock.Port);Database=mockdb;UserName=tester;UseSSL=False;AllowPublicKeyRetrieval=True"
                 New-ItemProperty -Path $dsKey -Name 'Mock_Aurora_84' -Value $mockRegConn -PropertyType String -Force | Out-Null
@@ -1018,12 +1156,14 @@ namespace AuroraTestMock
             $mockResume.DataRepeats = 3
             $cancelButton = $gui.Controls.Find('CancelButton',$true)[0]
             $progressLabel = $gui.Controls.Find('ProgressPercent',$true)[0]
+            # GetNewClosure cannot resolve script-local functions when the suite is invoked with &.
+            $openFolderLock = ${function:Open-ExportFolderLock}
             $timer.Interval = 25
             $timer.Add_Tick({
                 if ($cancelButton.Enabled -and $progressLabel.Text -match 'CSV (?:[5-9]\d)%' -and [IO.File]::Exists((Join-Path $guiDir 'mock_orders.csv.part'))) {
                     $timer.Stop()
                     $guiNotice.Progress = $progressLabel.Text
-                    try { $otherLock = Open-ExportFolderLock $guiDir; $otherLock.Dispose() }
+                    try { $otherLock = & $openFolderLock $guiDir; $otherLock.Dispose() }
                     catch { $guiNotice.LockDenied = $_.Exception.Message -match 'ロック' }
                     $cancelButton.PerformClick()
                 }
@@ -1194,24 +1334,26 @@ namespace AuroraTestMock
     Assert-True (@($an.Warnings | Where-Object { $_.Category -eq '大容量ペイロード' -and $_.TableName -eq 'orders' -and $_.ColumnName -eq 'payload_json' }).Count -ge 1) "Detected Large Payload warning on orders.payload_json"
     Assert-True (@($an.Warnings | Where-Object { $_.Category -eq '全NULLカラム' -and $_.TableName -eq 'audit_logs' -and $_.ColumnName -eq 'legacy_trace_id' }).Count -ge 1) "Detected 100% NULL column warning on audit_logs.legacy_trace_id"
 
-    # Execute TWO-STAGE .bat -> .ps1 invocation (Excel COM: Default 4 sheets & Detailed 9 sheets)
-    $excelBefore = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-    $outCom = Join-Path $workDir 'Aurora_Report_COM.xlsx'
-    $batCmd = "`"$batPath`" -Mode AnalyzeOnly -NoGui -InputFolder `"$csvDir`" -OutputPath `"$outCom`" -ExcelEngine Com"
-    $batOut = cmd.exe /c $batCmd 2>&1
-    $batExit = $LASTEXITCODE
-    Assert-True ($batExit -eq 0 -and (Test-Path -LiteralPath $outCom)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Default 4-sheet) exited 0 and created report ($outCom)"
-    if ($batExit -ne 0) { Write-Host ($batOut -join "`n") -ForegroundColor Red }
+    if ($fullSuite) {
+        # Execute TWO-STAGE .bat -> .ps1 invocation (Excel COM: Default 4 sheets & Detailed 9 sheets)
+        $excelBefore = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $outCom = Join-Path $workDir 'Aurora_Report_COM.xlsx'
+        $batCmd = "`"$batPath`" -Mode AnalyzeOnly -NoGui -InputFolder `"$csvDir`" -OutputPath `"$outCom`" -ExcelEngine Com"
+        $batOut = cmd.exe /c $batCmd 2>&1
+        $batExit = $LASTEXITCODE
+        Assert-True ($batExit -eq 0 -and (Test-Path -LiteralPath $outCom)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Default 4-sheet) exited 0 and created report ($outCom)"
+        if ($batExit -ne 0) { Write-Host ($batOut -join "`n") -ForegroundColor Red }
 
-    $outComDetail = Join-Path $workDir 'Aurora_Report_COM_Detail.xlsx'
-    $batOutDetail = cmd.exe /c "`"$batPath`" -Mode AnalyzeOnly -NoGui -DetailedAnalysis -InputFolder `"$csvDir`" -OutputPath `"$outComDetail`" -ExcelEngine Com" 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outComDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Detailed 9-sheet) exited 0 and created report"
-    if ($LASTEXITCODE -ne 0) { Write-Host ($batOutDetail -join "`n") -ForegroundColor Red }
+        $outComDetail = Join-Path $workDir 'Aurora_Report_COM_Detail.xlsx'
+        $batOutDetail = cmd.exe /c "`"$batPath`" -Mode AnalyzeOnly -NoGui -DetailedAnalysis -InputFolder `"$csvDir`" -OutputPath `"$outComDetail`" -ExcelEngine Com" 2>&1
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outComDetail)) "Two-stage Run_AuroraCsvAnalyzer.bat -> .ps1 (Excel COM Detailed 9-sheet) exited 0 and created report"
+        if ($LASTEXITCODE -ne 0) { Write-Host ($batOutDetail -join "`n") -ForegroundColor Red }
 
-    Start-Sleep -Milliseconds 500
-    $excelAfter = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-    $leakedExcel = @($excelAfter | Where-Object { $excelBefore -notcontains $_ })
-    Assert-True ($leakedExcel.Count -eq 0) "Zero lingering EXCEL.EXE COM processes after generation"
+        Start-Sleep -Milliseconds 500
+        $excelAfter = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $leakedExcel = @($excelAfter | Where-Object { $excelBefore -notcontains $_ })
+        Assert-True ($leakedExcel.Count -eq 0) "Zero lingering EXCEL.EXE COM processes after generation"
+    }
 
     # Also test OpenXML Fallback engine via .bat (Default 4 sheets & Detailed 9 sheets)
     $outXml = Join-Path $workDir 'Aurora_Report_OpenXML.xlsx'
@@ -1233,11 +1375,15 @@ namespace AuroraTestMock
     $allSheets = $coreSheets + $detailOnlySheets + $indexSheetName
 
     $auditTargets = @(
-        @{ Name = 'Excel COM (Default 4-sheet)';      Path = $outCom;       Detailed = $false; MinCharts = 5 },
         @{ Name = 'OpenXML Fallback (Default 4-sheet)'; Path = $outXml;     Detailed = $false; MinCharts = 2 },
-        @{ Name = 'Excel COM (Detailed 9-sheet)';     Path = $outComDetail; Detailed = $true;  MinCharts = 9 },
         @{ Name = 'OpenXML Fallback (Detailed 9-sheet)'; Path = $outXmlDetail; Detailed = $true; MinCharts = 8 }
     )
+    if ($fullSuite) {
+        $auditTargets += @(
+            @{ Name = 'Excel COM (Default 4-sheet)';      Path = $outCom;       Detailed = $false; MinCharts = 5 },
+            @{ Name = 'Excel COM (Detailed 9-sheet)';     Path = $outComDetail; Detailed = $true;  MinCharts = 9 }
+        )
+    }
     foreach ($pair in $auditTargets) {
         $z = [System.IO.Compression.ZipFile]::OpenRead($pair.Path)
         try {
@@ -1296,7 +1442,7 @@ namespace AuroraTestMock
         $notice.Caption = $caption
         $notice.Text = $text
     }.GetNewClosure()
-    $guiForm = New-AnalyzerGuiForm -InitialRegistryRoot $testRegRoot -InitialInputFolder $csvDir -InitialOutputPath $guiReport -ShowMessage $recordNotice
+    $guiForm = New-AnalyzerGuiForm -InitialExcelEngine $guiEngine -InitialRegistryRoot $testRegRoot -InitialInputFolder $csvDir -InitialOutputPath $guiReport -ShowMessage $recordNotice
     try {
         Assert-True ($null -ne $guiForm -and $guiForm.Font.Name -eq 'Meiryo UI') "GUI dialog instantiates cleanly with Meiryo UI font"
         Assert-True ($guiForm.Controls.Count -ge 6) "GUI dialog contains all mode, path, A5M2 DB, progress, and action controls"
@@ -1382,7 +1528,7 @@ namespace AuroraTestMock
             $directNotice.Caption = $caption
             $directNotice.Text = $text
         }.GetNewClosure()
-        $directForm = New-AnalyzerGuiForm -InitialRegistryRoot $testRegRoot -InitialA5DbListPath $guiDirectList -InitialA5DbName '直接検証DB' -InitialOutputPath '' -InitialMode 'DirectAnalyze' -ShowMessage $recordDirectNotice
+        $directForm = New-AnalyzerGuiForm -InitialExcelEngine $guiEngine -InitialRegistryRoot $testRegRoot -InitialA5DbListPath $guiDirectList -InitialA5DbName '直接検証DB' -InitialOutputPath '' -InitialMode 'DirectAnalyze' -ShowMessage $recordDirectNotice
         try {
             $dRadio = $directForm.Controls.Find('DirectAnalyzeMode', $true)[0]
             $dPathGroup = $directForm.Controls | Where-Object Text -like '2. 入力フォルダ*'
@@ -1486,23 +1632,29 @@ namespace AuroraTestMock
     $beforeDetXlsx = Join-Path $workDir 'Before_Analysis_Detail.xlsx'
     $afterDetXlsx  = Join-Path $workDir 'After_Analysis_Detail.xlsx'
 
-    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpBeforeDir -ExcelOutputPath $beforeComXlsx -Engine 'Com'
+    if ($fullSuite) {
+        $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpBeforeDir -ExcelOutputPath $beforeComXlsx -Engine 'Com'
+        $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpAfterDir  -ExcelOutputPath $afterComXlsx  -Engine 'Com'
+    }
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpBeforeDir -ExcelOutputPath $beforeXmlXlsx -Engine 'OpenXml'
-    $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpAfterDir  -ExcelOutputPath $afterComXlsx  -Engine 'Com'
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpAfterDir  -ExcelOutputPath $afterXmlXlsx  -Engine 'OpenXml'
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpBeforeDir -ExcelOutputPath $beforeDetXlsx -Engine 'OpenXml' -DetailedAnalysis
     $null = Invoke-AnalyzerPipeline -RunMode 'AnalyzeOnly' -CsvFolder $cmpAfterDir  -ExcelOutputPath $afterDetXlsx  -Engine 'OpenXml' -DetailedAnalysis
 
-    # 8.7 Cross-engine identity test (Before COM vs Before OpenXML, and Default 4-sheet vs Detailed 9-sheet -> 0 false positives!)
-    $sameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $beforeXmlXlsx)
-    Assert-True ($sameCmp.TotalUniqueTableCount -eq 7 -and $sameCmp.UnchangedTableCount -eq 7 -and $sameCmp.UpdatedSheetCount -eq 0 -and $sameCmp.AddedSheetCount -eq 0 -and $sameCmp.DeletedTableCount -eq 0) "Cross-engine identical comparison (COM vs OpenXML, default 4-sheet) yields 0 false positives (7/7 unchanged)"
-    $crossDetailSameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $beforeDetXlsx)
-    Assert-True ($crossDetailSameCmp.TotalUniqueTableCount -eq 7 -and $crossDetailSameCmp.UnchangedTableCount -eq 7 -and $crossDetailSameCmp.UpdatedSheetCount -eq 0 -and $crossDetailSameCmp.AddedSheetCount -eq 0) "Cross-mode identical comparison (default 4-sheet COM vs detailed 9-sheet OpenXML) yields 0 false positives (7/7 unchanged)"
+    if ($fullSuite) {
+        # 8.7 Cross-engine identity test (Before COM vs Before OpenXML, and Default 4-sheet vs Detailed 9-sheet -> 0 false positives!)
+        $sameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $beforeXmlXlsx)
+        Assert-True ($sameCmp.TotalUniqueTableCount -eq 7 -and $sameCmp.UnchangedTableCount -eq 7 -and $sameCmp.UpdatedSheetCount -eq 0 -and $sameCmp.AddedSheetCount -eq 0 -and $sameCmp.DeletedTableCount -eq 0) "Cross-engine identical comparison (COM vs OpenXML, default 4-sheet) yields 0 false positives (7/7 unchanged)"
+    }
+    $beforeXlsx = if ($fullSuite) { $beforeComXlsx } else { $beforeXmlXlsx }
+    $afterXlsx = if ($fullSuite) { $afterComXlsx } else { $afterXmlXlsx }
+    $crossDetailSameCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeXlsx, $beforeDetXlsx)
+    Assert-True ($crossDetailSameCmp.TotalUniqueTableCount -eq 7 -and $crossDetailSameCmp.UnchangedTableCount -eq 7 -and $crossDetailSameCmp.UpdatedSheetCount -eq 0 -and $crossDetailSameCmp.AddedSheetCount -eq 0) "Cross-mode identical comparison (default 4-sheet $primaryEngine vs detailed 9-sheet OpenXML) yields 0 false positives (7/7 unchanged)"
     $detCmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeDetXlsx, $afterDetXlsx)
     Assert-True ($detCmpRes.TotalUniqueTableCount -eq 8 -and $detCmpRes.UnchangedTables.Count -eq 2 -and $detCmpRes.AddedTables.Count -eq 3 -and $detCmpRes.UpdatedTables.Count -eq 3 -and $detCmpRes.DeletedTables.Count -eq 1) "Detailed 9-sheet Before/After comparison matches exact bucket counts (Unchanged=2, Added=3, Updated=3, Deleted=1)"
 
     # 8.8 Full Before vs After classification accuracy verification
-    $cmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeComXlsx, $afterComXlsx)
+    $cmpRes = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($beforeXlsx, $afterXlsx)
     Assert-True ($cmpRes.TotalUniqueTableCount -eq 8) "Comparison detects exact 8 unique tables (7 before, 7 after)"
     $tProducts = $cmpRes.AllTables | Where-Object { $_.TableName -eq 'm_products' }
     $tEmpty    = $cmpRes.AllTables | Where-Object { $_.TableName -eq 'empty_staging' }
@@ -1532,23 +1684,24 @@ namespace AuroraTestMock
     }
     finally { $badZip.Dispose() }
     $badErr = ''
-    try { $null = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($badXlsx, $afterComXlsx) }
+    try { $null = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($badXlsx, $afterXlsx) }
     catch { $badErr = $_.Exception.Message }
     Assert-True ($badErr -match '02_テーブル一覧') "Invalid analysis workbook produces clear Japanese diagnostic error ($badErr)"
 
     # 8.10 Two-stage .bat -> .ps1 -Mode CompareAnalysis (both COM & OpenXML)
-    $excelBeforeCmp = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-    $diffComOut = Join-Path $workDir 'Diff_Report_COM.xlsx'
     $diffXmlOut = Join-Path $workDir 'Diff_Report_OpenXML.xlsx'
+    if ($fullSuite) {
+        $excelBeforeCmp = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $diffComOut = Join-Path $workDir 'Diff_Report_COM.xlsx'
+        $batCmpCom = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$beforeComXlsx`" -AfterAnalysisPath `"$afterComXlsx`" -OutputPath `"$diffComOut`" -ExcelEngine Com" 2>&1
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $diffComOut)) "Two-stage .bat CompareAnalysis (Excel COM) exited 0 and created comparison report"
+        if ($LASTEXITCODE -ne 0) { Write-Host ($batCmpCom -join "`n") -ForegroundColor Red }
 
-    $batCmpCom = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$beforeComXlsx`" -AfterAnalysisPath `"$afterComXlsx`" -OutputPath `"$diffComOut`" -ExcelEngine Com" 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $diffComOut)) "Two-stage .bat CompareAnalysis (Excel COM) exited 0 and created comparison report"
-    if ($LASTEXITCODE -ne 0) { Write-Host ($batCmpCom -join "`n") -ForegroundColor Red }
-
-    Start-Sleep -Milliseconds 500
-    $excelAfterCmp = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-    $leakedCmpExcel = @($excelAfterCmp | Where-Object { $excelBeforeCmp -notcontains $_ })
-    Assert-True ($leakedCmpExcel.Count -eq 0) "Zero lingering EXCEL.EXE COM processes after comparison report generation"
+        Start-Sleep -Milliseconds 500
+        $excelAfterCmp = @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $leakedCmpExcel = @($excelAfterCmp | Where-Object { $excelBeforeCmp -notcontains $_ })
+        Assert-True ($leakedCmpExcel.Count -eq 0) "Zero lingering EXCEL.EXE COM processes after comparison report generation"
+    }
 
     $batCmpXml = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$beforeXmlXlsx`" -AfterAnalysisPath `"$afterXmlXlsx`" -OutputPath `"$diffXmlOut`" -ExcelEngine OpenXml" 2>&1
     Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $diffXmlOut)) "Two-stage .bat CompareAnalysis (OpenXML fallback) exited 0 and created comparison report"
@@ -1560,7 +1713,9 @@ namespace AuroraTestMock
         '04_追加のあったテーブル', '05_変更のなかったテーブル', '06_カラム・統計差分詳細',
         '07_全カラム比較一覧', '08_性能・DB・時系列・品質変化'
     )
-    foreach ($pair in @(@{ Name = 'Compare COM'; Path = $diffComOut; MinCharts = 5 }, @{ Name = 'Compare OpenXML'; Path = $diffXmlOut; MinCharts = 3 })) {
+    $compareTargets = @(@{ Name = 'Compare OpenXML'; Path = $diffXmlOut; MinCharts = 3 })
+    if ($fullSuite) { $compareTargets += @{ Name = 'Compare COM'; Path = $diffComOut; MinCharts = 5 } }
+    foreach ($pair in $compareTargets) {
         $z = [System.IO.Compression.ZipFile]::OpenRead($pair.Path)
         try {
             $wbSr = New-Object System.IO.StreamReader($z.GetEntry('xl/workbook.xml').Open()); $wbText = $wbSr.ReadToEnd(); $wbSr.Dispose()
@@ -1600,7 +1755,7 @@ namespace AuroraTestMock
         $cmpNotice.Caption = $caption
         $cmpNotice.Text = $text
     }.GetNewClosure()
-    $cmpForm = New-AnalyzerGuiForm -InitialRegistryRoot $testRegRoot -InitialBeforeAnalysisPath $beforeComXlsx -InitialAfterAnalysisPath $afterComXlsx -InitialOutputPath $guiDiffOut -ShowMessage $recordCmpNotice
+    $cmpForm = New-AnalyzerGuiForm -InitialExcelEngine $guiEngine -InitialRegistryRoot $testRegRoot -InitialBeforeAnalysisPath $beforeXlsx -InitialAfterAnalysisPath $afterXlsx -InitialOutputPath $guiDiffOut -ShowMessage $recordCmpNotice
     try {
         $cmpRadio  = $cmpForm.Controls.Find('CompareMode', $true)[0]
         $cmpGroup  = $cmpForm.Controls.Find('CompareGroup', $true)[0]
@@ -1616,14 +1771,14 @@ namespace AuroraTestMock
         Assert-True ($cmpRadio.Checked -and $cmpGroup.Visible -and -not $dbGrp.Visible) "GUI initializes in CompareAnalysis mode when Before/After analysis paths are given"
 
         $swapBtn.PerformClick()
-        Assert-True ($beforeBox.Text -eq $afterComXlsx -and $afterBox.Text -eq $beforeComXlsx) "Swap button cleanly exchanges Before and After analysis file paths"
+        Assert-True ($beforeBox.Text -eq $afterXlsx -and $afterBox.Text -eq $beforeXlsx) "Swap button cleanly exchanges Before and After analysis file paths"
         $swapBtn.PerformClick()
 
         $beforeBox.Text = ''
         $runBtn.PerformClick()
         Assert-True ($cmpNotice.Caption -eq '入力チェック') "CompareAnalysis run with missing Before file shows validation message"
 
-        $beforeBox.Text = $beforeComXlsx
+        $beforeBox.Text = $beforeXlsx
         $runBtn.PerformClick()
         Assert-True ($cmpNotice.Caption -eq '完了' -and (Test-Path -LiteralPath $guiDiffOut) -and $runBtn.Enabled) "GUI CompareAnalysis run creates comparison Excel report cleanly"
     }
@@ -1824,11 +1979,13 @@ namespace AuroraTestMock
         finally { $z.Dispose() }
     }
 
-    Test-WorkbookVisualAudit -Label 'Analysis COM (Default 4-sheet)'      -XlsxPath $outCom       -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $false
+    if ($fullSuite) {
+        Test-WorkbookVisualAudit -Label 'Analysis COM (Default 4-sheet)'      -XlsxPath $outCom       -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $false
+        Test-WorkbookVisualAudit -Label 'Analysis COM (Detailed 9-sheet)'     -XlsxPath $outComDetail -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $true
+        Test-WorkbookVisualAudit -Label 'Compare COM'                         -XlsxPath $diffComOut   -IsAnalysisWorkbook $false -IsComWorkbook $true  -HasDetailedSheets $false
+    }
     Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Default 4-sheet)'  -XlsxPath $outXml       -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $false
-    Test-WorkbookVisualAudit -Label 'Analysis COM (Detailed 9-sheet)'     -XlsxPath $outComDetail -IsAnalysisWorkbook $true  -IsComWorkbook $true  -HasDetailedSheets $true
     Test-WorkbookVisualAudit -Label 'Analysis OpenXML (Detailed 9-sheet)' -XlsxPath $outXmlDetail -IsAnalysisWorkbook $true  -IsComWorkbook $false -HasDetailedSheets $true
-    Test-WorkbookVisualAudit -Label 'Compare COM'                         -XlsxPath $diffComOut   -IsAnalysisWorkbook $false -IsComWorkbook $true  -HasDetailedSheets $false
     Test-WorkbookVisualAudit -Label 'Compare OpenXML'                     -XlsxPath $diffXmlOut   -IsAnalysisWorkbook $false -IsComWorkbook $false -HasDetailedSheets $false
 
     # 9.1 Analyzer accuracy regressions (junction table role, dotted email, single-digit slash date, new table AlertNote)
@@ -2405,18 +2562,24 @@ namespace AuroraTestMock
         $directAfterXml  = Join-Path $richDir 'Direct_After_XML.xlsx'
 
         $richMock.Phase = 'before'
-        $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directBeforeCom -Engine 'Com'
+        if ($fullSuite) {
+            $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directBeforeCom -Engine 'Com'
+        }
         $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directBeforeXml -Engine 'OpenXml'
         Start-Sleep -Seconds 2
         $richMock.Phase = 'after'
-        $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directAfterCom -Engine 'Com'
+        if ($fullSuite) {
+            $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directAfterCom -Engine 'Com'
+        }
         $null = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $richCfg -DbLabel 'Aurora_Perf_Direct' -ExcelOutputPath $directAfterXml -Engine 'OpenXml'
 
         $csvCountInRichDir = @(Get-ChildItem -LiteralPath $richDir -Filter '*.csv' -Recurse).Count
         Assert-True ($csvCountInRichDir -eq 0) "DirectAnalyze Before & After emitted ZERO CSV files ($csvCountInRichDir CSVs)"
 
         # Verify both COM and OpenXML default-mode DirectAnalyze reports keep exact 4 visible sheets AND embed customXml/item1.xml
-        foreach ($rp in @(@{ Name = 'Direct Before COM'; Path = $directBeforeCom }, @{ Name = 'Direct Before XML'; Path = $directBeforeXml })) {
+        $directTargets = @(@{ Name = 'Direct Before XML'; Path = $directBeforeXml })
+        if ($fullSuite) { $directTargets += @{ Name = 'Direct Before COM'; Path = $directBeforeCom } }
+        foreach ($rp in $directTargets) {
             $rz = [System.IO.Compression.ZipFile]::OpenRead($rp.Path)
             try {
                 $rWb = New-Object System.Xml.XmlDocument
@@ -2433,32 +2596,36 @@ namespace AuroraTestMock
             finally { $rz.Dispose() }
         }
 
-        # Verify real Microsoft Excel COM opens OpenXML-generated CustomXML workbook cleanly without corruption/repair
-        $xlOpenTest = $null; $wbOpenTest = $null; $xlOpenPid = 0
-        try {
-            $xlOpenTest = New-Object -ComObject Excel.Application
-            try { $xlOpenPid = [AuroraAnalyzer.ComHelper]::GetWindowProcessId([int]$xlOpenTest.Hwnd) } catch { $xlOpenPid = 0 }
-            $xlOpenTest.Visible = $false; $xlOpenTest.DisplayAlerts = $false
-            $wbOpenTest = $xlOpenTest.Workbooks.Open($directBeforeXml, 0, $true)
-            $openedSheets = $wbOpenTest.Worksheets.Count
-            $openedXmlParts = $wbOpenTest.CustomXMLParts.Count
-            Assert-True ($openedSheets -eq 4 -and $openedXmlParts -ge 1) "Real Excel COM opens OpenXML DirectAnalyze workbook cleanly (Sheets=$openedSheets, CustomXMLParts=$openedXmlParts)"
-            $wbOpenTest.Close($false)
-            $xlOpenTest.Quit()
-        }
-        finally {
-            if ($null -ne $wbOpenTest) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wbOpenTest) } catch {} }
-            if ($null -ne $xlOpenTest) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlOpenTest) } catch {} }
-            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-            if ($xlOpenPid -gt 0) { try { $p = [Diagnostics.Process]::GetProcessById($xlOpenPid); if (-not $p.HasExited -and -not $p.WaitForExit(1000)) { $p.Kill() } } catch {} }
-        }
+        if ($fullSuite) {
+            # Verify real Microsoft Excel COM opens OpenXML-generated CustomXML workbook cleanly without corruption/repair
+            $xlOpenTest = $null; $wbOpenTest = $null; $xlOpenPid = 0
+            try {
+                $xlOpenTest = New-Object -ComObject Excel.Application
+                try { $xlOpenPid = [AuroraAnalyzer.ComHelper]::GetWindowProcessId([int]$xlOpenTest.Hwnd) } catch { $xlOpenPid = 0 }
+                $xlOpenTest.Visible = $false; $xlOpenTest.DisplayAlerts = $false
+                $wbOpenTest = $xlOpenTest.Workbooks.Open($directBeforeXml, 0, $true)
+                $openedSheets = $wbOpenTest.Worksheets.Count
+                $openedXmlParts = $wbOpenTest.CustomXMLParts.Count
+                Assert-True ($openedSheets -eq 4 -and $openedXmlParts -ge 1) "Real Excel COM opens OpenXML DirectAnalyze workbook cleanly (Sheets=$openedSheets, CustomXMLParts=$openedXmlParts)"
+                $wbOpenTest.Close($false)
+                $xlOpenTest.Quit()
+            }
+            finally {
+                if ($null -ne $wbOpenTest) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wbOpenTest) } catch {} }
+                if ($null -ne $xlOpenTest) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlOpenTest) } catch {} }
+                [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+                if ($xlOpenPid -gt 0) { try { $p = [Diagnostics.Process]::GetProcessById($xlOpenPid); if (-not $p.HasExited -and -not $p.WaitForExit(1000)) { $p.Kill() } } catch {} }
+            }
 
-        # Verify cross-engine identity on DirectDB Before COM vs OpenXML (0 false positives!)
-        $directIdentity = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBeforeCom, $directBeforeXml)
-        Assert-True ($directIdentity.UsedFullSnapshot -and $directIdentity.TotalUniqueTableCount -eq 5 -and $directIdentity.UnchangedTableCount -eq 5 -and $directIdentity.ChangedTableCount -eq 0 -and $directIdentity.ChangedColumnTotal -eq 0) "DirectDB Before COM vs OpenXML yields 0 false positives (5/5 tables & all columns unchanged)"
+            # Verify cross-engine identity on DirectDB Before COM vs OpenXML (0 false positives!)
+            $directIdentity = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBeforeCom, $directBeforeXml)
+            Assert-True ($directIdentity.UsedFullSnapshot -and $directIdentity.TotalUniqueTableCount -eq 5 -and $directIdentity.UnchangedTableCount -eq 5 -and $directIdentity.ChangedTableCount -eq 0 -and $directIdentity.ChangedColumnTotal -eq 0) "DirectDB Before COM vs OpenXML yields 0 false positives (5/5 tables & all columns unchanged)"
+        }
 
         # Verify rich DirectDB Before vs After comparison (default 4-sheet reports, ZERO CSV!)
-        $directCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBeforeCom, $directAfterCom)
+        $directBefore = if ($fullSuite) { $directBeforeCom } else { $directBeforeXml }
+        $directAfter = if ($fullSuite) { $directAfterCom } else { $directAfterXml }
+        $directCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directBefore, $directAfter)
         Assert-True ($directCmp.UsedFullSnapshot -and $directCmp.BeforeIsDirectDb -and $directCmp.AfterIsDirectDb -and $directCmp.BeforeSourceMode -eq 'DB直接' -and $directCmp.AfterSourceMode -eq 'DB直接') "DirectDB Before vs After uses full embedded CustomXML snapshot & DirectDB provenance"
         Assert-True ($directCmp.HasElapsedTime -and $directCmp.HasDbPhysicalMeta -and $directCmp.HasDbServerStatus -and $directCmp.HasAnyRowChurn) "DirectDB comparison computes elapsed velocity, physical DB metadata, server status deltas, and PK row churn"
 
@@ -2489,18 +2656,22 @@ namespace AuroraTestMock
         # Generate full 8-sheet comparison reports from DirectDB-Before & DirectDB-After via .bat (COM & OpenXML) + full WCAG/Design Audit
         $directDiffCom = Join-Path $richDir 'Direct_Diff_COM.xlsx'
         $directDiffXml = Join-Path $richDir 'Direct_Diff_XML.xlsx'
-        $batDirectCmpCom = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$directBeforeCom`" -AfterAnalysisPath `"$directAfterCom`" -OutputPath `"$directDiffCom`" -ExcelEngine Com" 2>&1
-        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $directDiffCom)) "Two-stage .bat CompareAnalysis on DirectDB reports (COM) succeeded"
-        if ($LASTEXITCODE -ne 0) { Write-Host ($batDirectCmpCom -join "`n") -ForegroundColor Red }
+        if ($fullSuite) {
+            $batDirectCmpCom = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$directBeforeCom`" -AfterAnalysisPath `"$directAfterCom`" -OutputPath `"$directDiffCom`" -ExcelEngine Com" 2>&1
+            Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $directDiffCom)) "Two-stage .bat CompareAnalysis on DirectDB reports (COM) succeeded"
+            if ($LASTEXITCODE -ne 0) { Write-Host ($batDirectCmpCom -join "`n") -ForegroundColor Red }
+        }
         $batDirectCmpXml = cmd.exe /c "`"$batPath`" -Mode CompareAnalysis -NoGui -BeforeAnalysisPath `"$directBeforeXml`" -AfterAnalysisPath `"$directAfterXml`" -OutputPath `"$directDiffXml`" -ExcelEngine OpenXml" 2>&1
         Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $directDiffXml)) "Two-stage .bat CompareAnalysis on DirectDB reports (OpenXML) succeeded"
         if ($LASTEXITCODE -ne 0) { Write-Host ($batDirectCmpXml -join "`n") -ForegroundColor Red }
 
-        Test-WorkbookVisualAudit -Label 'DirectDB Compare COM (8-sheet rich)'     -XlsxPath $directDiffCom -IsAnalysisWorkbook $false -IsComWorkbook $true  -HasDetailedSheets $false
+        if ($fullSuite) {
+            Test-WorkbookVisualAudit -Label 'DirectDB Compare COM (8-sheet rich)'     -XlsxPath $directDiffCom -IsAnalysisWorkbook $false -IsComWorkbook $true  -HasDetailedSheets $false
+        }
         Test-WorkbookVisualAudit -Label 'DirectDB Compare OpenXML (8-sheet rich)' -XlsxPath $directDiffXml -IsAnalysisWorkbook $false -IsComWorkbook $false -HasDetailedSheets $false
 
         # 10.4 Clock reversal & DB Restart/Failover detection (compare After -> Before reversed)
-        $revCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directAfterCom, $directBeforeCom)
+        $revCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($directAfter, $directBefore)
         Assert-True ($revCmp.ClockReversed -and $revCmp.DbRestartDetected -and ($revCmp.Insights -join "`n") -match '分析日時の逆転' -and ($revCmp.Insights -join "`n") -match '再起動/フェイルオーバー') "Swapped Before/After triggers ClockReversed and DbRestartDetected alerts accurately"
     }
     finally { $richMock.Dispose() }
@@ -2896,7 +3067,7 @@ namespace AuroraTestMock
             SslMode = 'Disabled'; SslCaCert = ''
         }
         $idxDirectBeforeXml = Join-Path $idxDir 'Idx_Direct_Before_XML.xlsx'
-        $idxDirectAfterCom  = Join-Path $idxDir 'Idx_Direct_After_COM.xlsx'
+        $idxDirectAfter = Join-Path $idxDir "Idx_Direct_After_$primaryEngine.xlsx"
         $idxExpBeforeXml    = Join-Path $idxDir 'Idx_Export_Before_XML.xlsx'
         $idxExpAfterXml     = Join-Path $idxDir 'Idx_Export_After_XML.xlsx'
 
@@ -2905,7 +3076,7 @@ namespace AuroraTestMock
         $resExpBefore = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -CsvFolder $idxCsvB -ExcelOutputPath $idxExpBeforeXml -Engine 'OpenXml'
 
         $idxMock.Phase = 'after'
-        $resDirAfter = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -ExcelOutputPath $idxDirectAfterCom -Engine 'Com'
+        $resDirAfter = Invoke-AnalyzerPipeline -RunMode 'DirectAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -ExcelOutputPath $idxDirectAfter -Engine $primaryEngine
         $resExpAfter = Invoke-AnalyzerPipeline -RunMode 'ExportAndAnalyze' -ConnConfig $idxCfg -DbLabel 'IdxVerifyDB' -ExcTables 't_excluded' -CsvFolder $idxCsvA -ExcelOutputPath $idxExpAfterXml -Engine 'OpenXml'
         $statsSqls = @($idxMock.GetExecutedSqls() | Where-Object { $_ -match 'information_schema\.STATISTICS' })
         Assert-True ($statsSqls.Count -ge 1 -and @($statsSqls | Where-Object { $_ -notmatch "TABLE_NAME IN \(" -or $_ -match 't_excluded' -or $_ -notmatch "'t_orders'" -or $_ -notmatch "'t_archive'" }).Count -eq 0) "03-#7 information_schema.STATISTICS is limited to the selected tables (TABLE_NAME IN with t_orders / t_archive, never t_excluded)"
@@ -2926,10 +3097,10 @@ namespace AuroraTestMock
 
         # Verify visual styling parity (Subtitle metadata, CenterCols, Burgundy highlights on なし / 不可視 / OFF（テーブル指定）) for BOTH OpenXML and COM
         $styBeforeXml = Get-IndexSheetStyledCells $idxDirectBeforeXml
-        $styAfterCom  = Get-IndexSheetStyledCells $idxDirectAfterCom
+        $styAfter = Get-IndexSheetStyledCells $idxDirectAfter
         Assert-True ($styBeforeXml.Subtitle -match '分析日時:' -and $styBeforeXml.Subtitle -match '接続時点のDB定義' -and $styBeforeXml.Centered.Contains('B') -and $styBeforeXml.Centered.Contains('F') -and ($styBeforeXml.Burgundy -contains 'B:なし') -and ($styBeforeXml.Burgundy -contains 'I:OFF（テーブル指定）')) "OpenXML 09_インデックス・統計設定 has metadata subtitle, centered status columns, and Burgundy highlights on なし & OFF（テーブル指定）"
-        Assert-True ($styAfterCom.Subtitle -match '分析日時:' -and $styAfterCom.Subtitle -match '接続時点のDB定義' -and $styAfterCom.Centered.Contains('B') -and $styAfterCom.Centered.Contains('F') -and ($styAfterCom.Burgundy -contains 'F:不可視')) "Excel COM 09_インデックス・統計設定 has metadata subtitle, centered status columns, and Burgundy highlight on 不可視"
-        Test-WorkbookVisualAudit -Label 'Index/Stats Direct COM (After)'    -XlsxPath $idxDirectAfterCom  -IsAnalysisWorkbook $true -IsComWorkbook $true  -HasDetailedSheets $false
+        Assert-True ($styAfter.Subtitle -match '分析日時:' -and $styAfter.Subtitle -match '接続時点のDB定義' -and $styAfter.Centered.Contains('B') -and $styAfter.Centered.Contains('F') -and ($styAfter.Burgundy -contains 'F:不可視')) "$primaryEngine 09_インデックス・統計設定 has metadata subtitle, centered status columns, and Burgundy highlight on 不可視"
+        Test-WorkbookVisualAudit -Label "Index/Stats Direct $primaryEngine (After)" -XlsxPath $idxDirectAfter -IsAnalysisWorkbook $true -IsComWorkbook $fullSuite -HasDetailedSheets $false
         Test-WorkbookVisualAudit -Label 'Index/Stats Direct OpenXML (Before)' -XlsxPath $idxDirectBeforeXml -IsAnalysisWorkbook $true -IsComWorkbook $false -HasDetailedSheets $false
 
         # Verify ExportAndAnalyze Before vs After detects visibility, functional expression, prefix, DESC, table stats, engine, and server stats diffs (even when HasMetadata=false!)
@@ -3569,8 +3740,10 @@ namespace AuroraTestMock
     $repDetCom = Join-Path $revDir 'report_detail_com.xlsx'
     Export-AnalysisToOpenXml -Analysis $repAn -OutputPath $repStdXml
     Export-AnalysisToOpenXml -Analysis $repAn -OutputPath $repDetXml -DetailedAnalysis
-    $comAvailable = $true
-    try { Export-AnalysisToExcelCom -Analysis $repAn -OutputPath $repDetCom -DetailedAnalysis } catch { $comAvailable = $false; Write-Host "    (Excel COM unavailable: $($_.Exception.Message))" -ForegroundColor Yellow }
+    $comAvailable = $fullSuite
+    if ($fullSuite) {
+        try { Export-AnalysisToExcelCom -Analysis $repAn -OutputPath $repDetCom -DetailedAnalysis } catch { $comAvailable = $false; Write-Host "    (Excel COM unavailable: $($_.Exception.Message))" -ForegroundColor Yellow }
+    }
 
     $stdCharts = @(Get-RevZipNames $repStdXml | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' })
     $stdCt = Read-RevZipText $repStdXml '[Content_Types].xml'
@@ -3865,7 +4038,7 @@ namespace AuroraTestMock
 
     # ---- 11.10 Refactoring equivalence (02-#6): the split FinalizeColumn reproduces the pre-split engine ----
     # Golden lines were produced by the engine before FinalizeColumn was split, on this fixture.
-    # Numeric means are the later correction: decimal sum divided by the count, not the drifted Welford mean.
+    # Updated moments and percentiles were checked using high-precision centered sums and interpolation. Tied peaks use the earliest date.
     # The 10-bin histogram is not part of the lines.
     $eqDir = Join-Path $revDir 'equivalence'
     New-Item -ItemType Directory -Path $eqDir -Force | Out-Null
@@ -3918,23 +4091,23 @@ namespace AuroraTestMock
     $eqGolden = @'
 T|order_items|rows=6000|bytes=170100|inno=409600|pages=25|minRow=17|avgRow=22.344666666666665|maxRow=23|nullRate=0|card=0.35163333333333335|role=中間・関連テーブル|pks=item_id
 C|order_items.item_id|整数 (Integer)|6000|6000|0|6000|1|True|PK/UK候補|1|3.8155|4|4|1|4|1|1|0.00016666666666666666|0.0005|0.00083333333333333328|0|1.0000000000000508|正常|False|1|6000|3000.5|3000.5|1500.75|4500.25|5700.05|5940.01|1732.1951391226105|18003000|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
-C|order_items.order_id|整数 (Integer)|6000|6000|0|3000|0.5|False|FK候補|1|3.631|4|4|1|4|1|2|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.05|2970.01|866.09753347390517|9003000|0|0|0|0|-|-|0|0||0|1=2;10=2;100=2;1000=2;1001=2;1002=2;1003=2;1004=2;1005=2;1006=2;1007=2;1008=2;1009=2;101=2;1010=2;1011=2;1012=2;1013=2;1014=2;1015=2
+C|order_items.order_id|整数 (Integer)|6000|6000|0|3000|0.5|False|FK候補|1|3.631|4|4|1|4|1|2|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.05|2970.01|866.09753347390483|9003000|0|0|0|0|-|-|0|0||0|1=2;10=2;100=2;1000=2;1001=2;1002=2;1003=2;1004=2;1005=2;1006=2;1007=2;1008=2;1009=2;101=2;1010=2;1011=2;1012=2;1013=2;1014=2;1015=2
 C|order_items.sku|文字列 (VARCHAR)|6000|6000|0|640|0.10666666666666667|False|一般|8|8|8|8|8|8|SKU-0022|10|0.0016666666666666668|0.005|0.0083333333333333332|0.025000000000000133|0.99979536976633265|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|SKU-0022=10;SKU-0023=10;SKU-0024=10;SKU-0025=10;SKU-0026=10;SKU-0027=10;SKU-0028=10;SKU-0029=10;SKU-0030=10;SKU-0031=10;SKU-0032=10;SKU-0033=10;SKU-0055=10;SKU-0056=10;SKU-0057=10;SKU-0058=10;SKU-0059=10;SKU-0060=10;SKU-0061=10;SKU-0062=10
-C|order_items.qty|整数 (Integer)|6000|6000|0|9|0.0015|False|カテゴリ区分|1|1|1|1|1|1|2|667|0.11116666666666666|0.3335|0.55583333333333329|0.00033333333333329662|0.99999988620111924|正常|True|1|9|4.9995|5|3|7|9|9|2.5815261241214662|29997|0|0|0|0|-|-|0|0||0|2=667;3=667;4=667;5=667;6=667;7=667;1=666;8=666;9=666
-C|order_items.price|小数 (Decimal/Float)|6000|6000|0|900|0.15|False|一般|5|5.8981666666666666|6|6|5|6|11.17|7|0.0011666666666666668|0.0035000000000000005|0.0058333333333333336|0.033333333333333437|0.99962587290065952|正常|False|10|909.83|458.945|458.16|234.08|683.41|864.18|899.14170000000024|259.84305082140747|2753670|0|0|0|0|-|-|0|0||0|11.17=7;116.02=7;117.19=7;118.36=7;119.53=7;12.34=7;120.70=7;121.87=7;122.04=7;123.21=7;124.38=7;125.55=7;126.72=7;127.89=7;128.06=7;129.23=7;13.51=7;130.40=7;131.57=7;132.74=7
+C|order_items.qty|整数 (Integer)|6000|6000|0|9|0.0015|False|カテゴリ区分|1|1|1|1|1|1|2|667|0.11116666666666666|0.3335|0.55583333333333329|0.00033333333333329662|0.99999988620111924|正常|True|1|9|4.9995|5|3|7|9|9|2.581526124121464|29997|0|0|0|0|-|-|0|0||0|2=667;3=667;4=667;5=667;6=667;7=667;1=666;8=666;9=666
+C|order_items.price|小数 (Decimal/Float)|6000|6000|0|900|0.15|False|一般|5|5.8981666666666666|6|6|5|6|11.17|7|0.0011666666666666668|0.0035000000000000005|0.0058333333333333336|0.033333333333333437|0.99962587290065952|正常|False|10|909.83|458.945|458.16|234.08|683.41|864.18|899.1417|259.84305082140776|2753670|0|0|0|0|-|-|0|0||0|11.17=7;116.02=7;117.19=7;118.36=7;119.53=7;12.34=7;120.70=7;121.87=7;122.04=7;123.21=7;124.38=7;125.55=7;126.72=7;127.89=7;128.06=7;129.23=7;13.51=7;130.40=7;131.57=7;132.74=7
 T|orders|rows=3000|bytes=142231|inno=278528|pages=17|minRow=32|avgRow=40.394333333333336|maxRow=44|nullRate=0.0185|card=0.44035251843519552|role=中間・関連テーブル|pks=order_id
-C|orders.order_id|整数 (Integer)|3000|3000|0|3000|1|True|PK/UK候補|1|3.631|4|4|1|4|1|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.0499999999997|2970.0099999999998|866.16972932560975|4501500|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
-C|orders.user_id|整数 (Integer)|3000|3000|0|844|0.28133333333333332|False|FK候補|1|2.9013333333333335|3|5|1|5|10|4|0.0013333333333333333|0.004|0.0066666666666666662|0.096606635071089908|0.99495889790712289|正常|False|2|12000|602.54666666666662|408|203.75|613|776.04999999999973|10500.499999999989|1441.3090988617632|1807640|0|0|0.02|60|-|-|0|0||0|10=4;100=4;102=4;103=4;104=4;105=4;106=4;108=4;109=4;11=4;110=4;111=4;112=4;115=4;116=4;117=4;118=4;12=4;121=4;122=4
-C|orders.amount|整数 (Integer)|3000|3000|0|3000|1|False|一般|2|4.769333333333333|5|5|2|5|-102|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|-283|49686|24692.833333333332|24684.5|12193.75|37192.25|47200.7|49174.17|14436.888517113872|74078500|0|0.006|0|0|-|-|0|0||0|-102=1;-116=1;-133=1;-150=1;-167=1;-184=1;-20=1;-201=1;-215=1;-232=1;-249=1;-266=1;-283=1;-3=1;-34=1;-51=1;-68=1;-85=1;10009=1;1001=1
+C|orders.order_id|整数 (Integer)|3000|3000|0|3000|1|True|PK/UK候補|1|3.631|4|4|1|4|1|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|1|3000|1500.5|1500.5|750.75|2250.25|2850.05|2970.01|866.16972932560975|4501500|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;1000=1;1001=1;1002=1;1003=1;1004=1;1005=1;1006=1;1007=1;1008=1;1009=1;101=1;1010=1;1011=1;1012=1;1013=1;1014=1;1015=1
+C|orders.user_id|整数 (Integer)|3000|3000|0|844|0.28133333333333332|False|FK候補|1|2.9013333333333335|3|5|1|5|10|4|0.0013333333333333333|0.004|0.0066666666666666662|0.096606635071089908|0.99495889790712289|正常|False|2|12000|602.54666666666662|408|203.75|613|776.05|10500.5|1441.3090988617637|1807640|0|0|0.02|60|-|-|0|0||0|10=4;100=4;102=4;103=4;104=4;105=4;106=4;108=4;109=4;11=4;110=4;111=4;112=4;115=4;116=4;117=4;118=4;12=4;121=4;122=4
+C|orders.amount|整数 (Integer)|3000|3000|0|3000|1|False|一般|2|4.769333333333333|5|5|2|5|-102|1|0.00033333333333333332|0.001|0.0016666666666666666|0|1.0000000000000246|正常|False|-283|49686|24692.833333333332|24684.5|12193.75|37192.25|47200.7|49174.17|14436.888517113861|74078500|0|0.006|0|0|-|-|0|0||0|-102=1;-116=1;-133=1;-150=1;-167=1;-184=1;-20=1;-201=1;-215=1;-232=1;-249=1;-266=1;-283=1;-3=1;-34=1;-51=1;-68=1;-85=1;10009=1;1001=1
 C|orders.status|文字列 (VARCHAR)|3000|3000|0|5|0.0016666666666666668|False|カテゴリ区分|4|7|9|9|4|9|CANCELLED|600|0.2|0.60000000000000009|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|CANCELLED=600;PAID=600;PENDING=600;REFUNDED=600;SHIPPED=600
-C|orders.ordered_at|日時 (DateTime)|3000|3000|0|840|0.28|False|日時軸|19|19|19|19|19|19|2026-01-01 00:36:00|4|0.0013333333333333333|0.004|0.0066666666666666662|0.0685714285714285|0.99855004359145461|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:00:00|2026-12-28T17:59:00|361.74930555555557|35.714285714285715|2026-02-02|36|2026-01-01 00:36:00=4;2026-01-01 00:48:00=4;2026-01-01 12:00:00=4;2026-01-01 12:12:00=4;2026-01-01 12:24:00=4;2026-01-05 00:00:00=4;2026-01-05 00:12:00=4;2026-01-05 00:24:00=4;2026-01-05 12:00:00=4;2026-01-05 12:36:00=4;2026-01-05 12:48:00=4;2026-01-09 00:00:00=4;2026-01-09 00:36:00=4;2026-01-09 00:48:00=4;2026-01-09 12:12:00=4;2026-01-09 12:24:00=4;2026-01-09 12:36:00=4;2026-01-13 00:12:00=4;2026-01-13 00:24:00=4;2026-01-13 00:36:00=4
+C|orders.ordered_at|日時 (DateTime)|3000|3000|0|840|0.28|False|日時軸|19|19|19|19|19|19|2026-01-01 00:36:00|4|0.0013333333333333333|0.004|0.0066666666666666662|0.0685714285714285|0.99855004359145461|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:00:00|2026-12-28T17:59:00|361.74930555555557|35.714285714285715|2026-01-05|36|2026-01-01 00:36:00=4;2026-01-01 00:48:00=4;2026-01-01 12:00:00=4;2026-01-01 12:12:00=4;2026-01-01 12:24:00=4;2026-01-05 00:00:00=4;2026-01-05 00:12:00=4;2026-01-05 00:24:00=4;2026-01-05 12:00:00=4;2026-01-05 12:36:00=4;2026-01-05 12:48:00=4;2026-01-09 00:00:00=4;2026-01-09 00:36:00=4;2026-01-09 00:48:00=4;2026-01-09 12:12:00=4;2026-01-09 12:24:00=4;2026-01-09 12:36:00=4;2026-01-13 00:12:00=4;2026-01-13 00:24:00=4;2026-01-13 00:36:00=4
 C|orders.note|文字列 (VARCHAR)|3000|2667|333|211|0.0791151106111736|False|一般|2|3.4788151481064866|4|4|2|4|n10|14|0.0052493438320209973|0.015748031496062992|0.026246719160104987|0.024629622718961075|0.99978328124432425|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|n10=14;n105=14;n115=14;n136=14;n146=14;n163=14;n173=14;n20=14;n204=14;n30=14;n47=14;n51=14;n68=14;n78=14;n88=14;n0=13;n100=13;n102=13;n104=13;n109=13
 T|users|rows=800|bytes=41535|inno=81920|pages=5|minRow=37|avgRow=44.86625|maxRow=50|nullRate=0|card=0.66875000000000007|role=トランザクション系|pks=user_id
 C|users.user_id|整数 (Integer)|800|800|0|800|1|True|PK/UK候補|1|2.865|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|800|400.5|400.5|200.75|600.25|760.05|792.01|231.08440016582685|320400|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;101=1;102=1;103=1;104=1;105=1;106=1;107=1;108=1;109=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1
 C|users.name|文字列 (VARCHAR)|800|800|0|800|1|False|一般|6|7.865|8|8|6|8|user_1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|user_1=1;user_10=1;user_100=1;user_101=1;user_102=1;user_103=1;user_104=1;user_105=1;user_106=1;user_107=1;user_108=1;user_109=1;user_11=1;user_110=1;user_111=1;user_112=1;user_113=1;user_114=1;user_115=1;user_116=1
 C|users.plan|文字列 (VARCHAR)|800|800|0|4|0.005|False|カテゴリ区分|3|6.25|10|10|3|10|ENTERPRISE|200|0.25|0.75|1|0|1|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|ENTERPRISE=200;FREE=200;PRO=200;STANDARD=200
-C|users.score|整数 (Integer)|800|800|0|800|1|False|一般|1|2.885|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|996|492.85625|491.5|242.75|741.25|941.05|981.01|286.90571045956096|394285|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;102=1;104=1;106=1;108=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1;117=1;118=1;119=1;12=1;120=1
-C|users.signup_at|日時 (DateTime)|800|800|0|800|1|False|日時軸|19|19|19|19|19|19|2026-01-01 00:12:00|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:12:00|2026-12-28T23:59:00|361.99097222222218|9.5238095238095237|2026-02-02|10|2026-01-01 00:12:00=1;2026-01-01 00:24:00=1;2026-01-01 00:36:00=1;2026-01-01 00:48:00=1;2026-01-01 12:00:00=1;2026-01-01 12:12:00=1;2026-01-01 12:24:00=1;2026-01-01 12:36:00=1;2026-01-01 12:48:00=1;2026-01-05 00:00:00=1;2026-01-05 00:12:00=1;2026-01-05 00:24:00=1;2026-01-05 00:36:00=1;2026-01-05 12:00:00=1;2026-01-05 12:12:00=1;2026-01-05 12:24:00=1;2026-01-05 12:36:00=1;2026-01-05 12:48:00=1;2026-01-09 00:00:00=1;2026-01-09 00:12:00=1
+C|users.score|整数 (Integer)|800|800|0|800|1|False|一般|1|2.885|3|3|1|3|1|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|1|996|492.85625|491.5|242.75|741.25|941.05|981.01|286.90571045956091|394285|0|0|0|0|-|-|0|0||0|1=1;10=1;100=1;102=1;104=1;106=1;108=1;11=1;110=1;111=1;112=1;113=1;114=1;115=1;116=1;117=1;118=1;119=1;12=1;120=1
+C|users.signup_at|日時 (DateTime)|800|800|0|800|1|False|日時軸|19|19|19|19|19|19|2026-01-01 00:12:00|1|0.00125|0.00375|0.00625|0|0.99999999999999978|正常|False|0|0|0|0|0|0|0|0|0|0|0|0|0|0|2026-01-01T00:12:00|2026-12-28T23:59:00|361.99097222222218|9.5238095238095237|2026-01-09|10|2026-01-01 00:12:00=1;2026-01-01 00:24:00=1;2026-01-01 00:36:00=1;2026-01-01 00:48:00=1;2026-01-01 12:00:00=1;2026-01-01 12:12:00=1;2026-01-01 12:24:00=1;2026-01-01 12:36:00=1;2026-01-01 12:48:00=1;2026-01-05 00:00:00=1;2026-01-05 00:12:00=1;2026-01-05 00:24:00=1;2026-01-05 00:36:00=1;2026-01-05 12:00:00=1;2026-01-05 12:12:00=1;2026-01-05 12:24:00=1;2026-01-05 12:36:00=1;2026-01-05 12:48:00=1;2026-01-09 00:00:00=1;2026-01-09 00:12:00=1
 C|users.region|文字列 (VARCHAR)|800|800|0|6|0.0075|False|カテゴリ区分|5|6.00125|7|7|5|7|sapporo|134|0.1675|0.50125|0.83375|0.0016666666666664831|0.99999651470453688|正常|True|0|0|0|0|0|0|0|0|0|0|0|0|0|0|-|-|0|0||0|sapporo=134;sendai=134;fukuoka=133;nagoya=133;osaka=133;tokyo=133
 R|orders.order_id->order_items.order_id|parents=3000|child=6000|match=1|orphans=0|avg=2|p95=2|max=2
 R|users.user_id->orders.user_id|parents=800|child=3000|match=0.98|orphans=60|avg=3.75|p95=4|max=4
@@ -3945,7 +4118,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
         $a = if ($i -lt $eqLines.Count) { $eqLines[$i] } else { '<none>' }
         if ($g -cne $a) { "line $($i + 1): expected [$g] actual [$a]" }
     })
-    Assert-True ($eqMismatch.Count -eq 0) "02-#6 / 03 After splitting FinalizeColumn and the optimisations, counts, Gini, Top-N, percentiles, dates and relationships equal the pre-split engine ($($eqLines.Count) lines)"
+    Assert-True ($eqMismatch.Count -eq 0) "02-#6 / 03 Counts, Gini, Top-N, percentiles, dates and relationships match the reference results ($($eqLines.Count) lines)"
     if ($eqMismatch.Count -gt 0) { $eqMismatch | Select-Object -First 5 | ForEach-Object { Write-Host "    $_" -ForegroundColor Red } }
 
     Write-Host "`n=== 12. RDS Proxy Connection / Authentication / SQL Timing Sheet (opt-in checkbox / -RdsProxyPerformance) ===" -ForegroundColor Cyan
@@ -4009,7 +4182,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
         Assert-True ($null -eq $perfOff.ConnectionPerformance -and $null -eq $perfOff.Analysis.StatementDigests -and $offSheets.Count -eq 4 -and $offSheets -notcontains $perfSheetName -and @($offServed -match 'performance_schema|CAPTURED_AT').Count -eq 0) "Without -RdsProxyPerformance the report keeps its 4 sheets, nothing is timed and performance_schema is not read ($($offSheets -join ', '))"
 
         # Checkbox on: same SQL as without it, all of it measured.
-        foreach ($eng in 'OpenXml', 'Com') {
+        foreach ($eng in $reportEngines) {
             $perfMock.ClearExecutedSqls()
             $perfPath = Join-Path $workDir "perf_on_$eng.xlsx"
             $perfLogs = New-Object System.Collections.Generic.List[string]
@@ -4081,7 +4254,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
         # GUI checkbox
         $perfNotice = @{ Caption = ''; Text = '' }
         $recordPerfNotice = { param($owner, $text, $caption, $icon) $perfNotice.Caption = $caption; $perfNotice.Text = $text }.GetNewClosure()
-        $perfForm = New-AnalyzerGuiForm -InitialRegistryRoot $testRegRoot -InitialA5DbListPath $perfList -InitialA5DbName 'Proxy検証DB' -InitialMode 'DirectAnalyze' -ShowMessage $recordPerfNotice
+        $perfForm = New-AnalyzerGuiForm -InitialExcelEngine $guiEngine -InitialRegistryRoot $testRegRoot -InitialA5DbListPath $perfList -InitialA5DbName 'Proxy検証DB' -InitialMode 'DirectAnalyze' -ShowMessage $recordPerfNotice
         try {
             $perfChk = $perfForm.Controls.Find('RdsProxyPerformance', $true)[0]
             $pRun = $perfForm.Controls | Where-Object Text -eq '実行開始'
@@ -4156,7 +4329,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
             SslMode = 'Disabled'; SslCaCert = ''; AllowPublicKeyRetrieval = $false
         }
         $dgFiles = @{}
-        foreach ($eng in 'OpenXml', 'Com') {
+        foreach ($eng in $reportEngines) {
             $dgMock.DigestRows = $digestBefore; $dgMock.ServerNow = '2026-12-01 10:00:00.000000'
             $dgFiles["before_$eng"] = Join-Path $workDir "digest_before_$eng.xlsx"
             $dgBefore = Invoke-AnalyzerPipeline -RunMode DirectAnalyze -ConnConfig $dgCfg -ExcelOutputPath $dgFiles["before_$eng"] -Engine $eng -RdsProxyPerformance -LogCallback { param($m, $p) }
@@ -4186,7 +4359,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
             ($loaded.StatementDigests.End.Rows | Where-Object { $_.Digest -eq 'd_a' }).SumTimerWait -eq 12500000000000) 'Digest captures round-trip through the workbook snapshot without losing texts or picosecond precision'
 
         # Before/after: the statements executed between the two runs.
-        $dgCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($dgFiles['before_Com'], $dgFiles['after_OpenXml'])
+        $dgCmp = [AuroraAnalyzer.AnalysisComparisonEngine]::CompareAnalysisWorkbooks($dgFiles["before_$primaryEngine"], $dgFiles['after_OpenXml'])
         $sd = $dgCmp.StatementDigests
         $item = @{}; foreach ($it in $sd.Items) { $item[$it.Digest] = $it }
         Assert-True ($sd.Comparable -and $sd.IntervalSeconds -eq 1800 -and $sd.Items.Count -eq 6 -and -not $item.ContainsKey('d_u') -and
@@ -4194,7 +4367,7 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
             $item['d_b'].DeltaErrors -eq 2 -and $item['d_n'].Judgement -eq '新規' -and $item['d_n'].DeltaCount -eq 400 -and
             $item['d_r'].Judgement -eq 'リセット後の累計' -and $item['d_r'].DeltaCount -eq 20 -and $item['d_t'].ToolClass -eq 1 -and $item['d_c'].ToolClass -eq 2 -and $sd.Items[0].Digest -eq 'd_n') 'The comparison keeps only statements executed in the period, flags new and reset digests, and orders by period time'
 
-        foreach ($eng in 'OpenXml', 'Com') {
+        foreach ($eng in $reportEngines) {
             $deltaOut = Join-Path $workDir "digest_diff_$eng.xlsx"
             $null = Invoke-AnalyzerPipeline -RunMode CompareAnalysis -BeforeAnalysisPath $dgFiles["before_$eng"] -AfterAnalysisPath $dgFiles["after_$eng"] -ExcelOutputPath $deltaOut -Engine $eng -LogCallback { param($m, $p) }
             $cmpSheets = Get-WorkbookSheetNames $deltaOut
@@ -4206,23 +4379,25 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
                 $dsum['実行回数の合計'] -eq '900 回（期間平均 0.50 回/秒）' -and $dsum['合計実行時間'] -eq '17,070.00 ms' -and $top1.C -like '1. INSERT INTO*' -and [double]$top1.F -eq 8000) "[$eng] Comparison adds 09_SQL別実行時間の変化 with the period totals and the slowest statements"
         }
 
-        # Excel opens the OpenXML comparison workbook (its workbook relationships use the package namespace).
-        $xlDg = $null; $xlDgPid = 0
-        try {
-            $xlDg = New-Object -ComObject Excel.Application
-            try { $xlDgPid = [AuroraAnalyzer.ComHelper]::GetWindowProcessId([int]$xlDg.Hwnd) } catch { $xlDgPid = 0 }
-            $xlDg.Visible = $false; $xlDg.DisplayAlerts = $false
-            $wbDg = $xlDg.Workbooks.Open((Join-Path $workDir 'digest_diff_OpenXml.xlsx'), 0, $true)
-            $dgOpenedSheets = $wbDg.Worksheets.Count
-            $wbDg.Close($false)
-            Assert-True ($dgOpenedSheets -eq 9) "Real Excel COM opens the OpenXML comparison workbook (Sheets=$dgOpenedSheets)"
-            $xlDg.Quit()
-        }
-        catch { Assert-True $false "Real Excel COM opens the OpenXML comparison workbook ($($_.Exception.Message))" }
-        finally {
-            if ($null -ne $xlDg) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlDg) } catch {} }
-            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-            if ($xlDgPid -gt 0) { try { $p = [Diagnostics.Process]::GetProcessById($xlDgPid); if (-not $p.HasExited -and -not $p.WaitForExit(1000)) { $p.Kill() } } catch {} }
+        if ($fullSuite) {
+            # Excel opens the OpenXML comparison workbook (its workbook relationships use the package namespace).
+            $xlDg = $null; $xlDgPid = 0
+            try {
+                $xlDg = New-Object -ComObject Excel.Application
+                try { $xlDgPid = [AuroraAnalyzer.ComHelper]::GetWindowProcessId([int]$xlDg.Hwnd) } catch { $xlDgPid = 0 }
+                $xlDg.Visible = $false; $xlDg.DisplayAlerts = $false
+                $wbDg = $xlDg.Workbooks.Open((Join-Path $workDir 'digest_diff_OpenXml.xlsx'), 0, $true)
+                $dgOpenedSheets = $wbDg.Worksheets.Count
+                $wbDg.Close($false)
+                Assert-True ($dgOpenedSheets -eq 9) "Real Excel COM opens the OpenXML comparison workbook (Sheets=$dgOpenedSheets)"
+                $xlDg.Quit()
+            }
+            catch { Assert-True $false "Real Excel COM opens the OpenXML comparison workbook ($($_.Exception.Message))" }
+            finally {
+                if ($null -ne $xlDg) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlDg) } catch {} }
+                [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+                if ($xlDgPid -gt 0) { try { $p = [Diagnostics.Process]::GetProcessById($xlDgPid); if (-not $p.HasExited -and -not $p.WaitForExit(1000)) { $p.Kill() } } catch {} }
+            }
         }
 
         # A workbook without digests on one side: no SQL sheet (older reports and unchecked runs stay comparable).
@@ -4252,12 +4427,13 @@ A|tables=3|rows=9800|cols=17|bytes=353866|inno=770048|nullRate=0.006306818181818
     finally { $dgMock.Dispose() }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "VERIFICATION SUMMARY: PASS = $passCount, FAIL = $failCount" -ForegroundColor $(if ($failCount -eq 0) { 'Green' } else { 'Red' })
+    $summaryLabel = if ($PortableOpenXml) { 'PORTABLE OPENXML SUMMARY (no registry or real Excel COM)' } else { 'VERIFICATION SUMMARY' }
+    Write-Host "${summaryLabel}: PASS = $passCount, FAIL = $failCount" -ForegroundColor $(if ($failCount -eq 0) { 'Green' } else { 'Red' })
     Write-Host "============================================================" -ForegroundColor Cyan
 
     if ($failCount -gt 0) { exit 1 }
 }
 finally {
-    if (-not $PortableOnly -and (Test-Path -LiteralPath $testRegRoot)) { Remove-Item -LiteralPath $testRegRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($fullSuite -and (Test-Path -LiteralPath $testRegRoot)) { Remove-Item -LiteralPath $testRegRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

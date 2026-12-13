@@ -81,9 +81,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($ReplayLauncherArgs) {
-    # cmd.exe expands %name% when %* is written back onto a command line. The parent cmd process
-    # command line still has the original text, so arguments are taken from there when available
-    # (falling back to shift-collected env vars for interactive cmd.exe / nested CALL invocations).
+    # CMDCMDLINE preserves the text from before cmd.exe expanded %name%. Interactive
+    # sessions and nested CALLs can fall back to the arguments collected by SHIFT.
     $ProgressPreference = 'SilentlyContinue'
     $batPath = [string]$env:AURORA_LAUNCHER_BAT
     Remove-Item -LiteralPath 'Env:\AURORA_LAUNCHER_BAT' -ErrorAction SilentlyContinue
@@ -102,18 +101,8 @@ if ($ReplayLauncherArgs) {
     }
     if ([string]::IsNullOrEmpty($batPath)) { [Console]::Error.WriteLine('[ERROR] AURORA_LAUNCHER_BAT is not set'); exit 1 }
 
-    $line = ''
-    try {
-        $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID) -ErrorAction SilentlyContinue
-        if ($null -ne $proc -and $proc.ParentProcessId -gt 0) {
-            $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $proc.ParentProcessId) -ErrorAction SilentlyContinue
-            if ($null -ne $parent -and -not [string]::IsNullOrEmpty([string]$parent.CommandLine) -and
-                [string]$parent.Name -match '^cmd(\.exe)?$') {
-                $line = [string]$parent.CommandLine
-            }
-        }
-    }
-    catch { $line = '' }
+    $line = [string]$env:AURORA_LAUNCHER_COMMAND_LINE
+    Remove-Item -LiteralPath 'Env:\AURORA_LAUNCHER_COMMAND_LINE' -ErrorAction SilentlyContinue
 
     $list = New-Object System.Collections.Generic.List[string]
     $matchedPeb = $false
@@ -367,6 +356,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
@@ -4297,6 +4287,7 @@ namespace AuroraAnalyzer
         public int MaxByteLen;
 
         public bool IsNumeric;
+        public long NumericCount;
         public double NumMin;
         public double NumP05;
         public double NumP10;
@@ -4333,7 +4324,7 @@ namespace AuroraAnalyzer
         public bool NumericPercentilesSampled;
         // An integer beyond +/-2^53 was seen. Double-based percentiles are not reported.
         public bool NumericPrecisionLimited;
-        // Exact decimal text of min / max / sum when every value parsed as System.Decimal.
+        // Exact decimal text retained independently of Excel numeric precision.
         public string NumMinText;
         public string NumMaxText;
         public string NumSumText;
@@ -4360,6 +4351,7 @@ namespace AuroraAnalyzer
         public string RelationSummary;
 
         public bool IsDateTime;
+        public long DateTimeCount;
         public bool HasTimeComponent;
         public DateTime? MinDate;
         public DateTime? MaxDate;
@@ -4734,18 +4726,106 @@ namespace AuroraAnalyzer
         }
     }
 
+    // The significand is integral. Keeping the scale separate avoids rounding during
+    // addition (even System.Decimal silently drops small addends near its limit).
+    internal struct ScaledDecimal
+    {
+        public readonly BigInteger Units;
+        public readonly int Scale;
+
+        public ScaledDecimal(BigInteger units, int scale)
+        {
+            Units = units;
+            Scale = scale;
+        }
+
+        public BigInteger AtScale(int scale)
+        {
+            return scale == Scale ? Units : Units * BigInteger.Pow(10, scale - Scale);
+        }
+
+        public int CompareTo(ScaledDecimal other)
+        {
+            int scale = Math.Max(Scale, other.Scale);
+            return AtScale(scale).CompareTo(other.AtScale(scale));
+        }
+
+        // Invariant decimal or scientific notation. Bound work on arbitrary CSV fields
+        // and snapshot attributes before allocating powers of ten.
+        public static bool TryParse(string s, out ScaledDecimal value)
+        {
+            value = default(ScaledDecimal);
+            if (string.IsNullOrEmpty(s) || s.Length > 2048) return false;
+            int start = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+            int dot = -1, digits = 0, i = start;
+            long mantissa = 0;
+            for (; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch >= '0' && ch <= '9')
+                {
+                    if (++digits <= 18) mantissa = mantissa * 10 + (ch - '0');
+                }
+                else if (ch == '.' && dot < 0) dot = i;
+                else break;
+            }
+            if (digits == 0) return false;
+            int exponent = 0;
+            if (i < s.Length && ((s[i] != 'e' && s[i] != 'E') ||
+                !int.TryParse(s.Substring(i + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent) ||
+                exponent < -1024 || exponent > 1024)) return false;
+            int scale = (dot < 0 ? 0 : i - dot - 1) - exponent;
+            if (scale > 1024) return false;
+            BigInteger units = mantissa;
+            if (digits > 18 && !BigInteger.TryParse(s.Substring(start, i - start).Replace(".", ""),
+                NumberStyles.None, CultureInfo.InvariantCulture, out units)) return false;
+            if (scale < 0)
+            {
+                units *= BigInteger.Pow(10, -scale);
+                scale = 0;
+            }
+            value = new ScaledDecimal(s[0] == '-' ? -units : units, scale);
+            return true;
+        }
+
+        public string Text(bool grouped)
+        {
+            string digits = BigInteger.Abs(Units).ToString(CultureInfo.InvariantCulture).PadLeft(Scale + 1, '0');
+            int split = digits.Length - Scale;
+            string whole = digits.Substring(0, split);
+            string fraction = digits.Substring(split);
+            if (grouped)
+            {
+                for (int p = split - 3; p > 0; p -= 3) whole = whole.Insert(p, ",");
+                fraction = fraction.TrimEnd('0');
+            }
+            return (Units.Sign < 0 ? "-" : "") + whole + (fraction.Length == 0 ? "" : "." + fraction);
+        }
+
+        public double ToDouble()
+        {
+            if (Scale == 0 && Units >= long.MinValue && Units <= long.MaxValue) return (double)(long)Units;
+            double result;
+            return double.TryParse(Text(false), NumberStyles.Float, CultureInfo.InvariantCulture, out result)
+                ? result : (Units.Sign < 0 ? double.NegativeInfinity : double.PositiveInfinity);
+        }
+    }
+
     internal class ColumnAccumulator
     {
         internal const int MAX_DISTINCT_TRACK = 200000;
         internal const int HEAVY_HITTER_CAPACITY = 1024;
         private const int MAX_RESERVOIR = 50000;
+        // 19 digits cover a long divisor, with a further 17 for conversion to double.
+        private const int MeanExtraDigits = 36;
+        private static readonly BigInteger MeanPrecision = BigInteger.Pow(10, MeanExtraDigits);
         internal const int MAX_BYTE_SAMPLE = 20000;
         // Values longer than this are keyed by prefix + 128-bit content hash (display keeps the prefix).
         private const int LONG_KEY_LIMIT = 120;
         private const int LONG_KEY_DISPLAY = 117;
         internal const char LONG_KEY_MARK = '\u0001';
         private const int LONG_KEY_LENGTH = LONG_KEY_DISPLAY + 3 + 1 + 32;
-        private const long MAX_SAFE_INTEGER = 9007199254740992L; // 2^53
+        private static readonly BigInteger MaxSafeInteger = new BigInteger(9007199254740992L); // 2^53
 
         public string ColumnName;
         public int ColumnIndex;
@@ -4774,25 +4854,25 @@ namespace AuroraAnalyzer
         public long SumByteLen;
         public List<int> ByteLenSample;
 
-        public double NumMin;
-        public double NumMax;
-        public double NumMean;
-        public double NumM2;
-        public double NumSum;
-        public double NumSumComp;
+        public BigInteger NumMin;
+        public BigInteger NumMax;
+        // Batch small integral units in machine words to avoid allocating two
+        // BigIntegers per row. The sum of squares also bounds the absolute sum.
+        private long _smallSum;
+        private long _smallSquares;
+        private BigInteger _wideSum;
+        private BigInteger _wideSquares;
+        public BigInteger NumSum { get { return _wideSum + _smallSum; } }
+        public BigInteger NumSumSquares { get { return _wideSquares + _smallSquares; } }
+        public double NumMean
+        {
+            get { return NumCount == 0 ? 0.0 : new ScaledDecimal(NumSum * MeanPrecision / NumCount, NumScale + MeanExtraDigits).ToDouble(); }
+        }
+        public int NumScale;
         public long NumCount;
         public long ZeroCount;
         public long NegativeCount;
-        public List<double> NumSample;
-
-        // Exact numeric tracking next to the double statistics. DecExact is cleared when a value
-        // cannot be represented as System.Decimal; DecSumValid is cleared on decimal overflow.
-        public bool DecExact;
-        public bool HasDec;
-        public decimal DecMin;
-        public decimal DecMax;
-        public decimal DecSum;
-        public bool DecSumValid;
+        public List<BigInteger> NumSample;
         public bool UnsafeInteger;
 
         public ulong HashSum1;
@@ -4825,12 +4905,8 @@ namespace AuroraAnalyzer
             ColumnIndex = idx;
             MinCharLen = int.MaxValue;
             MinByteLen = int.MaxValue;
-            NumMin = double.MaxValue;
-            NumMax = double.MinValue;
-            DecExact = true;
-            DecSumValid = true;
             ByteLenSample = new List<int>(256);
-            NumSample = new List<double>(256);
+            NumSample = new List<BigInteger>(256);
             Freq = new Dictionary<string, long>(32, StringComparer.Ordinal);
             MonthlyCounts = new SortedDictionary<string, long>(StringComparer.Ordinal);
             DailyCounts = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -4997,60 +5073,41 @@ namespace AuroraAnalyzer
                 BoolCount++;
             }
 
-            // Check Numeric (avoid leading-zero code strings like "00123", but allow "0e0" scientific notation)
-            bool looksLikeLeadingZeroCode = (trimmed.Length > 1 && trimmed[0] == '0' && trimmed[1] != '.' && trimmed[1] != 'e' && trimmed[1] != 'E');
+            // A sign does not turn a leading-zero code into a measurement.
+            int firstDigit = (trimmed[0] == '-' || trimmed[0] == '+') ? 1 : 0;
+            bool looksLikeLeadingZeroCode = trimmed.Length > firstDigit + 1 && trimmed[firstDigit] == '0' &&
+                IsAsciiDigit(trimmed[firstDigit + 1]);
             bool matchedNumeric = false;
-            if (!looksLikeLeadingZeroCode)
+            if (IsHexBinaryText(trimmed))
+            {
+                HexBinaryCount++;
+                matchedNumeric = true;
+            }
+            else if (!looksLikeLeadingZeroCode)
             {
                 long intVal;
-                double dblVal;
+                ScaledDecimal number;
                 if (TryParseInt64Strict(trimmed, out intVal))
                 {
                     IntCount++;
                     matchedNumeric = true;
-                    AddNumeric((double)intVal);
-                    if (intVal > MAX_SAFE_INTEGER || intVal < -MAX_SAFE_INTEGER) UnsafeInteger = true;
-                    AddExact((decimal)intVal);
+                    AddNumeric(new ScaledDecimal(intVal, 0));
                 }
-                else if (IsStrictIntegerText(trimmed))
+                else if (ScaledDecimal.TryParse(trimmed, out number))
                 {
-                    // Pure integer beyond signed Int64 range (e.g., MySQL BIGINT UNSIGNED up to 2^64-1)
-                    IntCount++;
-                    matchedNumeric = true;
-                    UnsafeInteger = true;
-                    decimal decInt;
-                    if (decimal.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out decInt))
+                    // Reject out-of-range inputs before counting them towards type inference.
+                    double probe;
+                    bool hasExponent = trimmed.IndexOf('e') >= 0 || trimmed.IndexOf('E') >= 0;
+                    if ((trimmed.Length <= 18 && !hasExponent) ||
+                        (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out probe) &&
+                         !double.IsInfinity(probe) && (probe != 0.0 || number.Units.IsZero)))
                     {
-                        AddNumeric((double)decInt);
-                        AddExact(decInt);
-                    }
-                    else
-                    {
-                        DecExact = false;
-                        if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out dblVal) &&
-                            !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
-                        {
-                            AddNumeric(dblVal);
-                        }
+                        if (trimmed.IndexOf('.') < 0 && !hasExponent) IntCount++;
+                        else FloatCount++;
+                        matchedNumeric = true;
+                        AddNumeric(number);
                     }
                 }
-                else if (ShouldTryFloat(trimmed) &&
-                         double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out dblVal) &&
-                         !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
-                {
-                    FloatCount++;
-                    matchedNumeric = true;
-                    AddNumeric(dblVal);
-                    decimal dec;
-                    if (TryParseDecimalExact(trimmed, dblVal, out dec)) AddExact(dec);
-                    else DecExact = false;
-                }
-            }
-            else if (IsHexBinaryText(trimmed))
-            {
-                // BINARY / BLOB / BIT values are exported as 0x + hexadecimal.
-                HexBinaryCount++;
-                matchedNumeric = true;
             }
 
             // Check Date/DateTime (fast pre-filter: starts with 4 digits and length >= 8; skip already-parsed numbers)
@@ -5114,69 +5171,6 @@ namespace AuroraAnalyzer
             return true;
         }
 
-        private void AddExact(decimal d)
-        {
-            if (!HasDec)
-            {
-                DecMin = d;
-                DecMax = d;
-                HasDec = true;
-            }
-            else
-            {
-                if (d < DecMin) DecMin = d;
-                if (d > DecMax) DecMax = d;
-            }
-            if (DecSumValid)
-            {
-                try { DecSum += d; }
-                catch (OverflowException) { DecSumValid = false; }
-            }
-        }
-
-        // Plain decimal text is converted without the culture-aware parser; other forms fall back to it.
-        private static bool TryParseDecimal(string s, out decimal value)
-        {
-            value = 0m;
-            int n = s.Length;
-            if (n == 0) return false;
-            int i = 0;
-            bool neg = false;
-            if (s[0] == '+' || s[0] == '-')
-            {
-                neg = s[0] == '-';
-                i = 1;
-            }
-            ulong mant = 0UL;
-            int digits = 0;
-            int scale = 0;
-            bool seenDot = false;
-            bool any = false;
-            for (; i < n; i++)
-            {
-                char ch = s[i];
-                if (ch >= '0' && ch <= '9')
-                {
-                    any = true;
-                    if (mant == 0UL && ch == '0' && !seenDot) continue;
-                    if (++digits > 18) return decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
-                    mant = mant * 10UL + (ulong)(ch - '0');
-                    if (seenDot) scale++;
-                }
-                else if (ch == '.' && !seenDot)
-                {
-                    seenDot = true;
-                }
-                else
-                {
-                    return decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
-                }
-            }
-            if (!any) return false;
-            value = new decimal((int)(mant & 0xFFFFFFFFUL), (int)(mant >> 32), 0, neg, (byte)scale);
-            return true;
-        }
-
         private static bool TryParseInt64Strict(string s, out long value)
         {
             value = 0L;
@@ -5202,22 +5196,6 @@ namespace AuroraAnalyzer
             }
             value = neg ? unchecked(-(long)acc) : (long)acc;
             return true;
-        }
-
-        private static bool ShouldTryFloat(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return false;
-            bool digit = false;
-            bool mark = false;
-            for (int i = 0; i < s.Length; i++)
-            {
-                char ch = s[i];
-                if (ch >= '0' && ch <= '9') digit = true;
-                else if (ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') mark = true;
-                else return false;
-            }
-            if (!digit) return false;
-            return mark || s.Length > 18;
         }
 
         private static bool IsUuid(string s)
@@ -5246,48 +5224,6 @@ namespace AuroraAnalyzer
         private static int TwoDigits(string s, int i)
         {
             return (s[i] - '0') * 10 + (s[i + 1] - '0');
-        }
-
-        private static bool IsStrictIntegerText(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return false;
-            int i = (s[0] == '+' || s[0] == '-') ? 1 : 0;
-            if (i >= s.Length) return false;
-            // Reject signed leading-zero code like "-00123"
-            if (s.Length - i > 1 && s[i] == '0') return false;
-            for (; i < s.Length; i++)
-            {
-                if (s[i] < '0' || s[i] > '9') return false;
-            }
-            return true;
-        }
-
-        private static bool TryParseDecimalExact(string s, double dblVal, out decimal value)
-        {
-            if (!TryParseDecimal(s, out value)) return false;
-            // Reject silent decimal underflow (e.g. "1e-30" parsing to 0m)
-            if (value == 0m && dblVal != 0.0) return false;
-            // Reject silent rounding when plain text carries > 28 significant non-zero digits
-            int sigDigits = 0;
-            bool started = false;
-            int trailingZeros = 0;
-            for (int i = 0; i < s.Length; i++)
-            {
-                char ch = s[i];
-                if (ch == 'e' || ch == 'E') break;
-                if (ch >= '0' && ch <= '9')
-                {
-                    if (!started)
-                    {
-                        if (ch == '0') continue;
-                        started = true;
-                    }
-                    if (ch == '0') trailingZeros++;
-                    else { sigDigits += trailingZeros + 1; trailingZeros = 0; }
-                }
-            }
-            if (sigDigits > 28) return false;
-            return true;
         }
 
         private static bool TryMakeUtc(int year, int month, int day, int hour, int minute, int second, long fractionTicks, out DateTime dt)
@@ -5420,42 +5356,49 @@ namespace AuroraAnalyzer
             return new string(chars);
         }
 
-        private void AddNumeric(double v)
+        private void AddNumeric(ScaledDecimal number)
         {
+            // All moments and reservoir entries use the same units. Rescale only
+            // when a new value introduces additional fractional digits.
+            if (number.Scale > NumScale)
+            {
+                BigInteger factor = BigInteger.Pow(10, number.Scale - NumScale);
+                NumMin *= factor;
+                NumMax *= factor;
+                _wideSum = NumSum * factor;
+                _wideSquares = NumSumSquares * factor * factor;
+                _smallSum = _smallSquares = 0;
+                for (int i = 0; i < NumSample.Count; i++) NumSample[i] *= factor;
+                NumScale = number.Scale;
+            }
+            BigInteger v = number.AtScale(NumScale);
+            if (NumCount == 0 || v < NumMin) NumMin = v;
+            if (NumCount == 0 || v > NumMax) NumMax = v;
             NumCount++;
-            if (v < NumMin) NumMin = v;
-            if (v > NumMax) NumMax = v;
-            if (v == 0.0) ZeroCount++;
-            if (v < 0.0) NegativeCount++;
-
-            // Welford online mean & variance + Neumaier compensated sum (guarded against ±1e308 overflow -> NaN)
-            double sumT = NumSum + v;
-            if (!double.IsInfinity(sumT) && !double.IsNaN(sumT))
+            if (v.IsZero) ZeroCount++;
+            if (v.Sign < 0) NegativeCount++;
+            if (v >= int.MinValue && v <= int.MaxValue)
             {
-                if (Math.Abs(NumSum) >= Math.Abs(v)) NumSumComp += (NumSum - sumT) + v;
-                else NumSumComp += (v - sumT) + NumSum;
-                NumSum = sumT;
+                long small = (int)v;
+                long square = small * small;
+                if (_smallSquares > long.MaxValue - square)
+                {
+                    _wideSum = NumSum;
+                    _wideSquares = NumSumSquares;
+                    _smallSum = _smallSquares = 0;
+                }
+                _smallSum += small;
+                _smallSquares += square;
             }
             else
             {
-                NumSum = sumT;
-                NumSumComp = 0.0;
-            }
-
-            double delta = v - NumMean;
-            if (!double.IsInfinity(delta) && !double.IsNaN(delta))
-            {
-                NumMean += delta / NumCount;
-                double delta2 = v - NumMean;
-                double inc = delta * delta2;
-                if (!double.IsNaN(inc)) NumM2 += inc;
-            }
-            else
-            {
-                // Rescaled update when v and NumMean sit near opposite ends of double.MaxValue
-                double halfDelta = (v * 0.5) - (NumMean * 0.5);
-                NumMean += (halfDelta / NumCount) * 2.0;
-                NumM2 = double.PositiveInfinity;
+                _wideSum += v;
+                _wideSquares += v * v;
+                if (!UnsafeInteger && BigInteger.Abs(number.Units) > MaxSafeInteger)
+                {
+                    BigInteger unit = BigInteger.Pow(10, number.Scale);
+                    UnsafeInteger = BigInteger.Abs(number.Units) > MaxSafeInteger * unit && number.Units % unit == 0;
+                }
             }
 
             if (NumSample.Count < MAX_RESERVOIR)
@@ -6283,7 +6226,7 @@ namespace AuroraAnalyzer
                     dtCols.Add(ca.ColumnName);
                     if (ca.MinDate.HasValue && ca.MaxDate.HasValue)
                     {
-                        long dScore = ca.NonNullCount * (ca.HasTimeComponent ? 2L : 1L);
+                        long dScore = ca.DateTimeCount * (ca.HasTimeComponent ? 2L : 1L);
                         if (dScore > bestDtScore)
                         {
                             bestDtScore = dScore;
@@ -6607,7 +6550,7 @@ namespace AuroraAnalyzer
 
             ComputeNumericStatistics(ca, acc, distinct);
             ComputeDateTimeStatistics(ca, acc);
-            BuildColumnAssessment(ca, acc, nameLooksFlag, distinct);
+            BuildColumnAssessment(ca, acc, distinct);
             return ca;
         }
 
@@ -6635,7 +6578,7 @@ namespace AuroraAnalyzer
         private static void InferColumnType(ColumnAnalysis ca, ColumnAccumulator acc, bool nameLooksFlag, long distinct)
         {
             double nn = (double)acc.NonNullCount;
-            double numRatio = (acc.IntCount + acc.FloatCount) / nn;
+            double numRatio = acc.NumCount / nn;
             double dtRatio = (acc.DateOnlyCount + acc.DateTimeCount) / nn;
             double boolRatio = acc.BoolCount / nn;
             double hexRatio = acc.HexBinaryCount / nn;
@@ -6775,25 +6718,20 @@ namespace AuroraAnalyzer
         {
             if (!ca.IsNumeric || acc.NumCount == 0) return;
 
-            bool exact = acc.DecExact && acc.HasDec;
-            ca.NumMin = acc.NumMin;
-            ca.NumMax = acc.NumMax;
+            int scale = acc.NumScale;
+            ScaledDecimal min = new ScaledDecimal(acc.NumMin, scale);
+            ScaledDecimal max = new ScaledDecimal(acc.NumMax, scale);
+            ScaledDecimal sum = new ScaledDecimal(acc.NumSum, scale);
+            ca.NumericCount = acc.NumCount;
+            ca.NumMin = min.ToDouble();
+            ca.NumMax = max.ToDouble();
+            ca.NumSum = sum.ToDouble();
+            ca.NumMinText = min.Text(false);
+            ca.NumMaxText = max.Text(false);
+            ca.NumSumText = sum.Text(false);
             ca.NumMean = acc.NumMean;
-            ca.NumSum = (exact && acc.DecSumValid) ? (double)acc.DecSum : acc.NumSum + acc.NumSumComp;
-            // Welford's mean follows the double of each value. The decimal sum divided by the count
-            // is the mean of the original decimal text (1500.5 stays 1500.5).
-            if (exact && acc.DecSumValid && acc.NumCount > 0)
-            {
-                ca.NumMean = (double)(acc.DecSum / acc.NumCount);
-            }
-            if (exact)
-            {
-                ca.NumMinText = acc.DecMin.ToString(CultureInfo.InvariantCulture);
-                ca.NumMaxText = acc.DecMax.ToString(CultureInfo.InvariantCulture);
-                if (acc.DecSumValid) ca.NumSumText = acc.DecSum.ToString(CultureInfo.InvariantCulture);
-            }
             ca.NumericPrecisionLimited = acc.UnsafeInteger;
-            ca.NumStdDev = (acc.NumCount > 1 && acc.NumM2 >= 0 && !double.IsNaN(acc.NumM2)) ? Math.Sqrt(acc.NumM2 / (acc.NumCount - 1)) : 0.0;
+            ca.NumStdDev = SampleStandardDeviation(acc);
             ca.ZeroCount = acc.ZeroCount;
             ca.ZeroRate = (double)acc.ZeroCount / acc.NumCount;
             ca.NegativeCount = acc.NegativeCount;
@@ -6802,37 +6740,27 @@ namespace AuroraAnalyzer
 
             if (ca.NumericPrecisionLimited || acc.NumSample.Count == 0) return;
             acc.NumSample.Sort();
-            ca.NumP05 = Percentile(acc.NumSample, 0.05);
-            ca.NumP10 = Percentile(acc.NumSample, 0.10);
-            ca.NumP25 = Percentile(acc.NumSample, 0.25);
-            ca.NumMedian = Percentile(acc.NumSample, 0.50);
-            ca.NumP75 = Percentile(acc.NumSample, 0.75);
-            ca.NumP90 = Percentile(acc.NumSample, 0.90);
-            ca.NumP95 = Percentile(acc.NumSample, 0.95);
-            ca.NumP99 = Percentile(acc.NumSample, 0.99);
+            BigInteger q1 = Percentile100(acc.NumSample, 25);
+            BigInteger median = Percentile100(acc.NumSample, 50);
+            BigInteger q3 = Percentile100(acc.NumSample, 75);
+            ca.NumP05 = new ScaledDecimal(Percentile100(acc.NumSample, 5), scale + 2).ToDouble();
+            ca.NumP10 = new ScaledDecimal(Percentile100(acc.NumSample, 10), scale + 2).ToDouble();
+            ca.NumP25 = new ScaledDecimal(q1, scale + 2).ToDouble();
+            ca.NumMedian = new ScaledDecimal(median, scale + 2).ToDouble();
+            ca.NumP75 = new ScaledDecimal(q3, scale + 2).ToDouble();
+            ca.NumP90 = new ScaledDecimal(Percentile100(acc.NumSample, 90), scale + 2).ToDouble();
+            ca.NumP95 = new ScaledDecimal(Percentile100(acc.NumSample, 95), scale + 2).ToDouble();
+            ca.NumP99 = new ScaledDecimal(Percentile100(acc.NumSample, 99), scale + 2).ToDouble();
 
-            double iqr = ca.NumP75 - ca.NumP25;
-            double lowFence;
-            double highFence;
-            if (iqr > 0)
-            {
-                lowFence = ca.NumP25 - 1.5 * iqr;
-                highFence = ca.NumP75 + 1.5 * iqr;
-            }
-            else
-            {
-                // IQRが0のときは四分位が一点に潰れている。Tukeyの塀もその一点になり、
-                // 0と1の差まで外れ値になる。中心から max(1, |中央値|) を超える値だけを数える。
-                double pad = Math.Max(1.0, Math.Abs(ca.NumMedian));
-                lowFence = ca.NumMedian - pad;
-                highFence = ca.NumMedian + pad;
-            }
-            long outCnt = 0;
-            for (int i = 0; i < acc.NumSample.Count; i++)
-            {
-                double v = acc.NumSample[i];
-                if (v < lowFence || v > highFence) outCnt++;
-            }
+            // Compare in 1/200 units so Tukey's 1.5 multiplier and equality at
+            // either fence are exact. With zero IQR use max(1, |median|).
+            BigInteger pad = q3 > q1 ? 3 * (q3 - q1) : 2 * BigInteger.Max(BigInteger.Pow(10, scale + 2), BigInteger.Abs(median));
+            BigInteger lowFence = 2 * q1 - pad;
+            BigInteger highFence = 2 * q3 + pad;
+            int first = 0, last = acc.NumSample.Count - 1;
+            while (first <= last && acc.NumSample[first] * 200 < lowFence) first++;
+            while (last >= first && acc.NumSample[last] * 200 > highFence) last--;
+            long outCnt = acc.NumSample.Count - (last - first + 1);
             ca.OutlierRate = (double)outCnt / acc.NumSample.Count;
             // The sample is the whole column here, so the count is the tally. Rounding rate * N
             // can land one away from that tally when the division does not come back exactly.
@@ -6842,10 +6770,10 @@ namespace AuroraAnalyzer
             }
             else
             {
-                ca.OutlierCount = (long)Math.Round(ca.OutlierRate * acc.NumCount, MidpointRounding.AwayFromZero);
+                ca.OutlierCount = (long)Math.Round((decimal)outCnt * acc.NumCount / acc.NumSample.Count, MidpointRounding.AwayFromZero);
             }
             // The full-data extremes are exact. A spike outside the sample still counts as an outlier.
-            long extremes = (ca.NumMin < lowFence ? 1L : 0L) + (ca.NumMax > highFence ? 1L : 0L);
+            long extremes = (acc.NumMin * 200 < lowFence ? 1L : 0L) + (acc.NumMax * 200 > highFence ? 1L : 0L);
             if (ca.NumericPercentilesSampled && ca.OutlierCount < extremes)
             {
                 ca.OutlierExtremeOutsideFence = true;
@@ -6854,24 +6782,20 @@ namespace AuroraAnalyzer
             }
 
             // 10-bin histogram (empty bins kept); the last bin includes the maximum.
-            if (!ca.NumericPrecisionLimited && ca.NumMax > ca.NumMin && !ca.IsCandidatePk && distinct >= 3)
+            if (acc.NumMax > acc.NumMin && !ca.IsCandidatePk && distinct >= 3)
             {
                 const int bins = 10;
-                double span = ca.NumMax - ca.NumMin;
-                double step = span / bins;
-                if (step <= 0.0 || double.IsInfinity(step) || double.IsNaN(step))
-                {
-                    step = (ca.NumMax / bins) - (ca.NumMin / bins);
-                }
-                if (step > 0.0 && !double.IsInfinity(step) && !double.IsNaN(step))
-                {
+                BigInteger span = acc.NumMax - acc.NumMin;
+                BigInteger[] edges = new BigInteger[bins + 1];
+                for (int b = 0; b <= bins; b++) edges[b] = acc.NumMin * bins + b * span;
                 long[] counts = new long[bins];
-                for (int i = 0; i < acc.NumSample.Count; i++)
+                int bin = 0;
+                foreach (BigInteger sample in acc.NumSample)
                 {
-                    int b = (int)Math.Floor((acc.NumSample[i] - ca.NumMin) / step);
-                    if (b < 0) b = 0;
-                    if (b >= bins) b = bins - 1;
-                    counts[b]++;
+                    // The sample is sorted. Interior boundaries belong to the bin on their right.
+                    BigInteger v = sample * bins;
+                    while (bin < bins - 1 && v >= edges[bin + 1]) bin++;
+                    counts[bin]++;
                 }
                 // Largest-remainder apportionment in decimal, so the bins sum to NumCount.
                 // A double scale can push a bin across an integer and the bins then overshoot.
@@ -6907,37 +6831,50 @@ namespace AuroraAnalyzer
                     remainder[best] = -1m;
                     deficit--;
                 }
-                string labelFmt = HistogramLabelFormat(step);
-                double hCum = 0.0;
+                long cumulative = 0;
                 for (int b = 0; b < bins; b++)
                 {
-                    double lo = ca.NumMin + b * step;
-                    double hi = (b == bins - 1) ? ca.NumMax : (ca.NumMin + (b + 1) * step);
-                    double share = acc.NumCount > 0 ? ((double)est[b] / acc.NumCount) : 0.0;
-                    hCum += share;
+                    ScaledDecimal lo = new ScaledDecimal(edges[b], scale + 1);
+                    ScaledDecimal hi = new ScaledDecimal(edges[b + 1], scale + 1);
+                    cumulative += est[b];
                     HistogramBin hb = new HistogramBin();
                     hb.BinIndex = b + 1;
-                    hb.LowerBound = lo;
-                    hb.UpperBound = hi;
-                    hb.Label = lo.ToString(labelFmt, CultureInfo.InvariantCulture) + " - " + hi.ToString(labelFmt, CultureInfo.InvariantCulture);
+                    hb.LowerBound = lo.ToDouble();
+                    hb.UpperBound = hi.ToDouble();
+                    hb.Label = lo.Text(true) + " - " + hi.Text(true);
                     hb.Count = est[b];
-                    hb.Share = share;
-                    hb.CumulativeShare = Math.Min(1.0, hCum);
+                    hb.Share = (double)est[b] / acc.NumCount;
+                    hb.CumulativeShare = (double)cumulative / acc.NumCount;
                     ca.Histogram.Add(hb);
-                }
                 }
             }
         }
 
-        // Enough decimals that neighbouring bin edges stay distinguishable.
-        private static string HistogramLabelFormat(double step)
+        private static double SampleStandardDeviation(ColumnAccumulator acc)
         {
-            int decimals = 2;
-            if (step > 0 && step < 0.01)
-            {
-                decimals = (int)Math.Min(8, Math.Ceiling(-Math.Log10(step)) + 1);
-            }
-            return "#,##0." + new string('#', decimals);
+            if (acc.NumCount < 2) return 0.0;
+            // Exact cancellation first, then take the square root before restoring
+            // the decimal exponent. The variance itself need not fit in a double.
+            BigInteger numerator = acc.NumCount * acc.NumSumSquares - acc.NumSum * acc.NumSum;
+            if (numerator.IsZero) return 0.0;
+            string digits = numerator.ToString(CultureInfo.InvariantCulture);
+            int shift = Math.Max(0, digits.Length - 17);
+            shift -= shift % 2;
+            double leading = double.Parse(digits.Substring(0, digits.Length - shift), CultureInfo.InvariantCulture);
+            double root = Math.Sqrt(leading / acc.NumCount / (acc.NumCount - 1));
+            int exponent = shift / 2 - acc.NumScale;
+            double result = exponent < -300 ? (root * 1e-300) * Math.Pow(10, exponent + 300) : root * Math.Pow(10, exponent);
+            return double.IsInfinity(result) || result == 0.0 ? double.NaN : result;
+        }
+
+        // Linear interpolation in hundredths of the column's units.
+        private static BigInteger Percentile100(List<BigInteger> sorted, int percent)
+        {
+            int position = percent * (sorted.Count - 1);
+            int index = position / 100;
+            int remainder = position % 100;
+            if (remainder == 0) return sorted[index] * 100;
+            return sorted[index] * (100 - remainder) + sorted[index + 1] * remainder;
         }
 
         private static void ComputeDateTimeStatistics(ColumnAnalysis ca, ColumnAccumulator acc)
@@ -6959,12 +6896,13 @@ namespace AuroraAnalyzer
             foreach (KeyValuePair<string, long> kv in acc.DailyCounts)
             {
                 datedRows += kv.Value;
-                if (kv.Value > peakC)
+                if (kv.Value > peakC || (kv.Value == peakC && string.CompareOrdinal(kv.Key, peakD) < 0))
                 {
                     peakC = kv.Value;
                     peakD = kv.Key;
                 }
             }
+            ca.DateTimeCount = datedRows;
             ca.AvgPerDay = (double)datedRows / acc.DailyCounts.Count;
             ca.PeakDay = peakD;
             ca.PeakDayCount = peakC;
@@ -6985,7 +6923,7 @@ namespace AuroraAnalyzer
         }
 
         // Skew risk, alerts, key role and the display summaries.
-        private static void BuildColumnAssessment(ColumnAnalysis ca, ColumnAccumulator acc, bool nameLooksFlag, long distinct)
+        private static void BuildColumnAssessment(ColumnAnalysis ca, ColumnAccumulator acc, long distinct)
         {
             bool capped = acc.DistinctCapped;
             List<string> alerts = new List<string>();
@@ -7005,7 +6943,6 @@ namespace AuroraAnalyzer
                 alerts.Add(string.Format(CultureInfo.InvariantCulture, "大容量ペイロード(最大{0:#,##0}B)", ca.MaxByteLen));
             }
 
-            bool isBinaryFlag = (distinct <= 2 && (ca.InferredType.IndexOf("フラグ") >= 0 || nameLooksFlag));
             double concentrationRatio = (!capped && distinct > 0) ? (ca.Top1Share * distinct) : 0.0;
             ca.ConcentrationRatio = concentrationRatio;
             bool isWhaleHotKey = (distinct >= 5 && ca.Top1Share >= 0.20 && concentrationRatio >= 10.0);
@@ -7019,7 +6956,7 @@ namespace AuroraAnalyzer
                 ca.SkewRisk = "高リスク (ホットキー偏り)";
                 alerts.Add(string.Format("偏り大(Top1={0:P1}, Gini={1:0.00}, 集中={2:0.0}倍)", ca.Top1Share, ca.GiniCoefficient, concentrationRatio));
             }
-            else if (!isBinaryFlag && distinct >= 2 && !capped && acc.NonNullCount >= 20 && moderateSkew)
+            else if (distinct >= 2 && !capped && acc.NonNullCount >= 20 && moderateSkew)
             {
                 ca.SkewRisk = "要注意 (中程度の偏り)";
             }
@@ -7050,24 +6987,10 @@ namespace AuroraAnalyzer
             else if (ca.IsCategorical) ca.KeyRole = "カテゴリ区分";
             else ca.KeyRole = "一般";
 
-            // Min / Max display values. Integer columns are exact in decimal even beyond 2^53.
             if (ca.IsNumeric && acc.NumCount > 0)
             {
-                if (acc.DecExact && acc.HasDec && acc.FloatCount == 0)
-                {
-                    ca.MinValueText = acc.DecMin.ToString("#,##0", CultureInfo.InvariantCulture);
-                    ca.MaxValueText = acc.DecMax.ToString("#,##0", CultureInfo.InvariantCulture);
-                }
-                else if (acc.DecExact && acc.HasDec)
-                {
-                    ca.MinValueText = acc.DecMin.ToString("#,##0.######", CultureInfo.InvariantCulture);
-                    ca.MaxValueText = acc.DecMax.ToString("#,##0.######", CultureInfo.InvariantCulture);
-                }
-                else
-                {
-                    ca.MinValueText = ca.NumMin.ToString("#,##0.######", CultureInfo.InvariantCulture);
-                    ca.MaxValueText = ca.NumMax.ToString("#,##0.######", CultureInfo.InvariantCulture);
-                }
+                ca.MinValueText = new ScaledDecimal(acc.NumMin, acc.NumScale).Text(true);
+                ca.MaxValueText = new ScaledDecimal(acc.NumMax, acc.NumScale).Text(true);
             }
             else if (ca.IsDateTime && ca.MinDate.HasValue && ca.MaxDate.HasValue)
             {
@@ -7113,17 +7036,18 @@ namespace AuroraAnalyzer
             // Type-specific detailed statistical profile
             if (ca.IsNumeric && acc.NumCount > 0)
             {
+                object deviation = double.IsNaN(ca.NumStdDev) ? (object)"未算出" : ca.NumStdDev;
                 if (ca.NumericPrecisionLimited)
                 {
                     ca.DetailStatsSummary = string.Format(CultureInfo.InvariantCulture,
                         "平均:{0:#,##0.##} / 標準偏差:{1:#,##0.##} / ゼロ率:{2:0.0%} / 負値率:{3:0.0%} / パーセンタイル・外れ値率: 未算出（±2^53を超える整数を含む）",
-                        ca.NumMean, ca.NumStdDev, ca.ZeroRate, ca.NegativeRate);
+                        ca.NumMean, deviation, ca.ZeroRate, ca.NegativeRate);
                 }
                 else
                 {
                     ca.DetailStatsSummary = string.Format(CultureInfo.InvariantCulture,
                         "平均:{0:#,##0.##} / 中央値:{1:#,##0.##} / P25:{2:#,##0.##} / P75:{3:#,##0.##} / P95:{4:#,##0.##} / P99:{5:#,##0.##} / 標準偏差:{6:#,##0.##} / ゼロ率:{7:0.0%} / 負値率:{8:0.0%} / 外れ値率:{9:0.0%}",
-                        ca.NumMean, ca.NumMedian, ca.NumP25, ca.NumP75, ca.NumP95, ca.NumP99, ca.NumStdDev, ca.ZeroRate, ca.NegativeRate, ca.OutlierRate);
+                        ca.NumMean, ca.NumMedian, ca.NumP25, ca.NumP75, ca.NumP95, ca.NumP99, deviation, ca.ZeroRate, ca.NegativeRate, ca.OutlierRate);
                 }
             }
             else if (ca.IsDateTime && ca.MinDate.HasValue && ca.MaxDate.HasValue)
@@ -7601,7 +7525,7 @@ namespace AuroraAnalyzer
                 foreach (ColumnAnalysis ca in ta.Columns)
                 {
                     if (!ca.IsDateTime || ca.NonNullCount == 0) continue;
-                    long score = ca.NonNullCount;
+                    long score = ca.DateTimeCount;
                     if (ca.HasTimeComponent) score *= 2;
                     if (ca.ColumnName.IndexOf("created", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         ca.ColumnName.IndexOf("order", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -8861,7 +8785,7 @@ namespace AuroraAnalyzer
         public static bool TryParseServerTime(string text, out DateTime value)
         {
             return DateTime.TryParseExact((text ?? "").Trim(),
-                new string[] { "yyyy-MM-dd HH:mm:ss.ffffff", "yyyy-MM-dd HH:mm:ss.fff", "yyyy-MM-dd HH:mm:ss" },
+                new string[] { "yyyy-MM-dd HH:mm:ss.FFFFFF", "yyyy-MM-dd HH:mm:ss" },
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out value);
         }
     }
@@ -8933,7 +8857,9 @@ namespace AuroraAnalyzer
                 c.AfterHost = after.ServerHostname ?? ""; c.AfterTruncated = after.Truncated;
             }
             DateTime bt, at;
-            if (StatementDigestTools.TryParseServerTime(c.BeforeCapturedAt, out bt) && StatementDigestTools.TryParseServerTime(c.AfterCapturedAt, out at))
+            bool hasBeforeTime = StatementDigestTools.TryParseServerTime(c.BeforeCapturedAt, out bt);
+            bool hasAfterTime = StatementDigestTools.TryParseServerTime(c.AfterCapturedAt, out at);
+            if (hasBeforeTime && hasAfterTime)
             {
                 c.IntervalSeconds = (at - bt).TotalSeconds;
             }
@@ -8946,6 +8872,11 @@ namespace AuroraAnalyzer
             if (c.HostDiffers)
             {
                 c.Status = "開始前と開始後で接続先インスタンスが異なるため（" + c.BeforeHost + " / " + c.AfterHost + "）、差分を算出できません";
+                return c;
+            }
+            if (hasBeforeTime && hasAfterTime && at < bt)
+            {
+                c.Status = "SQL統計の取得時刻が逆転しているため、差分を算出できません";
                 return c;
             }
             c.Comparable = true;
@@ -8967,12 +8898,13 @@ namespace AuroraAnalyzer
                 it.CumP95Ms = StatementDigestRow.PicoToMs(a.Quantile95);
                 it.CumP99Ms = StatementDigestRow.PicoToMs(a.Quantile99);
 
+                DateTime firstSeen;
+                bool firstSeenAfter = hasBeforeTime && StatementDigestTools.TryParseServerTime(a.FirstSeen, out firstSeen) && firstSeen > bt;
                 bool useWhole;
                 if (b == null)
                 {
                     // A digest missing from a truncated "before" list may simply have been below the limit.
-                    bool seenBefore = string.CompareOrdinal(a.FirstSeen ?? "", c.BeforeCapturedAt) <= 0;
-                    if (c.BeforeTruncated && seenBefore)
+                    if (c.BeforeTruncated && !firstSeenAfter)
                     {
                         it.Judgement = "差分不明";
                         it.Note = "開始前は取得上限の外（期間外の実行を含む累計値）";
@@ -8987,10 +8919,14 @@ namespace AuroraAnalyzer
                     }
                     useWhole = true;
                 }
-                else if (a.CountStar < b.CountStar ||
-                         (c.BeforeCapturedAt.Length > 0 && a.FirstSeen.Length > 0 && string.CompareOrdinal(a.FirstSeen, c.BeforeCapturedAt) > 0))
+                else if (firstSeenAfter || a.CountStar < b.CountStar || a.SumTimerWait < b.SumTimerWait ||
+                         a.SumLockTime < b.SumLockTime || a.SumRowsSent < b.SumRowsSent ||
+                         a.SumRowsExamined < b.SumRowsExamined || a.SumRowsAffected < b.SumRowsAffected ||
+                         a.SumErrors < b.SumErrors || a.SumWarnings < b.SumWarnings ||
+                         a.SumCreatedTmpDiskTables < b.SumCreatedTmpDiskTables ||
+                         a.SumSelectScan < b.SumSelectScan || a.SumNoIndexUsed < b.SumNoIndexUsed)
                 {
-                    // Fewer executions than before, or first seen after the "before" capture: the counters were reset.
+                    // Executions may already have caught up after a reset of the cumulative counters.
                     it.Judgement = "リセット後の累計";
                     it.Note = "要注意: 統計がリセットされています（サーバー再起動など）。リセット後の累計値です";
                     it.Counted = true;
@@ -9106,7 +9042,7 @@ namespace AuroraAnalyzer
         public const string SnapshotNamespace = "urn:aurora-csv-analyzer:snapshot:v2";
         // Revision of the analysis rules (type inference, skew, warnings, key candidates).
         // Snapshots without the attribute are revision 0.
-        public const int EngineRevision = 3;
+        public const int EngineRevision = 4;
         private const int MaxTotalSketchEntries = 32768;
 
         private static string CleanXml(string s)
@@ -9438,7 +9374,7 @@ namespace AuroraAnalyzer
                             if (c.IsNumeric && c.NonNullCount > 0)
                             {
                                 xw.WriteStartElement("Num", SnapshotNamespace);
-                                xw.WriteAttributeString("nn", FmtL(c.NonNullCount));
+                                xw.WriteAttributeString("nn", FmtL(c.NumericCount));
                                 xw.WriteAttributeString("min", FmtD(c.NumMin));
                                 xw.WriteAttributeString("p05", FmtD(c.NumP05));
                                 xw.WriteAttributeString("p10", FmtD(c.NumP10));
@@ -9450,8 +9386,9 @@ namespace AuroraAnalyzer
                                 xw.WriteAttributeString("p95", FmtD(c.NumP95));
                                 xw.WriteAttributeString("p99", FmtD(c.NumP99));
                                 xw.WriteAttributeString("max", FmtD(c.NumMax));
-                                xw.WriteAttributeString("std", FmtD(c.NumStdDev));
-                                xw.WriteAttributeString("sum", FmtD(c.NumSum));
+                                if (!double.IsNaN(c.NumStdDev)) xw.WriteAttributeString("std", FmtD(c.NumStdDev));
+                                // sumX still holds the complete sum when the double range is exceeded.
+                                if (!double.IsInfinity(c.NumSum)) xw.WriteAttributeString("sum", FmtD(c.NumSum));
                                 xw.WriteAttributeString("zR", FmtD(c.ZeroRate));
                                 xw.WriteAttributeString("nR", FmtD(c.NegativeRate));
                                 xw.WriteAttributeString("oR", FmtD(c.OutlierRate));
@@ -9467,7 +9404,7 @@ namespace AuroraAnalyzer
                             if (c.IsDateTime && c.NonNullCount > 0 && c.MinDate.HasValue && c.MaxDate.HasValue)
                             {
                                 xw.WriteStartElement("Dt", SnapshotNamespace);
-                                xw.WriteAttributeString("nn", FmtL(c.NonNullCount));
+                                xw.WriteAttributeString("nn", FmtL(c.DateTimeCount));
                                 xw.WriteAttributeString("hasT", c.HasTimeComponent ? "1" : "0");
                                 xw.WriteAttributeString("min", c.MinDate.Value.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture));
                                 xw.WriteAttributeString("max", c.MaxDate.Value.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture));
@@ -10226,8 +10163,9 @@ namespace AuroraAnalyzer
                                     ns.P95 = XrAttrD(xr, "p95");
                                     ns.P99 = XrAttrD(xr, "p99");
                                     ns.Max = XrAttrD(xr, "max");
-                                    ns.StdDev = XrAttrD(xr, "std");
-                                    ns.HasSum = xr.GetAttribute("sum") != null || xr.GetAttribute("sumX") != null; ns.Sum = XrAttrD(xr, "sum");
+                                    ns.StdDev = xr.GetAttribute("std") == null ? double.NaN : XrAttrD(xr, "std");
+                                    ns.HasSum = xr.GetAttribute("sum") != null || xr.GetAttribute("sumX") != null;
+                                    ns.Sum = xr.GetAttribute("sum") == null ? double.NaN : XrAttrD(xr, "sum");
                                     ns.HasZeroRate = xr.GetAttribute("zR") != null; ns.ZeroRate = XrAttrD(xr, "zR");
                                     ns.HasNegativeRate = xr.GetAttribute("nR") != null; ns.NegativeRate = XrAttrD(xr, "nR");
                                     ns.OutlierRate = XrAttrD(xr, "oR");
@@ -12326,14 +12264,14 @@ namespace AuroraAnalyzer
                     bool isDtCol = ac.InferredType.IndexOf("日時", StringComparison.Ordinal) >= 0 || ac.InferredType.IndexOf("日付", StringComparison.Ordinal) >= 0;
                     if (isNumCol)
                     {
-                        decimal bMinDec, aMinDec, bMaxDec, aMaxDec;
+                        ScaledDecimal bMinDec, aMinDec, bMaxDec, aMaxDec;
                         double bMin, aMin, bMax, aMax;
                         if (TryParseExactDecimal(bc.MinValueText, out bMinDec) && TryParseExactDecimal(ac.MinValueText, out aMinDec))
                         {
-                            if (bMinDec != aMinDec)
+                            if (bMinDec.CompareTo(aMinDec) != 0)
                             {
                                 colChanged = true;
-                                if (item.RowDelta > 0 && aMinDec > bMinDec) { colInPlace = true; hasInPlaceMutation = true; }
+                                if (item.RowDelta > 0 && aMinDec.CompareTo(bMinDec) > 0) { colInPlace = true; hasInPlaceMutation = true; }
                                 AddDiff(item, ac.ColumnName, "数値統計", "最小値", bc.MinValueText, ac.MinValueText, FormatSignedExactDecimalDiff(aMinDec, bMinDec), "通常");
                             }
                         }
@@ -12345,10 +12283,10 @@ namespace AuroraAnalyzer
                         }
                         if (TryParseExactDecimal(bc.MaxValueText, out bMaxDec) && TryParseExactDecimal(ac.MaxValueText, out aMaxDec))
                         {
-                            if (bMaxDec != aMaxDec)
+                            if (bMaxDec.CompareTo(aMaxDec) != 0)
                             {
                                 colChanged = true;
-                                if (item.RowDelta > 0 && aMaxDec < bMaxDec) { colInPlace = true; hasInPlaceMutation = true; }
+                                if (item.RowDelta > 0 && aMaxDec.CompareTo(bMaxDec) < 0) { colInPlace = true; hasInPlaceMutation = true; }
                                 AddDiff(item, ac.ColumnName, "数値統計", "最大値", bc.MaxValueText, ac.MaxValueText, FormatSignedExactDecimalDiff(aMaxDec, bMaxDec), "通常");
                             }
                         }
@@ -12495,6 +12433,8 @@ namespace AuroraAnalyzer
                 bool bothNumColHash = nbc != null && nac != null &&
                                       !string.IsNullOrEmpty(nbc.ContentHash) && !string.IsNullOrEmpty(nac.ContentHash);
                 bool numHashEqual = bothNumColHash && string.Equals(nbc.ContentHash, nac.ContentHash, StringComparison.Ordinal);
+                // Identical input can have different sums and moments in earlier revisions.
+                if (!sameEngine && numHashEqual) continue;
                 bool pctSampled = bn.Sampled || an.Sampled;
                 if (bn.PrecisionLimited != an.PrecisionLimited)
                 {
@@ -12512,17 +12452,21 @@ namespace AuroraAnalyzer
 
                 bool numChanged = false;
                 int prevCnt = item.ColumnDiffs.Count;
-                decimal bSumX, aSumX;
+                ScaledDecimal bSumX, aSumX;
                 bool bSumOk = TryParseExactDecimal(bn.SumText, out bSumX);
                 bool aSumOk = TryParseExactDecimal(an.SumText, out aSumX);
                 bool exactSums = bSumOk && aSumOk;
                 if (exactSums)
                 {
-                    if (bSumX != aSumX)
+                    if (bSumX.CompareTo(aSumX) != 0)
                     {
                         numChanged = true;
                         AddDiff(item, colName, "数値統計", "合計値(SUM)", FormatExactDecimal(bSumX), FormatExactDecimal(aSumX), FormatSignedExactDecimalDiff(aSumX, bSumX), "通常");
                     }
+                }
+                else if (bn.HasSum && an.HasSum && (double.IsNaN(bn.Sum) || double.IsNaN(an.Sum)))
+                {
+                    AddUnverified(unverified, unverifiedByCol, colName, "合計値(SUM)");
                 }
                 else if (bn.HasSum && an.HasSum && !NumbersNearlyEqual(bn.Sum, an.Sum, 0.005))
                 {
@@ -12533,17 +12477,17 @@ namespace AuroraAnalyzer
                 {
                     AddUnverified(unverified, unverifiedByCol, colName, "合計値(SUM)");
                 }
-                decimal bMinX, aMinX, bMaxX, aMaxX;
+                ScaledDecimal bMinX, aMinX, bMaxX, aMaxX;
                 bool bMinOk = TryParseExactDecimal(bn.MinText, out bMinX);
                 bool aMinOk = TryParseExactDecimal(an.MinText, out aMinX);
                 bool bMaxOk = TryParseExactDecimal(bn.MaxText, out bMaxX);
                 bool aMaxOk = TryParseExactDecimal(an.MaxText, out aMaxX);
                 if (bMinOk && aMinOk)
                 {
-                    if (bMinX != aMinX)
+                    if (bMinX.CompareTo(aMinX) != 0)
                     {
                         numChanged = true;
-                        if (item.RowDelta > 0 && aMinX > bMinX) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
+                        if (item.RowDelta > 0 && aMinX.CompareTo(bMinX) > 0) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
                         AddDiff(item, colName, "数値統計", "最小値", FormatExactDecimal(bMinX), FormatExactDecimal(aMinX), FormatSignedExactDecimalDiff(aMinX, bMinX), "通常");
                     }
                 }
@@ -12555,10 +12499,10 @@ namespace AuroraAnalyzer
                 }
                 if (bMaxOk && aMaxOk)
                 {
-                    if (bMaxX != aMaxX)
+                    if (bMaxX.CompareTo(aMaxX) != 0)
                     {
                         numChanged = true;
-                        if (item.RowDelta > 0 && aMaxX < bMaxX) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
+                        if (item.RowDelta > 0 && aMaxX.CompareTo(bMaxX) < 0) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
                         AddDiff(item, colName, "数値統計", "最大値", FormatExactDecimal(bMaxX), FormatExactDecimal(aMaxX), FormatSignedExactDecimalDiff(aMaxX, bMaxX), "通常");
                     }
                 }
@@ -12610,7 +12554,11 @@ namespace AuroraAnalyzer
                         AddDiff(item, colName, "数値統計", "P99", bn.P99.ToString("#,##0.##", CultureInfo.InvariantCulture), an.P99.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.P99 - bn.P99, "0.##") + sampleNote, "通常");
                     }
                 }
-                if (!NumbersNearlyEqual(bn.StdDev, an.StdDev, 0.005))
+                if (double.IsNaN(bn.StdDev) != double.IsNaN(an.StdDev))
+                {
+                    AddUnverified(unverified, unverifiedByCol, colName, "標準偏差");
+                }
+                else if (!double.IsNaN(bn.StdDev) && !NumbersNearlyEqual(bn.StdDev, an.StdDev, 0.005))
                 {
                     numChanged = true;
                     AddDiff(item, colName, "数値統計", "標準偏差", bn.StdDev.ToString("#,##0.##", CultureInfo.InvariantCulture), an.StdDev.ToString("#,##0.##", CultureInfo.InvariantCulture), FormatSignedDouble(an.StdDev - bn.StdDev, "0.##"), "通常");
@@ -12673,7 +12621,13 @@ namespace AuroraAnalyzer
                     if (item.RowDelta > 0 && string.CompareOrdinal(ad.MaxDate, bd.MaxDate) < 0) { hasInPlaceMutation = true; inPlaceColSet.Add(colName); }
                     AddDiff(item, colName, "時系列・日時", "最新日時", bd.MaxDate, ad.MaxDate, "最新日時更新", "通常");
                 }
-                if (!string.Equals(bd.PeakDay, ad.PeakDay, StringComparison.Ordinal) || bd.PeakDayCount != ad.PeakDayCount)
+                // Older revisions broke ties by input order, so only compare the date
+                // when the rule is shared or the underlying values actually differ.
+                SnapshotColumn beforeDate, afterDate;
+                bool identicalDates = !sameEngine && bt.Columns.TryGetValue(colName, out beforeDate) &&
+                    at.Columns.TryGetValue(colName, out afterDate) && !string.IsNullOrEmpty(beforeDate.ContentHash) &&
+                    beforeDate.ContentHash == afterDate.ContentHash;
+                if (bd.PeakDayCount != ad.PeakDayCount || (!identicalDates && bd.PeakDay != ad.PeakDay))
                 {
                     dtChanged = true;
                     AddDiff(item, colName, "時系列・日時", "ピーク日/件数",
@@ -12990,14 +12944,18 @@ namespace AuroraAnalyzer
                     SnapshotNumericStats bnStat = null, anStat = null;
                     if (bt.NumericStats.TryGetValue(ac.ColumnName, out bnStat) && at.NumericStats.TryGetValue(ac.ColumnName, out anStat) && bnStat.HasSum && anStat.HasSum)
                     {
-                        decimal bSx, aSx;
+                        ScaledDecimal bSx, aSx;
                         bool bSxOk = TryParseExactDecimal(bnStat.SumText, out bSx);
                         bool aSxOk = TryParseExactDecimal(anStat.SumText, out aSx);
-                        if (bSxOk && aSxOk)
+                        if (!sameEngine && bothH && !hashChanged)
                         {
-                            cc.NumericSumDeltaDisplay = bSx == aSx ? "0" : FormatSignedExactDecimalDiff(aSx, bSx);
+                            cc.NumericSumDeltaDisplay = "0";
                         }
-                        else
+                        else if (bSxOk && aSxOk)
+                        {
+                            cc.NumericSumDeltaDisplay = FormatSignedExactDecimalDiff(aSx, bSx);
+                        }
+                        else if (!double.IsNaN(bnStat.Sum) && !double.IsNaN(anStat.Sum))
                         {
                             double sumD = anStat.Sum - bnStat.Sum;
                             cc.NumericSumDeltaDisplay = NumbersNearlyEqual(bnStat.Sum, anStat.Sum, 0.005) ? "0" : FormatSignedDouble(sumD, "0.##");
@@ -13656,6 +13614,15 @@ namespace AuroraAnalyzer
                 .ToList();
         }
 
+        // Only the latest 31 observed dates plus the peak are stored. If their
+        // counts cover the complete monthly totals, every other date really is zero.
+        private static string DailyWindowStart(SnapshotDateTimeStats stats)
+        {
+            if (stats == null || stats.RecentDailyCounts.Count < 31) return null;
+            if (stats.MonthlyCounts.Count > 0 && stats.MonthlyCounts.Values.Sum() == stats.RecentDailyCounts.Values.Sum()) return null;
+            return stats.RecentDailyCounts.Keys.ElementAt(stats.RecentDailyCounts.Count - 31);
+        }
+
         private static void CompareTimeSeries(AnalysisWorkbookSnapshot before, AnalysisWorkbookSnapshot after, AnalysisComparisonResult res)
         {
             // Compare monthly, recent daily, and hourly activity across matching datetime columns that actually changed
@@ -13670,6 +13637,7 @@ namespace AuroraAnalyzer
                     SnapshotDateTimeStats bd = null;
                     if (bt != null) bt.DateTimeStats.TryGetValue(kv.Key, out bd);
                     if (bd != null && !bd.HasTimeSeriesDist) continue;
+                    if (bd == null && bt != null && OneSidedButComparable(bt, at, kv.Key)) continue;
 
                     string tc = at.TableName + "." + kv.Key;
 
@@ -13687,17 +13655,9 @@ namespace AuroraAnalyzer
                         }
                     }
 
-                    // Recent Daily deltas: avoid false negative deltas when a rolling 31-day window evicts an older date.
-                    string rollingFloor = null;
-                    if (bd != null && bd.RecentDailyCounts.Count >= 31 && ad.RecentDailyCounts.Count >= 31)
-                    {
-                        List<string> bDays = new List<string>(bd.RecentDailyCounts.Keys); bDays.Sort(StringComparer.Ordinal);
-                        List<string> aDays = new List<string>(ad.RecentDailyCounts.Keys); aDays.Sort(StringComparer.Ordinal);
-                        // Skip an injected historical PeakDay outlier when finding the start of the contiguous 31-day tail.
-                        string bWinStart = bDays.Count > 31 ? bDays[bDays.Count - 31] : bDays[0];
-                        string aWinStart = aDays.Count > 31 ? aDays[aDays.Count - 31] : aDays[0];
-                        rollingFloor = string.CompareOrdinal(bWinStart, aWinStart) >= 0 ? bWinStart : aWinStart;
-                    }
+                    // A missing date is unknown only outside the window on the missing side.
+                    string beforeStart = DailyWindowStart(bd);
+                    string afterStart = DailyWindowStart(ad);
                     HashSet<string> days = new HashSet<string>(StringComparer.Ordinal);
                     if (bd != null) foreach (string d in bd.RecentDailyCounts.Keys) days.Add(d);
                     foreach (string d in ad.RecentDailyCounts.Keys) days.Add(d);
@@ -13705,7 +13665,8 @@ namespace AuroraAnalyzer
                     {
                         bool inB = bd != null && bd.RecentDailyCounts.ContainsKey(d);
                         bool inA = ad.RecentDailyCounts.ContainsKey(d);
-                        if (rollingFloor != null && !(inB && inA) && string.CompareOrdinal(d, rollingFloor) < 0) continue;
+                        if (!inB && beforeStart != null && string.CompareOrdinal(d, beforeStart) < 0) continue;
+                        if (!inA && afterStart != null && string.CompareOrdinal(d, afterStart) < 0) continue;
                         long bc = inB ? bd.RecentDailyCounts[d] : 0L;
                         long ac = inA ? ad.RecentDailyCounts[d] : 0L;
                         if (bc != ac)
@@ -13817,7 +13778,7 @@ namespace AuroraAnalyzer
             {
                 long dReq = aReq - bReq;
                 long dPh = aPh - bPh;
-                if (dReq > 0)
+                if (dReq > 0 && dPh >= 0)
                 {
                     double hitRate = Math.Max(0.0, Math.Min(1.0, 1.0 - ((double)dPh / (double)dReq)));
                     ServerMetricComparisonItem hr = new ServerMetricComparisonItem();
@@ -14064,21 +14025,14 @@ namespace AuroraAnalyzer
             return c.DistinctCapped ? CsvAnalysisEngine.DistinctCapLabel : c.DistinctCount.ToString("#,##0", CultureInfo.InvariantCulture);
         }
 
-        private static bool TryParseExactDecimal(string s, out decimal value)
+        private static bool TryParseExactDecimal(string s, out ScaledDecimal value)
         {
-            value = 0m;
-            if (string.IsNullOrWhiteSpace(s)) return false;
-            return decimal.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+            return ScaledDecimal.TryParse((s ?? "").Trim(), out value);
         }
 
-        private static string FormatExactDecimal(decimal d)
+        private static string FormatExactDecimal(ScaledDecimal value)
         {
-            return d.ToString("#,##0.############################", CultureInfo.InvariantCulture);
-        }
-
-        private static string FormatSignedExactDecimal(decimal d)
-        {
-            return (d > 0m ? "+" : "") + FormatExactDecimal(d);
+            return value.Text(true);
         }
 
         private static bool NumbersNearlyEqual(double a, double b, double absTol)
@@ -14155,18 +14109,11 @@ namespace AuroraAnalyzer
             return h.Length <= 12 ? h : (h.Substring(0, 12) + "...");
         }
 
-        private static string FormatSignedExactDecimalDiff(decimal afterVal, decimal beforeVal)
+        private static string FormatSignedExactDecimalDiff(ScaledDecimal afterVal, ScaledDecimal beforeVal)
         {
-            try
-            {
-                return FormatSignedExactDecimal(afterVal - beforeVal);
-            }
-            catch (OverflowException)
-            {
-                double approx = (double)afterVal - (double)beforeVal;
-                if (double.IsInfinity(approx) || double.IsNaN(approx)) return afterVal > beforeVal ? "+超過(decimal範囲外)" : "-超過(decimal範囲外)";
-                return FormatSignedDouble(approx, "0.##") + "（概算）";
-            }
+            int scale = Math.Max(afterVal.Scale, beforeVal.Scale);
+            BigInteger difference = afterVal.AtScale(scale) - beforeVal.AtScale(scale);
+            return (difference.Sign > 0 ? "+" : "") + new ScaledDecimal(difference, scale).Text(true);
         }
 
         private static string FormatSignedInt(long v)
@@ -14546,7 +14493,8 @@ namespace AuroraAnalyzer
             if (string.IsNullOrWhiteSpace(raw)) return 0.0;
             string t = raw.Trim();
             double factor = 1.0;
-            if (t.EndsWith("分", StringComparison.Ordinal)) { factor = 1.0 / 1440.0; t = t.Substring(0, t.Length - 1); }
+            if (t.EndsWith("秒", StringComparison.Ordinal)) { factor = 1.0 / 86400.0; t = t.Substring(0, t.Length - 1); }
+            else if (t.EndsWith("分", StringComparison.Ordinal)) { factor = 1.0 / 1440.0; t = t.Substring(0, t.Length - 1); }
             else if (t.EndsWith("時間", StringComparison.Ordinal)) { factor = 1.0 / 24.0; t = t.Substring(0, t.Length - 2); }
             else if (t.EndsWith("日", StringComparison.Ordinal)) { t = t.Substring(0, t.Length - 1); }
             double v;
@@ -14980,9 +14928,9 @@ namespace AuroraAnalyzer
                 string rawMinCell = GetCell(row, iMin).Trim();
                 string rawMaxCell = GetCell(row, iMax).Trim();
                 ns.Min = ParseDouble(rawMinCell);
-                decimal exactMinProbe, exactMaxProbe;
-                if (TryParseExactDecimal(rawMinCell, out exactMinProbe)) ns.MinText = exactMinProbe.ToString(CultureInfo.InvariantCulture);
-                if (TryParseExactDecimal(rawMaxCell, out exactMaxProbe)) ns.MaxText = exactMaxProbe.ToString(CultureInfo.InvariantCulture);
+                ScaledDecimal exactMinProbe, exactMaxProbe;
+                if (TryParseExactDecimal(rawMinCell, out exactMinProbe)) ns.MinText = exactMinProbe.Text(false);
+                if (TryParseExactDecimal(rawMaxCell, out exactMaxProbe)) ns.MaxText = exactMaxProbe.Text(false);
                 // Percentiles shown as 未算出 (integers beyond 2^53) are not compared.
                 double p25Probe;
                 ns.PrecisionLimited = iP25 > 0 && !string.IsNullOrWhiteSpace(GetCell(row, iP25)) && !TryParseFormattedNumber(GetCell(row, iP25), out p25Probe);
@@ -14999,7 +14947,8 @@ namespace AuroraAnalyzer
                 ns.P95 = ParseDouble(GetCell(row, iP95));
                 ns.P99 = ParseDouble(GetCell(row, iP99));
                 ns.Max = ParseDouble(rawMaxCell);
-                ns.StdDev = ParseDouble(GetCell(row, iStd));
+                double std;
+                ns.StdDev = TryParseFormattedNumber(GetCell(row, iStd), out std) ? std : double.NaN;
                 if (iZero > 0) { ns.HasZeroRate = true; ns.ZeroRate = ParseDouble(GetCell(row, iZero)); }
                 if (iNeg > 0) { ns.HasNegativeRate = true; ns.NegativeRate = ParseDouble(GetCell(row, iNeg)); }
                 ns.OutlierRate = ParseDouble(GetCell(row, iOut));
@@ -15270,7 +15219,7 @@ namespace AuroraAnalyzer
 '@
 
 if (-not ([System.Management.Automation.PSTypeName]'AuroraAnalyzer.MySql84Client').Type) {
-    Add-Type -TypeDefinition $script:CSharpCoreSource -ReferencedAssemblies @('System', 'System.Core', 'System.Data', 'System.Xml', 'System.IO.Compression', 'System.IO.Compression.FileSystem')
+    Add-Type -TypeDefinition $script:CSharpCoreSource -ReferencedAssemblies @('System', 'System.Core', 'System.Numerics', 'System.Data', 'System.Xml', 'System.IO.Compression', 'System.IO.Compression.FileSystem')
 }
 
 # ==============================================================================
@@ -18140,7 +18089,7 @@ function Get-StatementDigestComparisonSheetData {
 
     function ConvertTo-DeltaRow($It, [int]$No) {
         $share = if ($It.Counted -and $It.ToolClass -ne 1 -and $totalMs -gt 0) { [double]($It.DeltaSumMs / $totalMs) } else { '-' }
-        $perSec = if ($perSecDiv -gt 0) { [double]($It.DeltaCount / $perSecDiv) } else { '-' }
+        $perSec = if ($It.Counted -and $perSecDiv -gt 0) { [double]($It.DeltaCount / $perSecDiv) } else { '-' }
         $m = { param([double]$v) if ($v -lt 0) { '-' } else { $v } }
         $note = @((Get-DigestNote $It.ToolClass $It.Digest), $It.Note | Where-Object { $_ }) -join ' / '
         return , @([double]$No, (Get-ReportText $It.SchemaName), (Get-ReportText $It.DigestText '（上限超過分の合算）'), $It.Judgement,
@@ -18518,21 +18467,21 @@ function Get-AnalysisWarningSheetData {
 
 function Get-AnalysisNumericSheetData {
     param([object[]]$Columns = @())
-    $numCols = @($Columns | Where-Object { $_.IsNumeric -and $_.NonNullCount -gt 0 } | Sort-Object NonNullCount -Descending)
+    $numCols = @($Columns | Where-Object { $_.IsNumeric -and $_.NumericCount -gt 0 } | Sort-Object NumericCount -Descending)
     $headers = @('テーブル名', 'カラム名', '有効件数', '最小値', 'P25(Q1)', '中央値(P50)', '平均値', 'P75(Q3)', 'P90', 'P95', 'P99', '最大値', '標準偏差', 'ゼロ率', '負値率', '外れ値率', '算出方法')
     $rows = New-Object System.Collections.Generic.List[object]
     $na = $script:ReportNotComputed
     foreach ($nc in $numCols) {
-        # Beyond +/-2^53 a double cannot hold every integer: min / max keep their exact text, percentiles are not reported.
+        # Exact text also preserves extrema that exceed Excel's 15 significant digits.
         $limited = [bool]$nc.NumericPrecisionLimited
         $method = if ($limited) { '未算出（2^53超の整数を含む）' } elseif ($nc.NumericPercentilesSampled) { '5万件抽出の推定' } else { '全件' }
         $exactOr = {
             param([string]$Text, [double]$Value)
-            if ($limited -and -not [string]::IsNullOrEmpty($Text)) { return $Text }
+            if ($Text -and ($limited -or $Text.TrimStart('-').Replace('.', '').TrimStart('0').Length -gt 15)) { return $Text }
             return $Value
         }
         $rows.Add(@(
-            $nc.TableName, $nc.ColumnName, [double]$nc.NonNullCount,
+            $nc.TableName, $nc.ColumnName, [double]$nc.NumericCount,
             (& $exactOr $nc.NumMinText $nc.NumMin),
             $(if ($limited) { $na } else { [double]$nc.NumP25 }),
             $(if ($limited) { $na } else { [double]$nc.NumMedian }),
@@ -18542,7 +18491,8 @@ function Get-AnalysisNumericSheetData {
             $(if ($limited) { $na } else { [double]$nc.NumP95 }),
             $(if ($limited) { $na } else { [double]$nc.NumP99 }),
             (& $exactOr $nc.NumMaxText $nc.NumMax),
-            [double]$nc.NumStdDev, [double]$nc.ZeroRate, [double]$nc.NegativeRate,
+            $(if ([double]::IsNaN($nc.NumStdDev)) { $na } else { [double]$nc.NumStdDev }),
+            [double]$nc.ZeroRate, [double]$nc.NegativeRate,
             $(if ($limited) { $na } else { [double]$nc.OutlierRate }),
             $method
         ))
@@ -18550,7 +18500,7 @@ function Get-AnalysisNumericSheetData {
 
     # Histograms for the four columns with the highest outlier rate (10 bins, empty bins kept).
     $histograms = New-Object System.Collections.Generic.List[object]
-    foreach ($hc in @($numCols | Where-Object { $_.Histogram.Count -gt 0 } | Sort-Object OutlierRate, NonNullCount -Descending | Select-Object -First 4)) {
+    foreach ($hc in @($numCols | Where-Object { $_.Histogram.Count -gt 0 } | Sort-Object OutlierRate, NumericCount -Descending | Select-Object -First 4)) {
         $sampled = [bool]$hc.NumericPercentilesSampled
         $countHeader = if ($sampled) { '抽出推定件数' } else { '件数' }
         $hRows = @($hc.Histogram | ForEach-Object { , @(($hc.TableName + '.' + $hc.ColumnName), $_.Label, [double]$_.Count, [double]$_.Share, [double]$_.CumulativeShare) })
@@ -18568,18 +18518,18 @@ function Get-AnalysisNumericSheetData {
         Widths     = @(20, 22, 11, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 9, 9, 10, 24)
         Formats    = @{ 3 = '#,##0'; 4 = '#,##0.00####'; 5 = '#,##0.00####'; 6 = '#,##0.00####'; 7 = '#,##0.00####'; 8 = '#,##0.00####'; 9 = '#,##0.00####'; 10 = '#,##0.00####'; 11 = '#,##0.00####'; 12 = '#,##0.00####'; 13 = '#,##0.00####'; 14 = '0.0%'; 15 = '0.0%'; 16 = '[=0]0.0%;[<0.001]"<0.1%";0.0%' }
         Histograms = $histograms.ToArray()
-        Subtitle   = '有効件数5万件超の列のパーセンタイルと外れ値率は5万件抽出の推定です（算出方法の列）。ヒストグラムは最小〜最大を10区間に等分し、最終区間に最大値を含みます。'
+        Subtitle   = '有効件数は数値として解釈できた行数です。標準偏差は標本標準偏差です。5万件超の列のパーセンタイルと外れ値率は5万件抽出の推定です。ヒストグラムは最小〜最大を10等分し、最終区間に最大値を含みます。'
     }
 }
 
 function Get-AnalysisDateTimeSheetData {
     param([Parameter(Mandatory = $true)]$Analysis, [object[]]$Columns = @())
-    $dtCols = @($Columns | Where-Object { $_.IsDateTime -and $_.NonNullCount -gt 0 } | Sort-Object NonNullCount -Descending)
+    $dtCols = @($Columns | Where-Object { $_.IsDateTime -and $_.DateTimeCount -gt 0 } | Sort-Object DateTimeCount -Descending)
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($dc in $dtCols) {
         $hasTime = [bool]$dc.HasTimeComponent
         $rows.Add(@(
-            $dc.TableName, $dc.ColumnName, [double]$dc.NonNullCount,
+            $dc.TableName, $dc.ColumnName, [double]$dc.DateTimeCount,
             (Format-ReportDate $dc.MinDate $hasTime), (Format-ReportDate $dc.MaxDate $hasTime),
             $(if ($null -ne $dc.MinDate) { [AuroraAnalyzer.CsvAnalysisEngine]::FormatObservedSpan($dc.DateSpanDays) } else { '-' }),
             [double]$dc.AvgPerDay, (Get-ReportText $dc.PeakDay), [double]$dc.PeakDayCount, [double]$dc.PeakBurstRatio
@@ -19582,7 +19532,7 @@ function Export-AnalysisToExcelCom {
             -Headers $numSheet.Headers -DataMatrix (ConvertTo-ReportMatrix -Rows $numSheet.Rows -ColumnCount $numSheet.Headers.Count) -RowCount $numSheet.Rows.Count `
             -ColumnFormats (Get-ComColumnFormats -Formats $numSheet.Formats -ColumnCount $numSheet.Headers.Count) `
             -RightCols @(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16) -CenterCols @(17)
-        # Preserve exact >2^53 integer min/max strings without Excel double coercion.
+        # Preserve exact min/max strings without Excel double coercion.
         for ($nr = 0; $nr -lt $numSheet.Rows.Count; $nr++) {
             $nrow = $numSheet.Rows[$nr]
             foreach ($ci in @(3, 11)) {
